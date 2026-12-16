@@ -52,7 +52,9 @@ Rules to keep:
   e.g. retain/recall descriptions mention the bank mission — port the builder). Store as
   `prompts/mcp__<tool>.txt`.
 - Tool annotations (`readOnlyHint`, `destructiveHint`, …) per `_tool_annotations`.
-- Inputs mirror HTTP fields; `MentalModelTriggerInput` = all trigger fields optional,
+- Inputs are the same engine input types the HTTP handlers use (doc 11 §5, doc 18 A7);
+  MCP-only differences (no `bank_id` in single-bank mode) are applied when building the
+  schema. `MentalModelTriggerInput` = all trigger fields optional,
   `extra="forbid"`, merged over stored trigger with only set fields
   (`Option<Option<T>>` via `serde_with::rust::double_option` to distinguish absent from null).
 - `recall`: `tags_match` forwarded only when `tags` is present.

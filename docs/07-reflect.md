@@ -53,7 +53,8 @@ final: if no done → build_done_request_prompt (closing turn asking for done) �
        context too big → split_context_history → map (build_chunk_claims_prompt) +
                           reduce (build_reduce_prompt)
 post:  over visible length → _rewrite_to_length_budget
-       response_schema → _generate_structured_output (second LLM call, strict schema)
+       response_schema → _generate_structured_output (second LLM call, strict schema;
+       folding it into the `done` call is measure-first, doc 18 B6)
 ```
 
 Tools (schemas in `tools_schema.py`, names exact):

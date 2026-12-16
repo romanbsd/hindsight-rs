@@ -38,7 +38,16 @@ Operation types and handlers:
 - `hindsight-api` runs the worker in-process when `HINDSIGHT_API_WORKER_ENABLED=true`
   (default); `hindsight-worker` runs it alone with an HTTP port (8889) for `/health` and
   `/metrics`.
-- Every `worker_poll_interval_ms` (500): `claim_batch`:
+- **Wake-up** (doc 18 A2): every enqueue also runs `SELECT pg_notify('hs_work', <schema>)`
+  in the same transaction (delivered on commit). Workers hold a `sqlx::postgres::PgListener`
+  on `hs_work` and run a claim for that schema on notification, debounced (≤ 1 claim per
+  schema per 50 ms). A full `claim_batch` over all schemas still runs as a fallback every
+  `worker_poll_interval_ms` — Rust default **5 000 ms** (Python 500 ms) — which also picks up
+  `next_retry_at` retries and rows enqueued by Python workers (they don't notify).
+  `PgListener` reconnects automatically; after a reconnect, run one full `claim_batch`
+  (notifications sent while disconnected are lost). The system tests set the poll interval
+  explicitly, so the default change doesn't affect them.
+- `claim_batch`:
   1. slots: total `worker_max_slots` (10); per-type reservations
      `HINDSIGHT_API_WORKER_<TYPE>_RESERVED_SLOTS` (legacy `_MAX_SLOTS`); rest shared.
   2. schemas: all tenant schemas (tenant extension `list_tenants`, else `public`);
@@ -94,8 +103,13 @@ Operation types and handlers:
   `consolidation.consolidating`, `consolidation.refreshing_mental_models`,
   `mental_model.refreshed` (+ refresh failed), `memory_defense.triggered`
   (models in `webhooks/models.py`; serialize with nulls omitted).
-- `fire_event` inserts one `webhook_delivery` op per matching webhook; delivery handler
-  sends with headers (user headers first, ours win):
+- `fire_event` inserts one `webhook_delivery` op per matching webhook. **The payload
+  carries `webhook_id` (or `"global"` for the env webhook), not the secret** (doc 18 A10):
+  Python copies `secret` into every `task_payload`, so it sits in the operations table
+  forever (retention defaults to keep) and rotation doesn't reach queued deliveries. The
+  delivery handler loads the current secret by id; rows written by Python that carry
+  `secret` are still honoured (read-only compatibility). A deleted webhook → delivery is
+  cancelled. Delivery handler sends with headers (user headers first, ours win):
   `Content-Type: application/json`, `X-Hindsight-Event`, `X-Hindsight-Event-Id`,
   `X-Hindsight-Delivery-Id`, and when a secret is set
   `X-Hindsight-Signature` = `X-Hub-Signature-256` = `sha256=` + hex(HMAC-SHA256(secret, body)),
@@ -117,7 +131,7 @@ graph/entity maintenance queues, vector index health (P1), bank stats cache refr
 
 ## 6. Crates
 
-`tokio` (`JoinSet`, `time`), `tokio-util` (`CancellationToken`), `croner`, `hmac`/`sha2`/
+`tokio` (`JoinSet`, `time`), `tokio-util` (`CancellationToken`), `croner` (Jiff backend), `hmac`/`sha2`/
 `hex`, `reqwest`, `rand` (jitter). No external queue (Postgres is the queue by design).
 
 ## 7. Tests

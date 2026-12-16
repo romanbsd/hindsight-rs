@@ -108,6 +108,12 @@ built **once per retain** (not per chunk). Entity-labels config adds a labels se
 `labels` fields (`_build_labels_prompt_section`, `entity_labels.py`); free-form entities
 off → drop entity rules (`_without_free_form_entity_rules`).
 
+Cost note (doc 18 B5, *measured*): the default system prompt is 2 289 tokens and the
+schema 915 tokens (o200k) against ≤3 000-char chunks (~600–750 tokens), so ~80 % of input
+tokens are fixed overhead, paid per chunk and per single-message retain. Packing several
+small items into one call is a measure-first option; v1 ports the one-chunk-per-call
+behaviour unchanged.
+
 The system prompt is bank-agnostic (cacheable); the **user message** carries mission,
 event date, chunk position ("Chunk: i/n"), context, metadata, neighbour text, content and
 the language reminder (`_build_user_message` L2156). Port `build_chunk_prompt_parts` as a
@@ -127,6 +133,8 @@ pure fn — the `/prompts/preview` endpoint uses it too.
 
 ### 4.3 Lenient parsing of one fact
 
+Lives in `retain::normalize` (doc 18 A9): raw JSON in, `ExtractedFact` out; everything
+downstream sees only clean types. Each rule below is a table-test row.
 From L2577 onward (verbatim-port this block):
 - Ignore non-object entries (mark malformed). Values `""`, `[]`, `{}`, `"N/A"` (case-insens.) = absent.
 - `what` fallback keys: `factual_core`, `text`. Missing → skip (malformed only if no text key at all).
@@ -170,7 +178,10 @@ Per mention (text, nearby entities in the same fact, event date, `resolve` flag)
 2. `resolve=false` (caller-supplied with `resolve_entities=false`): reuse only on
    case-insensitive canonical match, else create.
 3. Otherwise candidates = existing non-label entities with pg_trgm `similarity ≥
-   entity_trgm_similarity_threshold (0.3)` (store A4). Score each candidate:
+   entity_trgm_similarity_threshold (0.3)` (store A4): one batched query,
+   `unnest($names) CROSS JOIN LATERAL (… ORDER BY similarity(...) DESC, id LIMIT k)`.
+   `pg_trgm` is required (baseline migration); Python's `full` fallback that loads the
+   whole bank's entities is not ported (doc 18 A13). Score each candidate:
    - skip if trigram-set similarity `< merge_min_similarity (0.3)` or words incompatible
      (`_tokens_are_compatible`: word-by-word match, abbreviations, numbers must agree);
    - identical trigram sets → score 1.0; else
@@ -199,13 +210,27 @@ Crates: `difflib` (Python `SequenceMatcher` port — needed for score parity; ve
 | `caused_by` / `causes` | from the LLM's causal relations (`_causal_links`, allowed relation types) | `DEFAULT_CAUSAL_LINK_WEIGHT` |
 | `entity` | **not written by retain.** Entity connectivity is computed at query time by a self-join through `unit_entities` (`link_expansion.py` header). The `entity` link type exists only for legacy rows/imports. | — |
 
-Insert links sorted by `_lock_order_key` with `ON CONFLICT DO NOTHING` to avoid deadlocks
-between concurrent retains.
+Insert links with `ON CONFLICT DO NOTHING`. Python sorts them by `_lock_order_key` to avoid
+deadlocks between concurrent retains; under the per-bank commit lock (§5.4) same-bank
+writers can't interleave, so the sort is unnecessary (keep it only if a mixed Python+Rust
+deployment shows deadlocks).
+
+Measure-first (doc 18 B2/B3, decided at the W2 gate): temporal links may be dropped in
+favour of a query-time range scan (doc 06 §3.3), and stored semantic links in favour of
+query-time ANN from seeds. Until then, write both exactly as above.
 
 ### 5.4 Transactions & concurrency
 
-- Phase 1 reads outside the write transaction; Phase 2 a single short transaction; Phase 3
-  after commit. `retain_max_concurrent` (4) semaphore bounds concurrent DB phases per process.
+- **Parallel extract, serial commit per bank** (doc 18 A3). Chunking, LLM extraction,
+  embedding, Phase 1 entity candidate reads and ANN neighbour reads run without locks and
+  concurrently. Phase 2 (document/chunk upsert, units, unit_entities, links, entity stats)
+  runs inside `PgStore::with_bank_commit` (doc 02 §5) — one committer per bank at a time,
+  across processes. Inside it, re-read the document `content_hash` the plan was made
+  against; if it moved, return `Error::Replan` and re-plan (≤ 3 times, then fail the
+  operation as retryable). Entities resolved in Phase 1 but pruned meanwhile are re-created
+  inside the lock (replaces `bulk_reassert_entities`). Phase 3 (post-commit semantic ANN
+  pass) runs after the lock is released.
+- `retain_max_concurrent` (4) semaphore still bounds concurrent DB phases per process.
 - A retain whose bank was deleted meanwhile aborts before writing
   (`assert_job_bank_alive_on_pool`).
 
@@ -226,8 +251,9 @@ Chunk the new body the same way, hash chunks, compare with stored chunk hashes:
 unchanged → keep facts/entities/links; changed/new → extract & store; removed → delete their
 units (+ invalidate observations). Metadata/tag-only changes → `_delta_metadata_only`
 (update in place, no LLM). Unchanged chunks keep their original `mentioned_at`
-(`_PriorChunkDates`). Guard against concurrent writers: recheck chunk hashes before commit
-(`_chunks_moved_since_plan`) and retry/abort.
+(`_PriorChunkDates`). Concurrent writers: the commit runs under the per-bank lock (§5.4)
+and re-checks the document `content_hash`; a moved hash means re-plan. This replaces
+Python's `_chunks_moved_since_plan` recheck.
 
 ### 6.2 Reprocess
 
@@ -239,8 +265,10 @@ config (new mission etc.); no re-upload.
 Body = stored body ⧺ new content (`append_document_body`, `join_document_parts`, JSON
 arrays merged by `merge_json_array_parts`), guarded by `assert_append_extends_stored_body`
 (refuse truncation). Keep stored chunks, re-cut only the last stored chunk with the new tail
-(`_frozen_append_chunks`). Concurrent appends: optimistic check on `content_hash`
-(`ConcurrentAppendConflict` → operation deferred with jittered backoff, doc 10).
+(`_frozen_append_chunks`). Concurrent appends: two appends to one document serialize at
+the commit lock (§5.4); the second sees the first's `content_hash`, re-plans its body from
+the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict` deferral
+(doc 10) only as the `Replan`-budget-exhausted fallback.
 
 ## 7. Outputs & side effects
 

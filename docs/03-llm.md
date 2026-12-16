@@ -53,7 +53,7 @@ pub enum LlmError {           // mirrors llm_interface.py exceptions
     OutputTooLong,            // finish_reason=length → caller splits chunk & retries
     ContentPolicy(String),    // refuse; no retry
     Auth(String),             // 401/403; no retry
-    RateLimitReset { at: DateTime<Utc> },
+    RateLimitReset { at: jiff::Timestamp },
     Transport(String), Status{code:u16, body:String}, Parse(String), Cancelled,
 }
 ```

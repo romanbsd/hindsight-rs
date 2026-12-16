@@ -40,7 +40,9 @@ recall_boost,decision_reranker,bm25_term_selection,tag_resolution,tracer,trace,t
 3   fuse: RRF k=60 (default) or interleave (reranking = "interleave")
 4   trim to reranker_max_candidates (300, or per-budget override) keeping
     strategy-boosted candidates (`trim_merged_candidates`); rerank with the
-    configured Reranker / DecisionModel; rrf/interleave skip the reranker
+    configured Reranker / DecisionModel; rrf/interleave skip the reranker.
+    Local reranker cost is the main CPU cost here; cross-request batching, an int8 model
+    and per-budget caps are measure-first (doc 18 B4, doc 04 §2)
 4.5 combined scoring (boosts, §4)
 4.9 min_scores.reranker / min_scores.final floors
 4.8 prefer_observations: drop raw facts that are sources of a returned observation
@@ -50,7 +52,9 @@ recall_boost,decision_reranker,bm25_term_selection,tag_resolution,tracer,trace,t
     DOCUMENT passes the tag filter
 6   token packing of facts (§5)
 7   hydrate: entities (include.entities, default on), source facts (include.source_facts,
-    own budget 4096, -1 = unlimited, sets `source_facts_truncated`), attachments
+    own budget 4096, -1 = unlimited, sets `source_facts_truncated`), attachments — one
+    `PgStore::hydrate_results` query for all of them plus 5.5's chunks (doc 18 A12);
+    budgets are applied in Rust on the returned rows
 8   assemble RecallResponse (+ trace when trace=true)
 ```
 
@@ -103,7 +107,10 @@ Candidates whose effective date `COALESCE(occurred_start, mentioned_at, occurred
 falls in or near the window, with semantic similarity ≥ `temporal_semantic_min_similarity`
 (0.1); pick `limit` entry points spread over the window (`_select_with_temporal_coverage`:
 N buckets, round-robin by similarity tier), then spread along `temporal` links
-(spreading activation). `temporal_proximity` per row (`_row_proximity`): 1.0 inside window
+(spreading activation). Measure-first (doc 18 B2): replace the stored-link hop with a
+range scan over `(bank_id, fact_type, COALESCE(occurred_start, mentioned_at, occurred_end))`
+±`time_window_hours` from each entry point, weight `max(0.3, 1 − Δh/24)` — same result
+without stored links. Keep the stored-link SQL until the W2 gate decides. `temporal_proximity` per row (`_row_proximity`): 1.0 inside window
 or overlapping span; else linear decay to 0 at half the window length from the nearest edge.
 
 ## 4. Fusion & scoring

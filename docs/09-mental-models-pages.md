@@ -74,8 +74,9 @@ draft → redraft with `rejection_feedback` (P1).
 - `refresh_after_consolidation` → consolidation's final round enqueues refreshes for
   models whose scope intersects consolidated tags (doc 08 §3).
 - `refresh_cron` / `full_refresh_cron` → maintenance loop evaluates
-  `public.mental_models_with_cron()` each minute; `croner` crate for cron parsing/next-fire;
-  respect `min_refresh_interval_seconds`; dedupe with pending ops.
+  `public.mental_models_with_cron()` each minute; `croner` with its Jiff backend for parsing and next-fire calculation;
+  respect `min_refresh_interval_seconds` (bank `mental_model_min_refresh_interval_seconds`,
+  default 0 — see doc 18 C3 for the recommended production value); dedupe with pending ops.
 
 ## 5. Pages (knowledge pages tree)
 

@@ -1,0 +1,3 @@
+[submodule "hindsight"]
+	path = hindsight
+	url = https://github.com/hindsightai/hindsight.git

@@ -82,8 +82,18 @@ open its test files (`tests/test_<module>*.py`), port the **table-driven pure-lo
 
 ## 5. CI gates (in addition to AGENTS.md §7 checks)
 
+Run Rust checks with the workspace-pinned Rust 1.100.1 toolchain.
+
 1. `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (testcontainers needs Docker).
 2. OpenAPI diff (doc 11).
 3. Baseline schema diff (doc 02 §8).
 4. System tests (enabled allowlist) against the release binary.
 5. `cargo deny check` (licenses/advisories).
+
+## 6. Benchmark gate (end of W2)
+
+Defined in doc 18 §5: seeded banks (1 k × 1 k units and 10 × 100 k units), stub LLM;
+recall p50/p95 per budget, retain throughput, semantic-query planning time vs bank count,
+`memory_units` + `memory_links` size per 1 k units, local rerank CPU time. Runs as a
+manual/nightly job (`cargo bench`-style binary under `benches/`, not in the PR gate);
+results are recorded in doc 18 and decide A1's threshold and B1–B4.

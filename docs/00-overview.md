@@ -2,7 +2,18 @@
 
 Status: draft v1 (2026-12-16). Source of truth for behaviour: the Python implementation in
 `hindsight/hindsight-api-slim/hindsight_api/` (≈210k LOC, OpenAPI 1.3.2, DB head
-`d8f3b1a6c2e9`). This document set tells development agents **what** to build, **in which
+`d8f3b1a6c2e9`).
+
+**Reference revision:** `hindsightai/hindsight` commit
+`f61278adf2a30b7377d2b85bff7b13956af4c977` (2026-12-16, `git describe`:
+`integrations/openclaw/v1.3.0-13-gf61278adf`, `hindsight-api-slim` 1.3.2), checked out
+unmodified in `hindsight/`, a git submodule pinned to that commit (`git submodule update
+--init` after cloning). All specs, `docs/reference/*` and doc 19 describe this revision.
+Moving to a newer reference is a deliberate change: bump the submodule, update this line, regenerate
+`docs/reference/`, and review the upstream diff for behaviour that specs or doc 19 must
+follow (`git -C hindsight log --oneline f61278adf..<new>`).
+
+This document set tells development agents **what** to build, **in which
 order**, **with which crates**, and **where in the Python code** to look for the exact rules.
 
 Read this file first, then the spec for the module you own:
@@ -26,6 +37,8 @@ Read this file first, then the spec for the module you own:
 | 15 | [Sessions & knowledge banks](15-sessions-knowledge-banks.md) | `hs-engine::{sessions,kb}` | W5 (P2) |
 | 16 | [Observability, audit, LLM traces, admin CLI](16-observability-admin.md) | `hs-core::telemetry`, `hindsight-admin` | W1/W4 |
 | 17 | [Testing & parity strategy](17-testing.md) | all | continuous |
+| 18 | [Architecture review: improvements over the Python design](18-architecture-review.md) | all | read before W0; benchmark gate end of W2 |
+| 19 | [Deviations from the reference implementation](19-deviations.md) | all | continuous; updated with every deviating change |
 
 Reference artifacts (generated from the live Python system, do not hand-edit):
 - `docs/reference/schema.sql` — `pg_dump -s` after running all 129 Alembic migrations.
@@ -77,12 +90,13 @@ in `hindsight-system-tests/` as our acceptance test.
 
 | Dropped | Reason / replacement |
 |---|---|
-| Oracle 23ai backend (`engine/db/oracle.py`, `ops_oracle.py`, `sql/oracle.py`) | PG only. Keep a `Store` trait seam (doc 02) but ship one impl. |
+| Oracle 23ai backend (`engine/db/oracle.py`, `ops_oracle.py`, `sql/oracle.py`) | PG only. One concrete `PgStore`, no storage trait or dialect layer (doc 02 §5, doc 18 A8). |
 | Subscription/OAuth LLM providers: `claude-code`, `openai-codex`, `chatgpt`, `cursor`, `github-copilot`, `xai-oauth`, `nous`, `antigravity` | Large, fragile, reverse-engineered auth flows. Defer indefinitely; config parser must reject them with a clear error. |
 | `litellm-sdk` in-process providers, `litellmrouter` | Use LiteLLM *proxy* through the OpenAI-compatible provider. |
 | Python-dynamic extension loading (`module:Class`) | Compile-time Rust traits + feature flags (doc 13). |
 | `dateparser` / T5 query analyzers | Only `text2date` (ported, doc 04). |
 | `jina-mlx`, `flashrank`, sentence-transformers torch paths | `fastembed`/ONNX Runtime covers local inference. |
+| Python event-loop workarounds (`_cross_loop`, `_thread_limits`, `loop_lag`, `loop_watchdog`, `gzip_offload`, `metrics_multiworker`, `background_writes`, `permit_wait`, `profiling`) | Tokio multi-threaded runtime + `spawn_blocking` (doc 18 A11). |
 | Embedded pg0 auto-start | P2: optional via `postgresql_embedded`; default requires `HINDSIGHT_API_DATABASE_URL`. |
 
 ### 2.3 Scope tiers
@@ -131,6 +145,7 @@ in `hindsight-system-tests/` as our acceptance test.
 
 ```
 hindsight-rs/
+  rust-toolchain.toml        # Rust 1.100.1 pin, workspace minimum is 1.100
   Cargo.toml                 # [workspace], shared [workspace.dependencies]
   crates/
     hs-core/                 # no I/O except env reading; depended on by everything
@@ -170,7 +185,7 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | HTTP server | `axum` 0.8, `tower`, `tower-http` (trace, cors, compression-gzip, request-id, limit) | |
 | OpenAPI | `utoipa` 5, `utoipa-axum` 0.2 | Must reproduce `reference/openapi.json`. |
 | MCP | `rmcp` 3.x (`server`, `transport-streamable-http-server`, `macros`) | Official SDK. |
-| Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `chrono`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. |
+| Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `time`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. Convert SQLx timestamps to Jiff at the store boundary. |
 | Vectors | `pgvector` 0.4 (`sqlx` feature) | `halfvec` support needed for some indexes. |
 | HTTP client | `reqwest` 0.12 (rustls, json, stream, multipart), `backon` (retry/backoff) | |
 | OpenAI-compatible LLM + embeddings | `async-openai` | Covers ~20 providers via base URL. |
@@ -178,10 +193,10 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | JSON schema for structured output | `schemars` 1.x | Schema *names* must match Python's. |
 | LLM JSON repair | `llm_json` (port of Python `json_repair`) | Last-resort parse, as in `parse_llm_json`. |
 | Local embeddings / rerank | `fastembed` 5.x (ONNX via `ort`), `tokenizers` | bge-small-en-v1.5 (384-d) default; hs-rerank-1 via `UserDefinedRerankingModel`. |
-| Token counting | `tiktoken` (o200k_base default, `count()` w/o alloc) or `tiktoken-rs` | Python uses toktok-rs with tiktoken-identical ids. |
+| Token counting | `tiktoken` 5 (`o200k_base` default, `count` without a token-ID vector) | Checked against the Python toktok-rs corpus. |
 | Date parsing in queries | port of `text2date` with `safetensors` + `ndarray` | 10 MB byte-level seq2seq; ~650 LOC (doc 04). |
-| Dates/timezones | `chrono`, `chrono-tz` | |
-| Cron | `croner` | Mental-model refresh schedules. |
+| Dates/timezones | `jiff` 1.1 (`serde`, `tzdb-bundle-always`) | `Timestamp` for UTC instants, `civil::DateTime` and `TimeZone` for bank-local dates. |
+| Cron | `croner` 5 (`std`, `jiff`, default features disabled) | Mental-model refresh schedules. |
 | Glob/fnmatch | `globset` | Consolidation strategy tag patterns, writable-tag patterns. |
 | Object storage | `object_store` (aws, gcp, azure) | Same engine Python's `obstore` wraps. |
 | File→markdown | `kreuzberg` (pdf, office, excel, html features) | Replaces markitdown; verify crates.io publication status first, else sidecar. |
@@ -212,13 +227,16 @@ Anything not listed: prefer std / a few lines over a new dependency.
 - **"ponytail" rule**: Python carries many hard-won edge-case fixes (issue numbers in
   comments). Port the behaviour, not the history. When skipping an edge case, leave
   `// ponytail: skipped <issue#> — <what breaks>` so it is greppable.
+  If a user could notice the skip, also add a row to doc 19.
+- **Deviations**: every intended difference from the Python reference is registered in
+  [doc 19](19-deviations.md) (rule in `AGENTS.md` §1). Unlisted differences are bugs.
 
 ## 6. Delivery plan and parallelism
 
 ```
 W0 (1 agent, ~1 wk) ─ workspace, hs-core types+config, hs-store baseline migration + pool,
                       test harness (testcontainers), prompts/ dir, CI.
-                      ▼ freezes: domain types, Config, Store trait signatures, Error.
+                      ▼ freezes: domain types, Config, PgStore method signatures, Error.
 W1 (6 parallel)     ─ A store repos │ B LLM providers │ C embed/rerank/text2date
                       D HTTP skeleton + DTOs + OpenAPI diff │ E ops/worker framework
                       F telemetry/metrics/health

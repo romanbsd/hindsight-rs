@@ -29,6 +29,13 @@ app factory/lifespan ~L4700–5300, routes after), `api/unknown_params.py`,
   for P0/P1 paths; P2 paths listed in an allowlist until implemented.
 - All public routes under `/v1/default/…`; health at `/health`, `/live`, `/ready`,
   `/version`, `/metrics`.
+- **Web UI acceptance:** the control plane (`hindsight/hindsight-control-plane`, Next.js)
+  is used unmodified. Its server side calls this API through the generated TS client
+  (`HINDSIGHT_CP_DATAPLANE_API_URL`, optional `HINDSIGHT_CP_DATAPLANE_API_KEY`) and gates
+  features on `/version` flags (doc 16 §6). Its own `tests/` are vitest unit tests with
+  mocked fetch, so they don't exercise this server; compatibility rests on the OpenAPI
+  diff plus a W4 smoke run: control plane pointed at the Rust server, every page opened
+  on a seeded bank, no failed API calls in its server log.
 - Request models: `#[serde(default)]` for every optional field with the same default as
   Python; **unknown fields are accepted and ignored** (not `deny_unknown_fields`) but
   reported in an `x-ignored-params` response header (comma-joined names, query + body,
@@ -95,6 +102,10 @@ One `impl IntoResponse for hs_core::Error` (doc 01 §3). Body is always FastAPI-
 | Prompt preview | `/prompts/preview` | 05 | P1 |
 
 Each handler is thin: parse → `ctx` → `engine.method(...)` → map to response model.
+**One request type per engine operation** (doc 18 A7), defined next to the engine method
+(`hs-engine::ops::RecallInput`, …) with serde + `ToSchema`; HTTP and MCP both deserialize
+into it, so their fields can't drift (Python needs a test for that). Partial-update inputs
+use `Option<Option<T>>` (absent vs explicit null).
 Response models live in `hs-api::models` with `#[derive(Serialize, Deserialize, ToSchema)]`;
 engine types are converted, not exposed, so engine refactors don't move the contract.
 

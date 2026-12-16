@@ -9,6 +9,9 @@ Python references: `config.py`, `config_resolver.py`, `models.py` (`RequestConte
 
 ## 1. Workspace
 
+`rust-toolchain.toml` pins Rust 1.100.1 for local development and CI. All crates inherit
+`rust-version = "1.100"` from the workspace and accept other 1.100 patch releases.
+
 ```toml
 # Cargo.toml (root)
 [workspace]
@@ -17,7 +20,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
@@ -25,13 +28,14 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
+jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 figment = { version = "0.10", features = ["env"] }
+tiktoken = { version = "5.9.2", default-features = false, features = ["vocab-o200k_base", "vocab-cl100k_base"] }
 dotenvy = "0.15"
 # … the rest per crate specs; always add new deps here and use `workspace = true`.
 ```
@@ -45,6 +49,8 @@ OpenAPI diff job (doc 11), system-tests job (doc 17).
 Plain serde structs/enums shared by store, engine and api. No behaviour.
 
 ```rust
+use jiff::Timestamp;
+
 pub type BankId = String;
 pub type DocumentId = String;
 pub type ChunkId = String;           // "{bank_id}_{document_id}_{chunk_index}"
@@ -52,7 +58,7 @@ pub type MemoryId = uuid::Uuid;
 pub type EntityId = uuid::Uuid;
 pub type OperationId = uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FactType { World, Experience, Observation }
 
@@ -63,7 +69,11 @@ pub enum TagsMatch { Any, All, AnyStrict, AllStrict, Exact }   // default Any
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TagGroup {                     // mirrors engine/search/tags.py TagGroup*
-    Leaf { tags: Vec<String>, #[serde(default)] r#match: TagsMatch },
+    Leaf {
+        tags: Vec<String>,
+        #[serde(default = "strict_leaf_match")] r#match: TagsMatch,
+        #[serde(default)] resolve: TagResolution, // exact (default) or fuzzy
+    },
     And { and: Vec<TagGroup> },
     Or { or: Vec<TagGroup> },
     Not { not: Box<TagGroup> },
@@ -83,20 +93,21 @@ pub struct TokenUsage { pub input_tokens: u64, pub output_tokens: u64, pub total
 pub struct MemoryUnit {                 // row shape of memory_units (doc 02)
     pub id: MemoryId, pub bank_id: BankId, pub document_id: Option<DocumentId>,
     pub chunk_id: Option<ChunkId>, pub text: String, pub context: Option<String>,
-    pub fact_type: FactType, pub event_date: Option<DateTime<Utc>>,
-    pub occurred_start: Option<DateTime<Utc>>, pub occurred_end: Option<DateTime<Utc>>,
-    pub mentioned_at: Option<DateTime<Utc>>, pub tags: Vec<String>,
+    pub fact_type: FactType, pub event_date: Option<Timestamp>,
+    pub occurred_start: Option<Timestamp>, pub occurred_end: Option<Timestamp>,
+    pub mentioned_at: Option<Timestamp>, pub tags: Vec<String>,
     pub metadata: serde_json::Map<String, Value>, pub proof_count: Option<i32>,
-    pub source_memory_ids: Vec<MemoryId>, pub observation_scopes: Option<Value>,
-    pub attachment_ids: Vec<String>, pub created_at: DateTime<Utc>, pub updated_at: DateTime<Utc>,
-    pub consolidated_at: Option<DateTime<Utc>>, /* … remaining columns as Option<> */
+    pub source_memory_ids: Option<Vec<MemoryId>>, pub observation_scopes: Option<Value>,
+    pub attachment_ids: Vec<String>, pub created_at: Timestamp, pub updated_at: Timestamp,
+    pub consolidated_at: Option<Timestamp>, /* … remaining columns as Option<> */
 }
 ```
 
 Add structs for `Bank`, `Document`, `Chunk`, `Entity`, `MemoryLink`, `MentalModel`,
 `Directive`, `AsyncOperation`, `Webhook` mirroring `reference/schema.sql` exactly
 (doc 02 §3 lists every column). API DTOs are **separate** types in `hs-api` (doc 11) —
-don't put `utoipa` derives on domain types.
+Domain types carry serde support. The `PgFactType` adapter in `hs-store` binds
+the existing lowercase PostgreSQL text values.
 
 ## 3. Errors
 
@@ -114,7 +125,8 @@ pub enum Error {
     #[error("overloaded: {0}")]           Overloaded(String),        // 503/429 admission control
     #[error("upstream: {0}")]             Upstream(String),          // 502/503 provider failures
     #[error("cancelled")]                 Cancelled,
-    #[error(transparent)]                 Db(#[from] sqlx::Error),   // behind feature in hs-store; here a boxed source
+    #[error("write inputs changed; replan required")] Replan,     // D-030, internal retry
+    #[error("{0}")]                       Db(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]                 Other(#[from] anyhow::Error), // 500
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -156,14 +168,30 @@ impl RequestContext {
   (`HINDSIGHT_API_RETAIN_CHUNK_SIZE` → `retain_chunk_size`). Exceptions exist (search
   `ENV_` constants whose suffix ≠ field name in `config.py`); handle them with
   `#[serde(alias)]`.
-- Load order: process env > `.env` in CWD (`dotenvy`, non-overriding) > defaults.
-- Implementation: one `#[derive(Deserialize)] struct HindsightConfig` with
-  `#[serde(default = ...)]` per field, loaded via
-  `Figment::from(Serialized::defaults(HindsightConfig::default())).merge(Env::prefixed("HINDSIGHT_API_"))`.
-  Custom deserializers for: comma lists (`"a,b"` → `Vec<String>`), JSON-valued vars
-  (`HINDSIGHT_API_CONSOLIDATION_STRATEGIES`, `..._RETAIN_STRATEGIES`, `..._ENTITY_LABELS`,
-  `..._RECALL_STRATEGY_BOOSTS`), booleans (`true/false/1/0/yes/no`), and numbered
-  multi-LLM members (`HINDSIGHT_API_LLM_<n>_*`, doc 03 §6).
+- Load order (D-022): process env > `.env` in CWD (`dotenvy`, non-overriding) > defaults.
+- **Single source per field (doc 18 A6).** Python defines a field in ~6 places (`ENV_*`,
+  `DEFAULT_*`, dataclass, `from_env`, `_CONFIGURABLE_FIELDS`, docs, `.env.example`). Rust
+  declares each field once in a `config_fields!` table:
+  ```rust
+  config_fields! {
+      static_fields {
+          worker_poll_interval_ms: i64 = 5_000, "WORKER_POLL_INTERVAL_MS", "Fallback poll interval (D-021).";
+      }
+      bank_fields {
+          retain_chunk_size: i64 = 3000, "RETAIN_CHUNK_SIZE", "Max chars per extraction chunk.";
+      }
+  }
+  ```
+  A `macro_rules!` macro (no proc-macro crate) generates the `HindsightConfig` struct and
+  `Default`, the `CONFIGURABLE_FIELDS` list (§5.2), and `ConfigField` metadata. A
+  `hindsight-admin config-docs` command renders `docs/configuration.md` and `.env.example`
+  from the metadata; CI fails if the checked-in files differ.
+- The table generates the defaults, field readers, typed bank overrides, and metadata.
+  Figment's `Env` provider supplies raw environment strings. Field readers decode
+  comma lists, JSON and booleans. The LLM slot table documents shared settings and
+  reads base and numbered operation overrides. Aliases are normalized before parsing.
+- Startup config rejects unsupported backends and provider modes (D-001 through D-005,
+  D-008 and D-009). Worker fallback polling and the vector threshold use D-021 and D-020.
 - **Do not port all 621 at once.** W0 ports the fields needed by P0 (≈150; grep each P0
   module's `config.` uses). Unknown `HINDSIGHT_API_*` vars are ignored with one debug log,
   exactly like Python. Add fields with the module that needs them.
@@ -215,18 +243,17 @@ reflect_kb_search_apply_tags
 Implementation sketch (no reflection needed):
 
 ```rust
-pub struct ConfigResolver { global: Arc<HindsightConfig>, store: Arc<dyn BankConfigStore>,
-                            tenant: Option<Arc<dyn TenantConfigProvider>>, cache: moka::future::Cache<(Schema,BankId), Arc<HindsightConfig>> }
+// Atomic config persistence is the narrow boundary used by this resolver.
+pub struct ConfigResolver { /* global config, bank store, tenant hook, row cache */ }
 impl ConfigResolver {
-    /// serde_json::to_value(global) → merge tenant overrides → merge bank overrides
-    /// (only CONFIGURABLE keys) → serde_json::from_value::<HindsightConfig>()
+    /// Apply typed tenant and bank overrides over the shared defaults.
     pub async fn resolve(&self, bank: &str, ctx: &RequestContext) -> Result<Arc<HindsightConfig>>;
     pub async fn get_bank_config(&self, bank, ctx) -> Result<BankConfigView>;   // {config, overrides}; secrets filtered
     pub async fn validate_updates(&self, bank, updates: Map<String,Value>, ctx) -> Result<Map<String,Value>>;
     pub async fn update(&self, bank, updates, ctx) -> Result<BankConfigView>;   // creates bank if missing
     pub async fn reset(&self, bank, ctx) -> Result<()>;
 }
-pub const CONFIGURABLE_FIELDS: &[&str] = &[ /* list above */ ];
+pub const CONFIGURABLE_FIELDS: &[&str] = /* generated by config_fields! from the `bank` rows (§5.1) */;
 ```
 
 Validation rules to port (each is a small fn in `config_resolver.py`): unknown key → 400,
@@ -234,8 +261,17 @@ type mismatch → 400, recall budget bounds (`min ≤ max`, ratios in (0,1]), di
 1..=5, `consolidation_strategies` shape (doc 08 §6), `page_default_trigger` and
 `reflect_default_options` against their request models, retain strategy chunking
 (`apply_strategy`). Writes are refused when `enable_bank_config_api=false` (reads always ok).
-Cache invalidation: on update/reset, and TTL 5 s for multi-instance consistency (Python
-resolves on every request; a short TTL is an acceptable ponytail with a comment).
+Strictly decode incoming patch fields before opening the write transaction. Re-read
+the current row and validate cross-field constraints inside the transaction. Use the
+same projected configuration for the response. Preserve legacy stored aliases and
+values on reads, and let a top-level JSON null clear a bank override.
+
+Cache parsed, positive bank rows by PostgreSQL schema and bank. Concurrent reads of
+a missing entry share a load. Updates and resets invalidate only the affected key.
+In-flight reads keep their detached cache slot, which prevents them from replacing a
+newer cached row. Engine reads use a five-second default TTL (D-040), configurable
+with `HINDSIGHT_API_BANK_INFO_CACHE_TTL_SECONDS`. A zero TTL disables caching.
+Config API views and tenant hooks read fresh values.
 
 Legacy columns: `banks.disposition` (JSONB) and `banks.mission` predate config. Bank profile
 reads merge them: config override wins, else column, else default (port
@@ -251,7 +287,9 @@ item only (`config_resolver.py::apply_strategy`).
 
 - Directory `prompts/` at workspace root, one file per prompt constant, named
   `<area>__<python_constant>.txt` (e.g. `retain__concise_guidelines.txt`).
-- Loaded with `include_str!` into `pub const`s in the owning engine module.
+- Loaded with `include_str!` into `pub const`s in the owning engine module. Run
+  `python3 scripts/golden/prompts.py` to regenerate both the assets and bindings
+  from the pinned Python submodule. CI checks the generated files byte-for-byte.
 - Python composes prompts with `str.format` and f-strings. Use `str::replace("{name}", v)`
   in the same order; watch for doubled braces `{{ }}` in Python templates (literal braces)
   — convert them to single braces in the `.txt` file and never pass those through
@@ -268,24 +306,34 @@ pub fn count(text: &str) -> usize;                 // encoding from config, defa
 pub fn truncate(text: &str, max_tokens: usize) -> &str;
 ```
 
-Use the `tiktoken` crate (has non-allocating `count`). Encodings supported:
-`o200k_base` (default), `cl100k_base`. Budgets everywhere (recall `max_tokens`, chunk
-budgets, consolidation source-fact budgets) go through this module — counts must match
-Python's for parity tests, so add a golden test with 20 multilingual strings whose counts
-were produced by the Python `token_encoding.count_tokens`.
+Enable `o200k_base` (default) and `cl100k_base` in `tiktoken`. `count` skips
+the token-ID vector, and truncation measures the prefix from token byte lengths
+before checking UTF-8 boundaries and the resulting token budget. All token
+budgets use this module. Golden fixtures generated from Python cover 20 multilingual
+strings and truncation at Unicode boundaries.
 
 ## 8. Time helpers
 
-`hs_core::time`: `utc_now()`, ISO parse accepting `Z`/offset/naive (naive interpreted in
-the bank timezone), `parse_datetime_flexible` port from `orchestrator.py`, and the
-"Month Year" formatter used for embedding text (`format_readable_date`, `%B %Y`).
+`hs_core::time` uses `jiff::Timestamp` for UTC instants and `jiff::civil::DateTime`
+with `jiff::tz::TimeZone` for bank-local input. `utc_now()` returns a `Timestamp`.
+`parse_iso` accepts `Z`, explicit offsets, and naive timestamps. Naive timestamps
+use the bank timezone, with the same DST gap and fold handling as Python's
+`ZoneInfo` default. The bundled IANA database is available as a fallback.
+`parse_datetime_flexible` also accepts typed civil datetimes, zoned datetimes,
+and instants. `format_readable_date` takes a `jiff::ZonedDateTime` and formats
+the local month and year (`%B %Y`) for embedding text.
+
+Use Croner's Jiff backend to validate page refresh schedules. SQLx timestamp
+conversion belongs in `hs-store` (doc 02 §1).
 
 ## 9. Deliverables / done criteria
 
 - Workspace compiles with all six crates (empty modules OK).
+- `hindsight-admin config-docs --check` verifies `docs/configuration.md` and
+  `.env.example`.
 - `HindsightConfig::from_env()` loads P0 fields; unit tests for list/JSON/bool parsing,
   per-op LLM slot fallback, and `CONFIGURABLE_FIELDS` merge semantics (port
   `tests/test_hierarchical_config.py` cases).
 - `RequestContext`, `Error`, domain types, `tokens`, `time`, `prompt` modules with tests.
-- `prompts/` populated for retain, consolidation, reflect, mental-model refresh (copy-paste
-  job; one agent can do it in parallel with the rest of W0).
+- `prompts/` populated for retain, consolidation, reflect, and mental-model refresh.
+  `python3 scripts/golden/prompts.py --check` verifies assets and bindings.

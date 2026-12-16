@@ -27,6 +27,9 @@ Python references: `engine/memory_engine.py` (document methods ~L10650–11500:
 
 ## 2. Memory curation
 
+All writes in this doc (deletes, bulk deletes, curation, imports) commit through
+`PgStore::with_bank_commit` (doc 02 §5), same as retain and consolidation.
+
 - `PATCH /memories/{id}` edit text/tags/dates: archive old row into
   `invalidated_memory_units`, recompute embedding + `search_vector` (`apply_edit`), reset
   `consolidated_at`, audit.

@@ -13,9 +13,15 @@ Python references: `alembic/versions/*` (129 migrations), `migrations.py`,
 
 | Crate | Use |
 |---|---|
-| `sqlx` 0.8 (`postgres`, `runtime-tokio`, `tls-rustls`, `uuid`, `chrono`, `json`, `migrate`, `macros`) | Pool, queries, migrations. |
+| `sqlx` 0.8 (`postgres`, `runtime-tokio`, `tls-rustls`, `uuid`, `time`, `json`, `migrate`, `macros`) | Pool, queries, migrations. |
 | `pgvector` 0.4 (`sqlx`) | `Vector` / `HalfVector` bind & decode. |
 | `moka` (future) | Small caches (bank existence, aliases). |
+
+Domain timestamps are `jiff::Timestamp`. At the SQLx 0.8 boundary, use
+`time::OffsetDateTime` for PostgreSQL `timestamptz`. Convert through Unix
+nanoseconds with checked constructors in both directions. Keep that adapter
+inside `hs-store`. Use `PgFactType` to bind and decode the existing `fact_type`
+text column.
 
 Use `sqlx::query_as::<_, Row>(SQL)` with SQL in `const` strings for most queries; use
 `query!` macros only where the offline cache (`.sqlx/`, `cargo sqlx prepare`) is set up
@@ -54,7 +60,8 @@ CASCADE` from `banks`). Summary of what each table is for:
 | `entity_cooccurrences` | (`e1`<`e2`) counts | entity resolution scoring |
 | `memory_links` | `from_unit_id`,`to_unit_id`,`link_type` CHECK, `entity_id`, `weight` ∈ [0,1] | graph arm |
 | `graph_maintenance_queue`, `entity_maintenance_queue` | work queues after deletes | doc 10 |
-| `observation_history`, `observation_sources` | observation versions / evidence | doc 08 |
+| `observation_history` | observation versions | doc 08 |
+| `observation_sources` | Oracle-only evidence junction; **PG never reads or writes it** (evidence is `memory_units.source_memory_ids`). Keep the table, don't use it (doc 18 A14). | |
 | `mental_models` | standing documents (+ pages). `subtype` ∈ structural/emergent/pinned/learned, `trigger` jsonb, `structured_content` jsonb, generated `search_vector` | doc 09 |
 | `mental_model_history`, `mental_model_versions` | content history | |
 | `knowledge_pages` | folder/page tree (`kind` folder\|page, `mental_model_id`) | doc 09 |
@@ -67,6 +74,11 @@ CASCADE` from `banks`). Summary of what each table is for:
 | `sessions`, `session_turns`, `session_moments` | P2 | doc 15 |
 | `kb_documents`, `kb_passages`, `kb_passage_vectors`, `kb_staged_*` | P2 knowledge banks | doc 15 |
 | `learnings`, `pinned_reflections` | legacy names (renamed to mental models); keep tables untouched | |
+
+`memory_units` carries 18 secondary indexes plus the per-bank HNSW, so every insert
+maintains ~20 indexes. Three look redundant (`idx_memory_units_bank_id`,
+`idx_memory_units_fact_type`, `idx_memory_units_event_date`); dropping them is deferred to
+the W2 benchmark gate (doc 18 B1). The baseline keeps them.
 
 ### 3.1 Write-path invariants
 
@@ -83,13 +95,20 @@ CASCADE` from `banks`). Summary of what each table is for:
 
 ### 3.2 Vector indexes (per bank)
 
-No global HNSW on `memory_units`. Each bank gets **three partial HNSW indexes**, one per
+No global HNSW on `memory_units`. Large banks get **three partial HNSW indexes**, one per
 fact type: `CREATE INDEX … ON memory_units USING hnsw (embedding vector_cosine_ops)
 WHERE fact_type = '<t>' AND bank_id = '<bank>'`, named from `banks.internal_id`
-(`engine/vector_index_health.py::_bank_index_name`). With
-`HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=0` (default) they are created in the bank-create
-transaction and dropped on bank delete. Non-zero threshold → built lazily by the
-`vector_index_maintenance` task with `CREATE INDEX CONCURRENTLY` (P1, doc 10).
+(`engine/vector_index_health.py::_bank_index_name`), dropped on bank delete.
+
+**Rust default differs from Python (doc 18 A1):** `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`
+defaults to **10 000** (Python: 0 = eager at bank creation). Partial indexes are one per
+bank per fact type on one table; the planner checks every one on every `memory_units`
+query, so eager creation makes planning cost grow with bank count. Below the threshold,
+semantic search is an exact scan over `idx_memory_units_bank_fact_type`; at or above it the
+`vector_index_maintenance` task (doc 10) builds the indexes with `CREATE INDEX
+CONCURRENTLY`. Banks that already have indexes (Python-created) keep them. The semantic
+SQL is identical in both modes — the planner picks the index when it exists. Tune the
+threshold at the W2 benchmark gate (doc 18 §5).
 ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
 `hnsw.iterative_scan` when enabled (`_vector_index.py::ann_search_tuning_settings`).
 
@@ -114,12 +133,27 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   Every migration must be idempotent (`IF NOT EXISTS`) because it may run per tenant schema.
 
-## 5. Store API (trait + PG impl)
+## 5. Store API (concrete `PgStore`)
 
-One trait per aggregate keeps parallel work conflict-free. All methods are `async`, take
-`&Schema` and return `hs_core::Result`. Engine holds `Arc<PgStore>` which implements all
-of them (a `trait Store: BankRepo + UnitRepo + … {}` umbrella). Signatures below are the
-W0 freeze; bodies are W1.
+One concrete `PgStore` (doc 18 A8 — no storage trait layer, no dialect abstraction).
+The groups below are **modules** (`hs-store/src/{banks,documents,units,…}.rs`, each an
+`impl PgStore` block) so agents work in separate files; the `trait` blocks below only
+document the W0-frozen signatures. All methods are `async`, take `&Schema` and return
+`hs_core::Result`. Engine tests run against a real PG (testcontainers), so no mock store.
+
+**Per-bank commit lock (doc 18 A3).** Every write path (retain Phase 2, delta/append,
+consolidation apply, curation, deletes, imports) commits through one helper:
+```rust
+/// Runs `f` in a transaction holding `pg_advisory_xact_lock(hashtext('bank:'||schema||':'||bank))`.
+/// Keep `f` short: no LLM/embedding/HTTP calls inside.
+pub async fn with_bank_commit<T>(&self, s: &Schema, bank: &str,
+    f: impl for<'t> AsyncFnOnce(&'t mut PgTx) -> Result<T>) -> Result<T>;
+```
+Inside, the caller re-reads the version marker it planned against (document
+`content_hash`, the source facts' `updated_at`) and returns `Error::Replan` if it moved; the
+caller re-plans (bounded retries). This replaces Python's bespoke rechecks
+(`_chunks_moved_since_plan`, `ConcurrentAppendConflict`, `_sources_changed_since_read`,
+`bulk_reassert_entities`) and link lock-ordering. Reads never take the lock.
 
 Group A1 — banks & config
 ```rust
@@ -152,7 +186,7 @@ trait UnitRepo {
   async fn update_unit(&self, s, bank, id, edit:&UnitEdit) -> Result<MemoryUnit>; // archives old row
   async fn delete_units(&self, s, bank, ids) -> Result<DeleteOutcome>;
   async fn semantic_neighbors(&self, s, bank, emb:&[f32], fact_type, k, min_sim, exclude:&[MemoryId]) -> Result<Vec<(MemoryId,f32)>>;
-  async fn temporal_neighbors(&self, s, bank, at:DateTime<Utc>, window_hours, k) -> Result<Vec<(MemoryId,DateTime<Utc>)>>;
+  async fn temporal_neighbors(&self, s, bank, at:Timestamp, window_hours, k) -> Result<Vec<(MemoryId,Timestamp)>>;
 }
 ```
 Group A4 — entities: `find_entity_candidates(names, min_trgm_sim)` (pg_trgm `similarity()`
@@ -161,7 +195,8 @@ on `lower(canonical_name)`, non-label only), `cooccurrences(entity_ids)`,
 `get_entity`, `entity_graph`.
 
 Group A5 — recall arms (doc 06): `semantic_bm25_combined(...)`,
-`temporal_candidates(...)`, `link_expansion(...)`, `fetch_chunks`, `fetch_entities_for_units`.
+`temporal_candidates(...)`, `link_expansion(...)`, and one `hydrate_results(ids, include)` query
+returning entities, chunks, source facts and attachments together (doc 18 A12).
 These mirror `engine/memories/pg/recall.py` and `link_expansion.py` one-to-one.
 
 Group A6 — consolidation & observations (doc 08): `unconsolidated_units(bank, scopes, limit)`,
@@ -212,3 +247,9 @@ random tag sets/groups and checks SQL == in-memory on a real PG.
 - Adoption path tested: start Python image → run migrations → start Rust server against it.
 - Per-group repository tests on testcontainers `pgvector/pgvector:pg17`.
 - Tag-filter property test passes.
+- `with_bank_commit`: two concurrent committers on one bank serialize (second observes
+  the first's writes); different banks don't block each other; a `Replan` is returned when
+  the version marker moved.
+- Vector index threshold: a bank below `VECTOR_INDEX_MIN_ROWS` has no partial index and
+  semantic search still returns exact results; crossing it enqueues
+  `vector_index_maintenance`.

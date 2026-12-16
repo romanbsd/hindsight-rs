@@ -65,6 +65,12 @@ pub trait Reranker: Send + Sync {
 | `rrf` | passthrough (no scores; recall uses RRF-derived scores) | P0 |
 | `flashrank`, `jina-mlx`, `litellm-sdk` | not ported | — |
 
+Measure-first (doc 18 B4): the local reranker scores up to 300 pairs per recall and is
+recall's main CPU cost. Candidates: a `BatchingReranker` wrapper that collects concurrent
+`rerank` calls for ≤ 5 ms into one ONNX run (same pattern as `CoalescingEmbedder`), an int8
+ONNX export, and per-budget candidate caps (`reranker_max_candidates_{low,mid,high}`
+already exist). Gate on Spearman ≥ 0.99 vs the Python scores (§5).
+
 Score normalisation (recall depends on it): scores already in [0,1] pass through; otherwise
 `sigmoid(logit)` (`reranking.py`). Failover chain `HINDSIGHT_API_RERANKER_<n>_*` with `rrf`
 as the terminal fallback (P1; port the chain logic from `cross_encoder.py`).
@@ -108,7 +114,7 @@ Port plan (one agent, ~650 LOC + tests):
    decode op-for-op from `runtime.py` (MAX_BYTES 256, MAX_OUT 24, `MIN_CONFIDENCE` 0.5,
    vocabulary construction must be byte-identical incl. the "added later" tail).
    Alternative if numerics are painful: `candle-core` (CPU) — same weights file.
-2. `dates/resolve.rs`: port `resolve.py` (344 LOC) with `chrono`; embed `holidays.json`
+2. `dates/resolve.rs`: port `resolve.py` (344 LOC) using Jiff civil dates and bank timezones. Embed `holidays.json`
    with `include_str!`.
 3. Ship `model.safetensors` via build-time download into `OUT_DIR` (checksum-pinned) or
    `include_bytes!` from a git-LFS path — decide in W0 (licence: check the HF repo).

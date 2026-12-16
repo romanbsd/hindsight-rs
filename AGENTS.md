@@ -7,7 +7,8 @@ Build correct, secure, efficient, idiomatic Rust that is easy to understand, tes
 - Read existing code, manifests, CI, tests, and local instructions before editing.
 - Make the smallest coherent change; preserve behavior and public API compatibility unless explicitly changing them. Avoid unrelated refactors, churn, and new dependencies.
 - Fix root causes, not symptoms. Add regression tests for bugs. Do not leave placeholders, silently skip failures, or claim unverified results.
-- Follow the project's edition, minimum supported Rust version (MSRV), toolchain, target platforms, and feature policy. For new projects, default to current stable Rust.
+- The Python server in `hindsight/` is the reference implementation. Match its behavior unless `docs/19-deviations.md` lists the difference. Any change that makes Rust behave differently from the reference (removed feature, changed default, different API/DB/config/LLM-visible behavior, deliberately skipped edge case a user could notice) must add or update a row in `docs/19-deviations.md` in the same change, and cite the row id (`D-NNN`) in the spec, code comment, or test that implements it. An unlisted difference is a bug.
+- Use the Rust 1.100.1 default pinned in `rust-toolchain.toml`. The workspace supports Rust 1.100 patch releases. Follow the project's edition, target platforms, and feature policy.
 
 ## 2. Design and idioms
 
@@ -62,4 +63,5 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps
 
 - Use the supported feature/target matrix instead of --all-features when features are incompatible; also test default and minimal configurations where applicable. Verify MSRV and cross-platform targets in CI as promised.
 - Keep compilation and Clippy warning-free. Never broadly suppress lints or weaken tests to make checks pass; narrow exceptions require justification.
+- Coverage: run `make coverage` (needs `cargo-llvm-cov`; all features, whole workspace) for any change to logic. It prints a per-file summary and writes `target/llvm-cov/html/index.html`. Check the changed files: every new or changed branch, error path, and edge case should be exercised by a test; uncovered lines need either a test or a stated reason in the change description (e.g. needs a live provider, covered by system tests). Do not add tests that only execute code without asserting behavior to raise the number. Report the coverage of the changed files when completing the task.
 - Run relevant security checks, benchmarks, and specialized tests for the change. Report exact checks run, failures, and any remaining verification gaps.
