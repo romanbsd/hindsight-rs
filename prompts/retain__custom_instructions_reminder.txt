@@ -1,0 +1,1 @@
+Extract only what the extraction instructions above ask for. Anything they leave out must not become a fact.

@@ -1,0 +1,9 @@
+## INPUT
+
+### New facts
+
+{facts_text}
+
+### Existing observations
+
+{observations_text}

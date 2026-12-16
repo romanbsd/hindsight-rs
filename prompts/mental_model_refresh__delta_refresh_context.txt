@@ -1,0 +1,6 @@
+You are writing a document called "{name}". ONLY include content that directly answers the topic query. Discard observations that are tangential or off-topic — retrieval may return loosely related content that does not belong in this document.
+
+Quality guidelines:
+- Preserve concrete examples, before/after pairs, and sample sentences from the observations. These teach more than abstract rules.
+- If observations contain illustrative examples (e.g. ✅/❌ pairs, rewrites, sample phrases), include them in your answer.
+- Structure the document around the topic, not around the sources.

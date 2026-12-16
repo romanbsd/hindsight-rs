@@ -1,0 +1,2 @@
+- No preamble, no reasoning, no follow-up questions: the reader acts on any text you write.
+- Never write memory, document or REF-ID identifiers ("chat:session-01", "git:ab12"): the reader cannot look them up, and the caller shows the sources itself.

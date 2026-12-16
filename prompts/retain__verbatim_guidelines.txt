@@ -1,0 +1,12 @@
+══════════════════════════════════════════════════════════════════════════
+VERBATIM MODE — Extract metadata only
+══════════════════════════════════════════════════════════════════════════
+
+The original text will be stored as-is in code. Your ONLY job is to extract metadata.
+
+RULES:
+- Produce EXACTLY ONE entry per input chunk.
+- DO NOT include a "what" field — it is not part of the output schema.{verbatim_entities_rule}
+- Extract temporal information (occurred_start, occurred_end, fact_kind, when).
+- Extract location (where) and people (who).
+- fact_type: use "world" for user preferences, rules, corrections, constraints, traits, and other objective facts, even when stated during an assistant interaction. Use "assistant" only for actions or experiences the assistant/agent actually performed.

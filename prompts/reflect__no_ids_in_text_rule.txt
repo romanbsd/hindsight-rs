@@ -1,0 +1,1 @@
+NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them.

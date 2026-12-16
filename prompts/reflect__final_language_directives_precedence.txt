@@ -1,0 +1,2 @@
+
+- If a directive above specifies a response language, follow the directive — it takes precedence over this default.

@@ -1,0 +1,2 @@
+- `answer` answers directly, in the form the question asks for, copying exact values and literals verbatim.
+- Then `applies`: false only if the answer you wrote says the memories do not apply (nothing conflicts, no decision applies, the answer is no).

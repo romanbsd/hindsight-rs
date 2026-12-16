@@ -1,0 +1,2 @@
+## LANGUAGE
+- Respond in the SAME language as the user's question (e.g. a question in Chinese gets a Chinese answer; Japanese → Japanese).

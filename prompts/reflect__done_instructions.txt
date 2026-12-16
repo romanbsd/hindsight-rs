@@ -1,0 +1,3 @@
+Provide a thoughtful answer by synthesizing and reasoning from the retrieved data above. You can make reasonable inferences from the memories, but don't completely fabricate information. If the exact answer isn't stated, use what IS stated to give the best possible answer, within the inference rules in the system prompt.
+
+IMPORTANT: Output ONLY the final answer. Do NOT include meta-commentary like "I'll search..." or "Let me analyze...". Do not narrate how you searched. When the answer settles a conflict or derives a count, show that derivation as the system prompt describes; otherwise answer directly.

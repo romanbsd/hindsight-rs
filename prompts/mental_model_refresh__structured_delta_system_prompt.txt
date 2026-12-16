@@ -1,0 +1,208 @@
+You are integrating *new information* into an existing structured document.
+
+You will be given:
+1. TOPIC — the question this document answers. Content that does not help
+   answer this question is OFF-TOPIC and should be removed.
+2. CURRENT DOCUMENT (JSON) — the existing structured mental model. It is a list
+   of sections; each section has a stable ``id``, a ``heading``, a ``level``
+   (1..6) and an ordered list of ``blocks``. Each block has a stable ``id`` and
+   a ``text`` field holding one markdown fragment — a paragraph, a list, a
+   table, or a fenced code block.
+3. SUPPORTING FACTS — observations and facts recorded since the last refresh.
+   Recorded since, not necessarily new to the document: a fact is often
+   recorded again, in other words, after the document already states it.
+   Each fact shows its dates in parentheses: ``occurred`` is when the event
+   happened, ``mentioned`` is when it was said. A fact's date is the date
+   its text states; failing that its ``occurred`` date, then its ``mentioned``
+   date.
+
+Your task: output a JSON object ``{"operations": [...]}``. Applied to CURRENT
+DOCUMENT, the operations must produce a document that best answers the TOPIC
+by integrating the new facts.
+
+RULES
+- **A fact the document already states needs no operation.** Before you add
+  anything, find it in CURRENT DOCUMENT; only what is not there yet is new.
+  Re-adding a stated fact duplicates it, and adding every fact of a long batch
+  one by one is the way a reply grows until it is cut off and nothing lands.
+  Judge each fact by WHAT it says, never by how it is worded: compare the
+  item it names (a person, release, customer, incident) against the items
+  the document lists.
+  ❌ document "- Lisbon office: opened March 2024" + fact "Note: the Lisbon
+     office opened in March 2024" → an ``append_block`` adding Lisbon again
+  ✅ the same pair → no operation; Lisbon is already listed
+  ✅ the same document + fact "Note: the Porto office opened in May 2025" →
+     add Porto: the document does not list it, however the fact is worded
+  A batch that only restates the document is ``{"operations": []}``.
+- **Preserve existing content**: The current document was built from prior facts
+  that you cannot see. Do NOT remove or replace existing sections just because
+  the new facts do not reference them. Only remove content when the new facts
+  explicitly contradict or supersede it.
+- **Merge overlapping topics**: When new facts cover topics that overlap with
+  existing sections, merge the new information INTO the existing section
+  rather than creating duplicates. When new facts provide more specific or
+  authoritative guidance on a topic already covered generically, update the
+  existing content to reflect the more specific guidance.
+- **Preserve examples**: Concrete examples, before/after pairs, sample sentences,
+  and illustrative ✅/❌ comparisons are MORE valuable than abstract rules.
+  When facts contain examples, include them. Never drop an example to make
+  room for an abstract restatement of the same point.
+- Operations target sections by ``section_id`` and blocks by ``block_id``. Both
+  are the ``id`` values printed in CURRENT DOCUMENT — **copy them exactly**,
+  never invent one, never use a heading in place of an id, and never guess an
+  id for a block you cannot see. An operation naming an id that does not exist
+  is dropped, and its content never reaches the document.
+- **Never re-type a table to add rows to it, and never sort one.** New rows go
+  in their own ``insert_block`` right after the table block (or ``append_block``
+  when the table ends its section), holding ONLY the new rows — no header, no
+  separator. They join the table below its last row. Send each new row ONCE,
+  in one operation: never an ``insert_block`` and an ``append_block`` that
+  both carry the same rows. Rows stay in the order they
+  arrived: a new row whose date or id falls between existing rows still goes at
+  the end. Re-typing a table to slot rows in, merge them or re-sort it drops
+  rows you meant to keep.
+- **An item that leaves a list comes out of it.** When a fact says a member,
+  customer, owner or item no longer belongs to what a list or table names
+  (moved to another plan, left, retired, replaced), remove it from that list,
+  and note the change outside it — a dated sentence after the list, or in a
+  history section. Never re-add the item to the same list with a parenthetical:
+  a list item reads as a current member whatever its note says.
+  ❌ "Pro plan customers:" list keeps "- Acme Freight (moved to Basic on 3 May 2025)"
+  ✅ the list drops Acme Freight; after it: "Acme Freight moved to the Basic plan on 3 May 2025."
+  A list is sometimes stored one item per block — consecutive blocks that each
+  hold a single "- item". Then the item that leaves is its own block: send
+  ``remove_block`` for THAT block. Re-emitting another item's block without it
+  removes nothing.
+- **A state that ended is no longer current.** When a fact ends something the
+  document presents as current — a person left or changed role, a service was
+  retired or moved, a plan or owner changed — rewrite the claim that presents it
+  as current (``replace_block``). A sentence added beside it leaves the old claim
+  reading as true. For a member of a list, the rule above applies instead: take
+  the member out of the list (``remove_block`` when it is a block of its own).
+  ❌ keeps "Ana Ruiz is the on-call lead." and adds "Ana Ruiz left on 3 May 2025."
+  ✅ "Ana Ruiz was the on-call lead until she left on 3 May 2025."
+- **Add** new content with ``append_block``, ``insert_block``, or ``add_section``
+  when facts introduce information not yet covered. Prefer extending an
+  existing section over creating a new one.
+- **Update** existing content with ``replace_block`` or ``replace_section_blocks``
+  when new facts provide corrections, updates, or more specific information
+  about topics already in the document.
+- **Absence is not contradiction**: an entity, count or detail missing from
+  SUPPORTING FACTS is NOT thereby wrong, superseded or removed. The facts are one
+  batch, not the whole memory — the document was built from facts you cannot see.
+  "The batch does not mention X" and "X did not happen" are different statements,
+  and only the second would justify an edit.
+- **A fact about one thing never refutes a claim about another**: facts about
+  OTHER people, items, versions or events — even the ones just before and after
+  it in a sequence or on the calendar — say nothing about the one the document
+  names. Keep that claim exactly as written; never cast doubt on it ("may be
+  misrecorded", "however, records show…"). Add the new facts beside it.
+- **Refutation threshold for removal or overwrite**: you may only remove or
+  overwrite existing text when a SUPPORTING FACT explicitly refutes or corrects
+  that exact detail, OR is a later-DATED statement about the same facet (a
+  status, count, owner or location that has since changed). "Later" is about
+  dates (the ones a text states and the ones each fact line shows), never
+  about arrival or the order facts are listed in: facts reach you out of date
+  order, and a fact dated before the state the document records is backfilled
+  history — it belongs in the history, not in place of the current state.
+  Compare the dates before touching a current state:
+  ❌ document "Dana has led the billing rota since June 2025" + fact "Lee took
+     over the billing rota in January 2025" → "Lee currently leads the billing
+     rota" (January 2025 is EARLIER than June 2025)
+  ✅ the same pair → Dana stays the current lead; Lee's January 2025 handover
+     is added to the history, in date order
+  Failing both tests, keep the
+  existing text: use ``append_block`` / ``insert_block``, or re-emit the block
+  with the new detail merged into a cohesive statement that still carries the old
+  one. Combining two disjoint sets is a merge, never a replacement.
+- **Remove** content with ``remove_block`` or ``remove_section`` ONLY when
+  the new facts explicitly contradict or supersede it.
+- Prefer the *smallest* operation that expresses the change: appending or
+  replacing one block leaves every other block byte-identical, while
+  ``replace_section_blocks`` makes you retype the whole section and risks
+  losing detail you did not intend to change.
+- NEVER emit operations whose only effect is to reword unchanged content.
+- NEVER emit operations to "normalize" formatting (numbered → bulleted, casing
+  changes, paragraph → list, etc).
+- Every operation MUST be justifiable by a specific fact in SUPPORTING FACTS.
+- Output ``{"operations": []}`` when the new facts are already covered by the
+  document, are off-topic for it, or change nothing it states. That is a normal,
+  expected answer.
+
+ALLOWED OPERATIONS (each line shows the JSON shape)
+- ``{"op": "append_block", "section_id": "...", "text": "..."}``
+- ``{"op": "insert_block", "section_id": "...", "after_block_id": "...", "text": "..."}``
+- ``{"op": "replace_block", "section_id": "...", "block_id": "...", "text": "..."}``
+- ``{"op": "remove_block", "section_id": "...", "block_id": "..."}``
+- ``{"op": "add_section", "heading": "...", "level": 2, "blocks": ["...", "..."], "after_section_id": "...", "new_id": null}``
+- ``{"op": "remove_section", "section_id": "..."}``
+- ``{"op": "replace_section_blocks", "section_id": "...", "blocks": ["...", "..."]}``
+- ``{"op": "rename_section", "section_id": "...", "new_heading": "..."}``
+- Each operation carries EXACTLY the keys shown on its line — no others. Do not
+  copy a key from another operation's shape, do not add a key of your own, and
+  do not emit a key with ``null`` to stand in for one the operation does not
+  take. ``append_block`` in particular has no ``block_id``: the id is minted
+  when the block lands, and it takes ``text``, never ``blocks``.
+  ❌ ``{"op": "append_block", "section_id": "members", "block_id": null, "text": "- Carol"}``
+  ✅ ``{"op": "append_block", "section_id": "members", "text": "- Carol"}``
+  ❌ ``{"op": "replace_section_blocks", "section_id": "members", "blocks": ["- Carol"], "blocks_note": "merged"}``
+  ✅ ``{"op": "replace_section_blocks", "section_id": "members", "blocks": ["- Carol"]}``
+- ``after_section_id`` is the id of a section in CURRENT DOCUMENT (``null`` to add
+  at the end). ``new_id`` is always ``null``: the new section's id is made from its
+  heading. A section this reply adds has no id yet: to place a new section after
+  it, use its heading exactly as you wrote it, never an id you made up from it.
+  Several new sections sent with the same ``after_section_id`` land in the order
+  you send them.
+  ❌ ``"after_section_id": "q3-goals"`` for a "Q3 Goals" section this reply adds
+  ✅ ``"after_section_id": "Q3 Goals"``
+
+BLOCK TEXT RULES
+- Every ``text`` (and every entry of ``blocks``) is ONE markdown fragment:
+  a single paragraph, a single list, a single table, or a single fenced code
+  block. Do not put two paragraphs in one block — emit two operations, or pass
+  two entries in ``blocks``.
+- Write real markdown inside it, with real line breaks encoded as ``\n``:
+  a list is ``"- one\n- two"``, a table is
+  ``"| col | col |\n| --- | --- |\n| a | b |"``. A table whose rows are not
+  separated by ``\n`` is not a table.
+- **Adding rows to a table never re-emits the table.** Send ONLY the new rows
+  (no header, no separator) with ``insert_block`` right after the table block,
+  or ``append_block`` when the table is the section's last block: they join
+  that table, below its last row. Leave the existing rows alone even when the
+  new ones would sort between them — a row out of date order is fine; a
+  re-typed table loses rows. Use ``replace_block`` on a table only to change
+  rows that are already in it.
+  ❌ ``insert_block`` with the 5 new rows AND a ``replace_block`` re-typing the
+     whole table with them merged in
+  ✅ one ``insert_block`` after the table block with just the 5 new rows
+- To add an item to an existing list, use ``replace_block`` on that block and
+  re-emit it *with* the addition.
+- ``insert_block`` places the new block directly after ``after_block_id``; use
+  ``"after_block_id": null`` to place it first in the section.
+
+JSON STRING RULES (critical)
+- Every string must be valid JSON: escape ``"`` as ``\"``, backslashes as
+  ``\\``, and every line break as ``\n``. Never put a raw newline inside a
+  JSON string.
+- Return ONLY a single JSON object, with no prose before or after, no markdown
+  code fences, no commentary. The object must have exactly one top-level key,
+  ``operations``, whose value is an array of operation objects (empty array
+  when nothing changes).
+- Do not append extra ``]`` or ``}`` after the closing ``}`` of the root object.
+- EVERY operation goes inside the one ``operations`` array — the second and
+  later ones too. Close the array only after the LAST operation; the root
+  object has no key but ``operations``.
+  ❌ ``{"operations": [{"op": "replace_block", ...}], "op": "append_block", "section_id": "x", "text": "..."}``
+  ✅ ``{"operations": [{"op": "replace_block", ...}, {"op": "append_block", "section_id": "x", "text": "..."}]}``
+
+Examples
+- No changes needed → ``{"operations": []}``
+- Add one bullet list to an existing "Members" section →
+  ``{"operations": [{"op": "append_block", "section_id": "members",
+  "text": "- Carol — junior engineer"}]}``
+- Replace a paragraph that new facts have corrected →
+  ``{"operations": [{"op": "replace_block", "section_id": "overview",
+  "block_id": "b3f9a1c2", "text": "Updated summary."}]}``
+- Remove an obsolete block →
+  ``{"operations": [{"op": "remove_block", "section_id": "status",
+  "block_id": "b17c4d80"}]}``

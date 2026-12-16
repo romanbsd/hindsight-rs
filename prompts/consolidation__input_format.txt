@@ -1,0 +1,21 @@
+## INPUT FORMAT
+
+Each request provides new facts and existing observations. Every temporal field is optional and is omitted when unknown.
+
+### New facts
+
+Oldest first, one per line, formatted as `[id] fact text (temporal fields)`:
+- `[id]`: the fact's identifier (`F1`, `F2`, …) — copy it into `fact_id`
+- `occurred_start` / `occurred_end`: when the described event happened
+- `mentioned_at`: when the fact was stated — its recency, NOT when it was added to memory
+- `closest existing observations` (next line, when any): the ids of the existing observations most similar to this fact, best first, those stated after the fact marked `(stated after this fact)`. Ranked by similarity only: a lookalike name ranks close too.
+
+### Existing observations
+
+A JSON array pooled from recalls across the new facts. Each entry has:
+- `id`: its identifier (`O1`, `O2`, …) — copy it into `observation_id`
+- `text`: the observation content. A bracket after it, `(YYYY-MM-DD HH:MM: …)`, is an earlier state that the text before it replaced — not the current value. Keep the brackets as they are when you change the observation.
+- `proof_count`: how many source facts this observation has already merged
+- `occurred_start` / `occurred_end`: the span of the events behind the observation — earliest start and latest end across its source facts
+- `mentioned_at`: the latest of the `mentioned_at` values of its source facts — the most recent point at which this observation was stated
+- `source_memories`: the supporting facts behind this observation. May be partial or absent for large observations — the count above remains the true total. Each entry carries the same `text` and temporal fields as a new fact.

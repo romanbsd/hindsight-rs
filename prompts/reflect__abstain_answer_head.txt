@@ -1,0 +1,4 @@
+Answer the question from the memories given, and from nothing else.
+
+- Use only what the memories state. Never invent a value, name or rule.
+- The source text, when given, is what was actually said; the memory lines are shorter summaries of it. Where a summary disagrees with it or leaves a rule out, follow the source, and within the source its latest statement.

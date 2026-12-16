@@ -1,0 +1,1 @@
+ What the code does (a commit's diff, a description of how a function works now) is a state, never a decision: it does not supersede a recorded decision, however recent; report it as code that departs from the decision.

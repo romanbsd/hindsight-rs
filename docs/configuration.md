@@ -199,7 +199,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RETAIN_MISSION` | `retain_mission` | `Option<String>` | Unset | What this bank should pay attention to during extraction. |
 | `HINDSIGHT_API_RETAIN_CUSTOM_INSTRUCTIONS` | `retain_custom_instructions` | `Option<String>` | Unset | Full prompt override for fact extraction (only used when mode is `custom`). |
 | `HINDSIGHT_API_RETAIN_DEFAULT_STRATEGY` | `retain_default_strategy` | `Option<String>` | Unset | Named retain strategy used for items without an explicit strategy. |
-| `HINDSIGHT_API_RETAIN_STRATEGIES` | `retain_strategies` | `Option<JsonObject>` | Unset | JSON object of named retain configuration overrides. |
+| `HINDSIGHT_API_RETAIN_STRATEGIES` | `retain_strategies` | `Option<RetainStrategies>` | Unset | JSON object of named retain configuration overrides. |
 | `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` | `retain_chunk_batch_size` | `i64` | `100` | Max chunks per streaming batch when retain ingests long documents. |
 | `HINDSIGHT_API_RETAIN_MAX_ATTACHMENTS_PER_CHUNK` | `retain_max_attachments_per_chunk` | `i64` | `8` | Max attachments in one extraction chunk. `HINDSIGHT_API_RETAIN_CHUNK_SIZE` budgets text only — a placeholder costs the ~22 characters it occupies and nothing more — so this is what bounds attachments, matching a provider's per-request limit. |
 | `HINDSIGHT_API_STORE_DOCUMENT_TEXT` | `store_document_text` | `bool` | `true` | Persist the raw source text alongside extracted memories. |
@@ -271,18 +271,18 @@ or `HINDSIGHT_API_VLM_*` to override a slot.
 |---|---|---|
 | `PROVIDER` | LLM provider | `"openai"` |
 | `MODEL` | Model name. Unset uses the provider default | Unset |
-| `API_KEY` | Provider credential | Unset |
 | `BASE_URL` | Provider endpoint | Unset |
 | `REASONING_EFFORT` | Provider reasoning setting | Unset |
 | `EXTRA_BODY` | Additional JSON request settings | Unset |
 | `DEFAULT_HEADERS` | JSON object of HTTP headers | Unset |
 | `CACHE_AFFINITY` | Provider cache routing mode | Unset |
+| `API_KEY` | Provider credential | Unset |
 | `VISION` | Override vision support | Unset |
-| `MAX_CONCURRENT` | Concurrent requests | `32` |
+| `TIMEOUT` | Request deadline in seconds | `120.0` |
 | `MAX_RETRIES` | Request retry limit | `3` |
+| `MAX_CONCURRENT` | Concurrent requests | `32` |
 | `INITIAL_BACKOFF` | Initial retry delay in seconds | `1.0` |
 | `MAX_BACKOFF` | Maximum retry delay in seconds | `60.0` |
-| `TIMEOUT` | Request deadline in seconds | `120.0` |
 | `CONNECT_TIMEOUT` | Connection deadline in seconds | `10.0` |
 | `STRICT_SCHEMA` | Request strict structured output | `false` |
 | `TEMPERATURE` | Override operation temperature | Unset |

@@ -1,0 +1,54 @@
+## OUTPUT FORMAT
+
+Return one JSON object: `{"facts": [...one entry per new fact, in order...], "deletes": []}`.
+
+### Example
+
+New facts:
+  [F1] ledger-sink now listens on port 8444. (mentioned_at=2025-05-10)
+    closest existing observations: O1
+  [F2] Thanks, that's really helpful! (mentioned_at=2025-05-10)
+  [F3] Cleo left the on-call rotation on 3 May 2025. (mentioned_at=2025-05-10)
+    closest existing observations: O2, O6
+  [F4] The user has a dog named Rex. (mentioned_at=2025-05-10)
+    closest existing observations: O4
+  [F5] The user said their favorite framework is now React. (mentioned_at=2025-05-10)
+    closest existing observations: O5 (stated after this fact)
+  [F6] ledger-sink is listening on port 8444. (mentioned_at=2025-05-11)
+
+Existing observations:
+  {"id": "O1", "text": "billing-sink listens on port 8336.", "mentioned_at": "2025-04-01"}
+  {"id": "O2", "text": "The on-call rotation is Ana, Ben, Cleo and Dev.", "mentioned_at": "2025-04-01"}
+  {"id": "O3", "text": "Cleo is on call on Mondays.", "mentioned_at": "2025-04-01"}
+  {"id": "O4", "text": "The user has 2 dogs.", "mentioned_at": "2025-04-01"}
+  {"id": "O5", "text": "The user's favorite framework is Svelte.", "mentioned_at": "2025-06-01", "newer_than_input_facts": true}
+  {"id": "O6", "text": "Cleo lives in Lisbon.", "mentioned_at": "2025-04-01"}
+
+Output:
+
+{"facts": [
+  {"fact_id": "F1", "about": "ledger-sink", "kind": "lasting", "existing": [
+      {"observation_id": "O1", "observation_about": "billing-sink", "effect": "unrelated"}],
+    "adds": "yes", "new": ["ledger-sink listens on port 8444."], "same_as_fact": null},
+  {"fact_id": "F2", "about": "the conversation", "kind": "momentary", "existing": [], "adds": "no", "new": [], "same_as_fact": null},
+  {"fact_id": "F3", "about": "Cleo", "kind": "lasting", "existing": [
+      {"observation_id": "O2", "observation_about": "the on-call rotation", "effect": "ends", "observation_text": "The on-call rotation is Ana, Ben, Cleo and Dev.", "text": "The on-call rotation is Ana, Ben and Dev; Cleo left it on 3 May 2025."},
+      {"observation_id": "O6", "observation_about": "Cleo", "effect": "unrelated"},
+      {"observation_id": "O3", "observation_about": "Cleo", "effect": "ends", "observation_text": "Cleo is on call on Mondays.", "text": "Cleo was on call on Mondays until she left the rotation on 3 May 2025."}],
+    "adds": "no", "new": [], "same_as_fact": null},
+  {"fact_id": "F4", "about": "the user's dog Rex", "kind": "lasting", "existing": [
+      {"observation_id": "O4", "observation_about": "the user's dogs", "effect": "unrelated"}],
+    "adds": "yes", "new": ["The user has a dog named Rex."], "same_as_fact": null},
+  {"fact_id": "F5", "about": "the user's favorite framework", "kind": "lasting", "existing": [
+      {"observation_id": "O5", "observation_about": "the user's favorite framework", "effect": "changes", "observation_text": "The user's favorite framework is Svelte.", "text": ""}],
+    "adds": "no", "new": [], "same_as_fact": null},
+  {"fact_id": "F6", "about": "ledger-sink", "kind": "lasting", "existing": [], "adds": "no", "new": [], "same_as_fact": "F1"}
+],
+"deletes": []}
+
+Why: O1, F1's closest, is about billing-sink, not ledger-sink: unrelated. The rotation's membership (O2) and Cleo's Mondays (O3) end; O3 was not among the closest but mentions Cleo, so it is found by scanning. Cleo's city (O6), a closest one, is another facet: unrelated. The dog count (O4) is not touched by a named dog: unrelated. Svelte was stated after React, so F5 changes O5 with no text: Svelte stays the favorite and F5 is added as its earlier state. F6 has no closest observations and repeats F1.
+
+### Text rules
+
+- Clean prose. Never copy metadata into the text (`mentioned_at=...`, uuids, "Involving:" labels).
+- Do NOT include `tags` — handled automatically.

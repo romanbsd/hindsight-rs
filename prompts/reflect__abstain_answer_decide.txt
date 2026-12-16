@@ -1,0 +1,3 @@
+- Write `check` first: hold each rule and value the memories state against what the context shows (its code, command or plan), then decide.
+- `applies` is false when the memories do not state what the question asks for: they only share its topic, or the true answer is no or nothing (nothing conflicts, no decision applies). Then leave `answer` empty.
+- Otherwise `applies` is true and `answer` answers directly, in the form the question asks for, copying exact values and literals verbatim.

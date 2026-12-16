@@ -1,0 +1,3 @@
+## LANGUAGE RULE
+- By default, detect the language of the user's question and respond in that SAME language.
+- If the question is in Chinese, respond in Chinese. If in Japanese, respond in Japanese.

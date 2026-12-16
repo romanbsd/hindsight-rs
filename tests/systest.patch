@@ -1,0 +1,17 @@
+--- a/hindsight-system-tests/hindsight_system_tests/server.py
++++ b/hindsight-system-tests/hindsight_system_tests/server.py
+@@ -364,9 +364,13 @@
+     run_dir.mkdir(parents=True, exist_ok=True)
+     (run_dir / ".env").write_text("# intentionally empty: see start_hindsight_server\n")
+ 
++    if binary_dir := os.environ.get("HINDSIGHT_SYSTEST_SERVER_CMD"):
++        launcher = [str(Path(binary_dir) / command[0]), *command[1:]]
++    else:
++        launcher = ["uv", "run", "--project", str(API_DIR), *command]
+     log_file = log_path.open("w")
+     process = subprocess.Popen(
+-        ["uv", "run", "--project", str(API_DIR), *command],
++        launcher,
+         cwd=run_dir,
+         env=env,
+         stdout=log_file,

@@ -1,0 +1,2 @@
+
+- Extract all entities (people, places, organizations, objects, concepts).

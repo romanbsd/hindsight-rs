@@ -1,0 +1,13 @@
+//! Shared configuration, domain types, and utilities for Hindsight.
+
+pub mod config;
+pub mod error;
+pub mod prompt;
+pub mod time;
+pub mod tokens;
+pub mod types;
+
+mod context;
+
+pub use context::{RequestContext, Transport};
+pub use error::{Error, Result};

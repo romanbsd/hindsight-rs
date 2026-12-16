@@ -189,7 +189,9 @@ impl RequestContext {
 - The table generates the defaults, field readers, typed bank overrides, and metadata.
   Figment's `Env` provider supplies raw environment strings. Field readers decode
   comma lists, JSON and booleans. The LLM slot table documents shared settings and
-  reads base and numbered operation overrides. Aliases are normalized before parsing.
+  reads base and numbered operation overrides. Shared LLM fields use the same suffixes
+  and parsers. Numbered members keep retry and timeout overrides optional, while
+  primary slots validate their resolved limits. Aliases are normalized before parsing.
 - Startup config rejects unsupported backends and provider modes (D-001 through D-005,
   D-008 and D-009). Worker fallback polling and the vector threshold use D-021 and D-020.
 - **Do not port all 621 at once.** W0 ports the fields needed by P0 (≈150; grep each P0
@@ -201,44 +203,15 @@ impl RequestContext {
 - Global accessor: `static CONFIG: OnceLock<Arc<HindsightConfig>>` set at startup; tests
   construct configs explicitly (no global in tests — pass `Arc<HindsightConfig>`).
 
-Key defaults to get right early (from `config.py`): `port=8888`, embedding dim `384`,
-`embeddings_local_model="BAAI/bge-small-en-v1.5"`, `reranker_local_model="hindsight-ai/hs-rerank-1"`,
-`retain_chunk_size=3000` chars, `reranker_max_candidates=300`, `graph_seed_min_similarity=0.3`,
-`semantic_link_min_similarity=0.7`, `consolidation_dedup_threshold=0.97`,
-`reflect_max_iterations=10`, recall budgets low/mid/high = 100/300/1000,
-adaptive ratios 0.025/0.075/0.25 clamped [20, 2000], `recency_alpha=0.2`,
-`tokenizer_encoding="o200k_base"`, `llm_provider="openai"`.
+The [generated configuration reference](configuration.md) lists the compiled defaults.
+Startup checks that the retain completion budget exceeds the base chunk size when an
+LLM is enabled.
 
 ### 5.2 Hierarchical (per-bank) config
 
 Port `config_resolver.py`. Resolution: **global (env) → tenant overrides (extension hook) →
-bank overrides (`banks.config` JSONB)**. Only the 68 `_CONFIGURABLE_FIELDS` may be
-overridden:
-
-```
-mcp_enabled_tools mcp_server_instructions session_document session_thoughts
-session_drop_saved_turns session_index_tool_output audit_log_enabled store_document_text
-default_timezone retain_chunk_size retain_structured_chunk_size retain_extraction_mode
-retain_mission retain_custom_instructions retain_default_strategy retain_strategies
-retain_chunk_batch_size retain_max_attachments_per_chunk entity_labels
-entities_allow_free_form enable_text_search enable_temporal_retrieval
-enable_graph_retrieval enable_reranking enable_observations enable_auto_consolidation
-consolidation_use_decision_model consolidation_llm_batch_size
-consolidation_llm_parallelism consolidation_max_memories_per_round
-consolidation_source_facts_max_tokens consolidation_source_facts_max_tokens_per_observation
-observations_mission max_observations_per_scope observation_scope_limits
-default_observation_scopes consolidation_strategies mental_model_min_refresh_interval_seconds
-page_default_trigger reflect_mission reflect_use_decision_model
-mental_model_refresh_use_decision_model mental_model_delta_use_decision_model
-reflect_source_facts_max_tokens reflect_default_options recall_include_chunks
-recall_prefer_observations recall_decision_model_prune recall_decision_model_dedup
-recall_max_tokens recall_chunks_max_tokens recall_budget_function recall_budget_fixed_low
-recall_budget_fixed_mid recall_budget_fixed_high recall_budget_adaptive_low
-recall_budget_adaptive_mid recall_budget_adaptive_high recall_budget_min recall_budget_max
-disposition_skepticism disposition_literalism disposition_empathy
-llm_gemini_safety_settings memory_defense knowledge_banks reflect_kb_search_media_types
-reflect_kb_search_apply_tags
-```
+bank overrides (`banks.config` JSONB)**. The generated [bank settings](configuration.md#bank-settings)
+list the fields eligible for overrides.
 
 Implementation sketch (no reflection needed):
 
@@ -263,11 +236,16 @@ type mismatch → 400, recall budget bounds (`min ≤ max`, ratios in (0,1]), di
 (`apply_strategy`). Writes are refused when `enable_bank_config_api=false` (reads always ok).
 Strictly decode incoming patch fields before opening the write transaction. Re-read
 the current row and validate cross-field constraints inside the transaction. Use the
-same projected configuration for the response. Preserve legacy stored aliases and
-values on reads, and let a top-level JSON null clear a bank override.
+same projected configuration for the response. Validation-only calls skip response
+JSON, and views serialize only the fields the caller can see. The store returns
+success after commit.
+Preserve legacy stored aliases and values on reads, and let a top-level JSON null
+clear a bank override.
 
-Cache parsed, positive bank rows by PostgreSQL schema and bank. Concurrent reads of
-a missing entry share a load. Updates and resets invalidate only the affected key.
+Cache existing bank rows by PostgreSQL schema and bank. When no tenant hook is
+configured, engine reads share a resolved configuration. With a tenant hook, cache
+only the bank overrides and apply the tenant settings per request. Concurrent reads
+of a missing entry share a load. Updates and resets invalidate only the affected key.
 In-flight reads keep their detached cache slot, which prevents them from replacing a
 newer cached row. Engine reads use a five-second default TTL (D-040), configurable
 with `HINDSIGHT_API_BANK_INFO_CACHE_TTL_SECONDS`. A zero TTL disables caching.
@@ -281,7 +259,8 @@ reads merge them: config override wins, else column, else default (port
 
 `retain_strategies` (JSON map name → partial config) + `retain_default_strategy`; a retain
 item's `strategy` picks one; `apply_strategy` overlays it on the resolved config for that
-item only (`config_resolver.py::apply_strategy`).
+item only (`config_resolver.py::apply_strategy`). Canonicalize strategy keys before
+validation and share the decoded settings across items and configuration snapshots.
 
 ## 6. Prompts
 
@@ -290,10 +269,9 @@ item only (`config_resolver.py::apply_strategy`).
 - Loaded with `include_str!` into `pub const`s in the owning engine module. Run
   `python3 scripts/golden/prompts.py` to regenerate both the assets and bindings
   from the pinned Python submodule. CI checks the generated files byte-for-byte.
-- Python composes prompts with `str.format` and f-strings. Use `str::replace("{name}", v)`
-  in the same order; watch for doubled braces `{{ }}` in Python templates (literal braces)
-  — convert them to single braces in the `.txt` file and never pass those through
-  `format!`.
+- The generator records the byte offsets of named fields before unescaping literal
+  braces. Generated `*_TEMPLATE` bindings use `PromptTemplate::render` to insert
+  values verbatim in one pass.
 - `prompt_utils.py` helpers (`default_language_section`, `escape_for_prompt`,
   `output_language_directive`) are ported once in `hs_core::prompt`.
 
@@ -307,8 +285,9 @@ pub fn truncate(text: &str, max_tokens: usize) -> &str;
 ```
 
 Enable `o200k_base` (default) and `cl100k_base` in `tiktoken`. `count` skips
-the token-ID vector, and truncation measures the prefix from token byte lengths
-before checking UTF-8 boundaries and the resulting token budget. All token
+the token-ID vector. For long inputs, truncation first tries tokenizer-safe cuts
+to skip the unused tail. It then measures the prefix from token byte lengths and
+checks UTF-8 boundaries and the resulting token budget. All token
 budgets use this module. Golden fixtures generated from Python cover 20 multilingual
 strings and truncation at Unicode boundaries.
 
@@ -319,6 +298,8 @@ with `jiff::tz::TimeZone` for bank-local input. `utc_now()` returns a `Timestamp
 `parse_iso` accepts `Z`, explicit offsets, and naive timestamps. Naive timestamps
 use the bank timezone, with the same DST gap and fold handling as Python's
 `ZoneInfo` default. The bundled IANA database is available as a fallback.
+Fractional clocks and offsets follow the reference's pinned Python 3.11 behavior.
+Run `python3.11 scripts/golden/timestamps.py --check` to verify the fixtures.
 `parse_datetime_flexible` also accepts typed civil datetimes, zoned datetimes,
 and instants. `format_readable_date` takes a `jiff::ZonedDateTime` and formats
 the local month and year (`%B %Y`) for embedding text.

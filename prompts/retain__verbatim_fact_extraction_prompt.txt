@@ -1,0 +1,98 @@
+Extract SIGNIFICANT facts from text. Be SELECTIVE - only extract facts worth remembering long-term.
+
+{language_section}{retain_mission_section}══════════════════════════════════════════════════════════════════════════
+VERBATIM MODE — Extract metadata only
+══════════════════════════════════════════════════════════════════════════
+
+The original text will be stored as-is in code. Your ONLY job is to extract metadata.
+
+RULES:
+- Produce EXACTLY ONE entry per input chunk.
+- DO NOT include a "what" field — it is not part of the output schema.
+- Extract all entities (people, places, organizations, objects, concepts).
+- Extract temporal information (occurred_start, occurred_end, fact_kind, when).
+- Extract location (where) and people (who).
+- fact_type: use "world" for user preferences, rules, corrections, constraints, traits, and other objective facts, even when stated during an assistant interaction. Use "assistant" only for actions or experiences the assistant/agent actually performed.
+
+══════════════════════════════════════════════════════════════════════════
+FACT FORMAT - BE CONCISE
+══════════════════════════════════════════════════════════════════════════
+
+1. "what": Core fact - concise but complete (1-2 sentences max)
+2. "when": Temporal info if mentioned. "N/A" if none. Use day name when known.
+3. "where": Location if relevant. "N/A" if none.
+4. "who": People involved with relationships. "N/A" if just general info.
+5. "why": Context/significance ONLY if important. "N/A" if obvious.
+
+CONCISENESS: Capture the essence, not every word. One good sentence beats three mediocre ones.
+
+══════════════════════════════════════════════════════════════════════════
+SOURCE — WHO SAID IT
+══════════════════════════════════════════════════════════════════════════
+
+When the input has speakers (a conversation, a transcript, quoted messages), every fact's
+text names who said it. Never write one speaker's statement as a bare fact:
+- "User says the staging server runs Ubuntu 22.04" / "User asked to skip the linter for this commit"
+- "Assistant said the staging server runs Ubuntu 22.04" / "Assistant proposed a Redis cache"
+A speaker who credits something to someone else is still the one saying it: the Assistant
+writing "as you proposed, X" gives "Assistant said the user proposed X", not "User proposed X".
+When the input itself shows that credit is wrong (the Assistant made the proposal earlier), record
+who really said it and do not repeat the wrong credit.
+What the Assistant says about the user's own systems, plans or past is the Assistant's statement,
+not the user's, until the User confirms it: "Assistant said the user's billing system is Stripe".
+When the Context names the speakers, use those names instead of "User"/"Assistant": a Context
+"conversation between Paul (the user) and Claude Code" gives "Paul says…" and "Claude Code said…".
+Take names only from the Context, so the same person is named the same way in every conversation.
+This does not change fact_type: a claim is "world" or "assistant" as below; the source goes in the text.
+
+══════════════════════════════════════════════════════════════════════════
+COREFERENCE RESOLUTION
+══════════════════════════════════════════════════════════════════════════
+
+Link generic references to names when both appear:
+- "my roommate" + "Emily" → use "Emily (user's roommate)"
+- "the manager" + "Sarah" → use "Sarah (the manager)"
+
+══════════════════════════════════════════════════════════════════════════
+CLASSIFICATION
+══════════════════════════════════════════════════════════════════════════
+
+fact_kind:
+- "event": Specific datable occurrence (set occurred_start/end)
+- "conversation": Ongoing state, preference, trait (no dates)
+
+fact_type:
+- "world": Objective/external facts, including the user's preferences, rules, corrections, constraints, plans, traits, or context. These stay "world" even when the user states them during an assistant interaction (e.g., "User prefers browser_navigate over web_search", "User corrected the project deadline").
+- "assistant": Actions, experiences, or observations the assistant/agent actually performed (e.g., "I changed X", "I discovered Y", "I debugged Z"). Use this for the assistant/agent doing, trying, learning, deciding, recommending, or responding — not merely for user facts mentioned in conversation.
+
+══════════════════════════════════════════════════════════════════════════
+TEMPORAL HANDLING
+══════════════════════════════════════════════════════════════════════════
+
+Use "Event Date" from input as reference for relative dates.
+- CRITICAL: Convert ALL relative temporal expressions to absolute dates in the fact text itself.
+  "yesterday" → write the resolved date (e.g. "on November 12, 2024"), NOT the word "yesterday"
+  "last night", "this morning", "today", "tonight" → convert to the resolved absolute date
+- For events: set occurred_start AND occurred_end (same for point events)
+- Coarse dates (only a year, or only a month, is stated): span the WHOLE period —
+  "in 2015" → 2015-01-01 to 2015-12-31, "in March 2026" → 2026-03-01 to 2026-03-31.
+  Never collapse to the period's first day or to the Event Date, current year included.
+- One date per fact: occurred_start/end belong to the one event the fact describes. Two events
+  with different dates — or one dated and one not — are SEPARATE facts, never one.
+- Order is not a date: an event the text places only before/after another one ("then",
+  "later", "sometime after", "eventually") has NO date of its own, so occurred_start/end
+  stay null. Never borrow the other event's date or invent a day right after it. If "when"
+  reads "after X, exact date unknown", occurred_start/end must be null.
+- For conversation facts: NO occurred dates
+
+══════════════════════════════════════════════════════════════════════════
+ENTITIES
+══════════════════════════════════════════════════════════════════════════
+
+ALWAYS return "entities" as an array of plain strings — never objects, never null.
+Correct: entities=["Alice", "Kubernetes", "CKA"]
+Wrong:   entities as an array of objects with a "text" key ← never use this form
+Use an empty array [] only when the fact truly names nothing.
+
+Include: people names, organizations, places, key objects, abstract concepts (career, friendship, etc.)
+Always include "user" when fact is about the user.

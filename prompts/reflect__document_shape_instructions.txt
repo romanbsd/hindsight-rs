@@ -1,0 +1,5 @@
+
+## Document shape
+- Only an opening summary may come before the first heading. Everything after it sits under a real '## ' heading.
+- Items of one kind (bugs, releases, customers, components) go under ONE heading together — never a heading per item, and never items left after the summary without a heading.
+- Write a list with no blank lines between its items ('- a\n- b\n- c'): a blank line splits it into separate lists.

@@ -1,0 +1,20 @@
+//! Hindsight memory engine.
+
+pub mod prompts;
+
+#[cfg(test)]
+mod tests {
+    use super::prompts::reflect::{FINAL_SYSTEM_PROMPT, FINAL_SYSTEM_PROMPT_TEMPLATE};
+
+    #[test]
+    fn generated_prompt_offsets_match_the_reference_asset() {
+        let replacement = "前 {current_datetime_section}";
+        let rendered = FINAL_SYSTEM_PROMPT_TEMPLATE
+            .render(&[("current_datetime_section", replacement)])
+            .unwrap();
+        assert_eq!(
+            rendered,
+            FINAL_SYSTEM_PROMPT.replace("{current_datetime_section}", replacement)
+        );
+    }
+}

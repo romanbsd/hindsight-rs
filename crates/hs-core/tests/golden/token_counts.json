@@ -1,0 +1,102 @@
+[
+  {
+    "text": "",
+    "o200k_base": 0,
+    "cl100k_base": 0
+  },
+  {
+    "text": "The quick brown fox jumps over the lazy dog.",
+    "o200k_base": 10,
+    "cl100k_base": 10
+  },
+  {
+    "text": "  hello\tworld\r\n",
+    "o200k_base": 4,
+    "cl100k_base": 4
+  },
+  {
+    "text": "Résumé déjà vu — café ☕",
+    "o200k_base": 7,
+    "cl100k_base": 9
+  },
+  {
+    "text": "El pingüino camina por la ciudad.",
+    "o200k_base": 10,
+    "cl100k_base": 10
+  },
+  {
+    "text": "Fünf große Bücher.",
+    "o200k_base": 6,
+    "cl100k_base": 7
+  },
+  {
+    "text": "Olá, mundo! Até amanhã.",
+    "o200k_base": 7,
+    "cl100k_base": 11
+  },
+  {
+    "text": "Καλημέρα κόσμε!",
+    "o200k_base": 7,
+    "cl100k_base": 15
+  },
+  {
+    "text": "Доброе утро, мир!",
+    "o200k_base": 8,
+    "cl100k_base": 12
+  },
+  {
+    "text": "שלום עולם — זיכרון",
+    "o200k_base": 6,
+    "cl100k_base": 18
+  },
+  {
+    "text": "مَرْحَبًا بالعالم",
+    "o200k_base": 8,
+    "cl100k_base": 15
+  },
+  {
+    "text": "नमस्ते दुनिया",
+    "o200k_base": 5,
+    "cl100k_base": 13
+  },
+  {
+    "text": "বাংলা ভাষা সুন্দর",
+    "o200k_base": 5,
+    "cl100k_base": 20
+  },
+  {
+    "text": "你好世界，今天下雨。",
+    "o200k_base": 7,
+    "cl100k_base": 12
+  },
+  {
+    "text": "今日はいい天気ですね。",
+    "o200k_base": 6,
+    "cl100k_base": 11
+  },
+  {
+    "text": "안녕하세요, 세계!",
+    "o200k_base": 5,
+    "cl100k_base": 11
+  },
+  {
+    "text": "สวัสดีชาวโลก",
+    "o200k_base": 7,
+    "cl100k_base": 13
+  },
+  {
+    "text": "👩🏽‍💻❤️‍🔥🫠🇮🇱 ⚙️",
+    "o200k_base": 20,
+    "cl100k_base": 31
+  },
+  {
+    "text": "é vs é; ñ vs ñ",
+    "o200k_base": 9,
+    "cl100k_base": 11
+  },
+  {
+    "text": "<|endoftext|> <|endofprompt|> \n JSON: {\"bank_id\": \"demo-123\"}",
+    "o200k_base": 26,
+    "cl100k_base": 25
+  }
+]
