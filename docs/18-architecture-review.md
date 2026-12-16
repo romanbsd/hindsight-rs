@@ -237,6 +237,35 @@ LLM: recall p50/p95 per budget, retain throughput, planning time of the semantic
 number of banks, `memory_units` + `memory_links` size per 1 k units. Decide A1 threshold
 and B1–B4 from these numbers; record results here.
 
+### Temporal range query on PostgreSQL 18
+
+Compared the `COALESCE` range predicate with three disjoint ranges on PostgreSQL
+18.7 with pgvector. The disposable database held both bank distributions above,
+with 384-dimensional vectors and fact types cycled per bank. For unit number `n`,
+the seed time was 1 January 2025 plus `(37 * n) mod 525600` minutes. The seed used
+that time for the start when `n mod 5 < 3`, time plus one day for the mention
+when `n mod 5 != 4`, and time plus two days for the end.
+
+Each query requested the top 100 world facts by cosine similarity, with a zero
+similarity floor and windows starting on 1 January 2025 UTC. Figures are median
+execution times and shared blocks touched over nine measured runs per form
+after one warm-up, using alternating `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`
+runs with JIT disabled.
+
+| Units in bank | Window | COALESCE ms | Split ms | COALESCE blocks | Split blocks |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 1 day | 0.068 | 0.026 | 253 | 16 |
+| 1,000 | 30 days | 0.436 | 0.485 | 253 | 265 |
+| 1,000 | 365 days | 0.436 | 0.480 | 253 | 265 |
+| 100,000 | 1 day | 60.586 | 0.142 | 25,029 | 61 |
+| 100,000 | 30 days | 62.777 | 5.212 | 25,029 | 2,214 |
+| 100,000 | 365 days | 112.572 | 70.306 | 25,029 | 25,401 |
+
+The ordered IDs and scores matched in all six cases. The split uses the existing
+indexes on start, mention, and end, and adds under 0.05 ms in the two wider
+windows on the small bank. Adopt the split for its benefit on large banks.
+These are local SQL timings. The end-to-end W2 benchmark remains pending.
+
 ## 6. Compatibility-breaking items (C)
 
 - **C1 generated `search_vector`.** Removes six writers (insert, edit, restore,

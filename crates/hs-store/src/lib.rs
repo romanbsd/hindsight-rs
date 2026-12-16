@@ -1,5 +1,40 @@
 //! PostgreSQL storage for Hindsight.
 
+mod banks;
+mod discovery;
+mod documents;
+mod entities;
+mod migrations;
+mod observability;
+mod observations;
+mod operations;
+mod pages;
+mod pool;
+pub mod recall;
+mod schema;
+pub mod tags;
+mod text_search;
 mod types;
+mod units;
+mod vectors;
+mod webhooks;
 
-pub use types::PgFactType;
+pub use banks::{BankDefaults, BankListFilter, BankPatch, BankStats};
+pub use discovery::{BankWork, CronModel};
+pub use documents::DocumentListFilter;
+pub use entities::{Cooccurrence, EntityCandidate, EntityGraph, NewEntity};
+pub use migrations::run_migrations;
+pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
+pub use operations::{NewOperation, OperationOutcome};
+pub use pages::{KnowledgePage, KnowledgePageKind};
+pub use pgvector::{HalfVector, Vector};
+pub use pool::{PgStore, PgTx};
+pub use schema::{Schema, quote_ident};
+pub use text_search::TextSearchBackend;
+pub use types::{Page, Paged, PgFactType, from_pg_time, to_pg_time};
+pub use units::{DeleteOutcome, NewLink, NewUnit, UnitEdit, UnitListQuery};
+pub use vectors::bank_index_name;
+
+fn db(error: sqlx::Error) -> hs_core::Error {
+    hs_core::Error::Db(Box::new(error))
+}

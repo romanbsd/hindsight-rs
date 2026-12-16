@@ -135,7 +135,7 @@ in `hindsight-system-tests/` as our acceptance test.
                 │  hs-core    Config + ConfigResolver · RequestContext · Error · tokens · telemetry │
                 └───────────────────────────────────────────────────────────────────────────────────┘
                                      │                                   │
-                               PostgreSQL 15+ (pgvector, pg_trgm)   LLM / embedding / rerank APIs
+                               PostgreSQL 18 (pgvector, pg_trgm)   LLM / embedding / rerank APIs
 
  hindsight-worker = same binary, no HTTP data plane; runs WorkerPoller + maintenance loop
                     (+ /health, /metrics on :8889).
@@ -186,7 +186,7 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | OpenAPI | `utoipa` 5, `utoipa-axum` 0.2 | Must reproduce `reference/openapi.json`. |
 | MCP | `rmcp` 3.x (`server`, `transport-streamable-http-server`, `macros`) | Official SDK. |
 | Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `time`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. Convert SQLx timestamps to Jiff at the store boundary. |
-| Vectors | `pgvector` 0.4 (`sqlx` feature) | `halfvec` support needed for some indexes. |
+| Vectors | `pgvector` 0.4 (`sqlx`, `halfvec` features) | PostgreSQL vector binding. |
 | HTTP client | `reqwest` 0.12 (rustls, json, stream, multipart), `backon` (retry/backoff) | |
 | OpenAI-compatible LLM + embeddings | `async-openai` | Covers ~20 providers via base URL. |
 | Anthropic / Gemini / Vertex | thin in-house `reqwest` clients | No official Rust SDKs; community crates lag features (cache_control, thinking, strict schemas). |
@@ -206,7 +206,7 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | Telemetry | `tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `opentelemetry-otlp`; `prometheus-client` for `/metrics` | `opentelemetry-prometheus` is discontinued. |
 | Webhook signing / auth | `hmac`, `sha2`, `hex`, `jsonwebtoken` | |
 | CLI | `clap` 4 (derive) | `hindsight-admin`. |
-| Tests | `testcontainers` + `testcontainers-modules` (pgvector image), `wiremock`, `insta`, `rstest` | Plus the Python blackbox suite (doc 17). |
+| Tests | PostgreSQL 18 with pgvector, `wiremock`, `insta`, `rstest` | CI uses `pgvector/pgvector:pg18`. See the Python blackbox suite in doc 17. |
 
 Anything not listed: prefer std / a few lines over a new dependency.
 
@@ -235,7 +235,7 @@ Anything not listed: prefer std / a few lines over a new dependency.
 
 ```
 W0 (1 agent, ~1 wk) ─ workspace, hs-core types+config, hs-store baseline migration + pool,
-                      test harness (testcontainers), prompts/ dir, CI.
+                      PostgreSQL 18 test harness, prompts/ dir, CI.
                       ▼ freezes: domain types, Config, PgStore method signatures, Error.
 W1 (6 parallel)     ─ A store repos │ B LLM providers │ C embed/rerank/text2date
                       D HTTP skeleton + DTOs + OpenAPI diff │ E ops/worker framework

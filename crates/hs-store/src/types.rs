@@ -62,3 +62,100 @@ mod tests {
         }
     }
 }
+
+use hs_core::{Error, Result as StoreResult};
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use sqlx::{Row, postgres::PgRow, types::Json};
+use time::OffsetDateTime;
+
+use crate::db;
+
+/// Convert a domain timestamp at the PostgreSQL boundary.
+///
+/// # Errors
+///
+/// Returns an error if the timestamp is outside the SQL adapter's range.
+pub fn to_pg_time(value: Timestamp) -> StoreResult<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(value.as_nanosecond())
+        .map_err(|error| Error::BadRequest(format!("Invalid PostgreSQL timestamp: {error}")))
+}
+
+/// Convert the database timestamp's instant to the domain timestamp.
+///
+/// # Errors
+///
+/// Returns an error if the value is outside the domain's timestamp range.
+pub fn from_pg_time(value: OffsetDateTime) -> StoreResult<Timestamp> {
+    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
+        .map_err(|error| Error::Db(Box::new(error)))
+}
+
+pub(crate) fn moment(row: &PgRow, column: &str) -> StoreResult<Timestamp> {
+    from_pg_time(row.try_get(column).map_err(db)?)
+}
+
+pub(crate) fn optional_moment(row: &PgRow, column: &str) -> StoreResult<Option<Timestamp>> {
+    row.try_get::<Option<OffsetDateTime>, _>(column)
+        .map_err(db)?
+        .map(from_pg_time)
+        .transpose()
+}
+
+pub(crate) fn json<T: DeserializeOwned>(row: &PgRow, column: &str) -> StoreResult<T> {
+    Ok(row.try_get::<Json<T>, _>(column).map_err(db)?.0)
+}
+
+pub(crate) fn optional_json<T: DeserializeOwned>(
+    row: &PgRow,
+    column: &str,
+) -> StoreResult<Option<T>> {
+    Ok(row
+        .try_get::<Option<Json<T>>, _>(column)
+        .map_err(db)?
+        .map(|value| value.0))
+}
+
+/// A bounded offset page for repository lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Page {
+    pub(crate) offset: i64,
+    pub(crate) limit: i64,
+}
+
+impl Page {
+    /// Construct a page with a maximum size of 1,000.
+    ///
+    /// # Errors
+    ///
+    /// Rejects negative offsets and sizes outside 1 through 1,000.
+    pub fn new(offset: i64, limit: i64) -> StoreResult<Self> {
+        if offset < 0 || !(1..=1_000).contains(&limit) {
+            return Err(Error::BadRequest("Invalid page offset or size".into()));
+        }
+        Ok(Self { offset, limit })
+    }
+
+    pub(crate) fn finish<T>(self, mut items: Vec<T>) -> Paged<T> {
+        let limit = usize::try_from(self.limit).unwrap_or(1_000);
+        let next_offset = (items.len() > limit).then(|| self.offset.saturating_add(self.limit));
+        items.truncate(limit);
+        Paged { items, next_offset }
+    }
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: 100,
+        }
+    }
+}
+
+/// A deterministic repository page and the offset of the next page, if any.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Paged<T> {
+    pub items: Vec<T>,
+    pub next_offset: Option<i64>,
+}

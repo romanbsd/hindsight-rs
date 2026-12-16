@@ -1,0 +1,222 @@
+use hs_core::{Result, types::FactType};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::{NewOperation, PgFactType, PgStore, PgTx, Schema, db};
+
+pub(crate) const FACT_TYPES: [FactType; 3] =
+    [FactType::World, FactType::Experience, FactType::Observation];
+
+// D-020: pgvector can store wider vectors, but HNSW's vector operator class
+// indexes only dimensions up to 2000. Wider vectors use the same exact query.
+pub(crate) const HNSW_MAX_DIMENSIONS: i32 = 2000;
+const EMBEDDING_DIMENSIONS: &str = "SELECT atttypmod FROM pg_catalog.pg_attribute
+     WHERE attrelid = $1::regclass AND attname = 'embedding' AND NOT attisdropped";
+
+pub(crate) async fn supports_hnsw(conn: &mut PgConnection, s: &Schema<'_>) -> Result<bool> {
+    let dimensions: i32 = sqlx::query_scalar(EMBEDDING_DIMENSIONS)
+        .bind(s.qualify("memory_units"))
+        .fetch_one(conn)
+        .await
+        .map_err(db)?;
+    Ok((1..=HNSW_MAX_DIMENSIONS).contains(&dimensions))
+}
+
+/// The Python-compatible name for a bank partition's HNSW index.
+#[must_use]
+pub fn bank_index_name(fact: FactType, internal_id: Uuid) -> String {
+    format!("{}{:016x}", index_prefix(fact), internal_id.as_u128() >> 64)
+}
+
+fn index_prefix(fact: FactType) -> &'static str {
+    match fact {
+        FactType::World => "idx_mu_emb_worl_",
+        FactType::Experience => "idx_mu_emb_expr_",
+        FactType::Observation => "idx_mu_emb_obsv_",
+    }
+}
+
+pub(crate) async fn create_index(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    bank: &str,
+    id: Uuid,
+    fact: FactType,
+    concurrently: bool,
+) -> Result<()> {
+    let index = bank_index_name(fact, id);
+    let table = s.qualify("memory_units");
+    let parallel = if concurrently { "CONCURRENTLY " } else { "" };
+    // Index predicates are DDL and cannot take driver parameters. PostgreSQL
+    // quotes the bound literals according to this connection's SQL settings.
+    let sql: String = sqlx::query_scalar(
+        "SELECT format('CREATE INDEX %sIF NOT EXISTS %I ON %s USING hnsw (embedding public.vector_cosine_ops)
+                        WHERE fact_type = %L AND bank_id = %L', $1::text, $2::text, $3::text, $4::text, $5::text)",
+    )
+    .bind(parallel).bind(&index).bind(table).bind(fact.as_str()).bind(bank)
+    .fetch_one(&mut *conn).await.map_err(db)?;
+    sqlx::query(&sql)
+        .persistent(false)
+        .execute(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+const VECTOR_MAINTENANCE: &str = "vector_index_maintenance";
+
+impl PgStore {
+    pub(crate) async fn enqueue_vector_indexes_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        facts: &[FactType],
+    ) -> Result<()> {
+        if self.vector_index_min_rows == 0
+            || facts.is_empty()
+            || self
+                .index_candidates(tx, s, bank, facts, true)
+                .await?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        let id = Uuid::new_v4();
+        let operation = NewOperation {
+            id,
+            operation_type: VECTOR_MAINTENANCE.into(),
+            serialization_key: Some(VECTOR_MAINTENANCE.into()),
+            payload: serde_json::json!({
+                "type": VECTOR_MAINTENANCE, "bank_id": bank, "operation_id": id,
+            }),
+        };
+        Self::insert_operation_in(tx, s, bank, &operation).await?;
+        Ok(())
+    }
+
+    async fn index_candidates(
+        &self,
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        facts: &[FactType],
+        for_enqueue: bool,
+    ) -> Result<Vec<(Uuid, PgFactType, bool)>> {
+        let table = s.qualify("memory_units");
+        let banks = s.qualify("banks");
+        let operations = s.qualify("async_operations");
+        let fact_types: Vec<_> = facts.iter().map(|fact| fact.as_str()).collect();
+        let prefixes: Vec<_> = facts.iter().copied().map(index_prefix).collect();
+        sqlx::query_as(&format!(
+            "WITH target AS MATERIALIZED (
+                SELECT internal_id FROM {banks} WHERE bank_id = $2
+                  AND ({EMBEDDING_DIMENSIONS}) BETWEEN 1 AND $3
+                  AND (NOT $4 OR NOT EXISTS (
+                      SELECT 1 FROM {operations} WHERE bank_id = $2 AND operation_type = $5
+                        AND status IN ('pending', 'processing')
+                  ))
+             )
+             SELECT target.internal_id, request.fact_type, i.indisvalid IS FALSE
+             FROM target CROSS JOIN unnest($6::text[], $7::text[]) request(fact_type, prefix)
+             LEFT JOIN pg_catalog.pg_index i ON i.indrelid = $1::regclass
+               AND i.indexrelid = to_regclass(format('%I.%I', $8::text,
+                   request.prefix || left(replace(target.internal_id::text, '-', ''), 16)))
+             WHERE CASE WHEN i.indisvalid IS TRUE THEN false ELSE
+                 (SELECT count(*) FROM (SELECT 1 FROM {table}
+                     WHERE bank_id = $2 AND fact_type = request.fact_type AND embedding IS NOT NULL
+                     LIMIT $9) eligible) >= $9
+               END
+             LIMIT $10",
+        ))
+        .bind(&table)
+        .bind(bank)
+        .bind(HNSW_MAX_DIMENSIONS)
+        .bind(for_enqueue)
+        .bind(VECTOR_MAINTENANCE)
+        .bind(&fact_types)
+        .bind(&prefixes)
+        .bind(s.as_str())
+        .bind(self.vector_index_min_rows)
+        .bind(for_enqueue.then_some(1_i64))
+        .fetch_all(conn)
+        .await
+        .map_err(db)
+    }
+
+    /// Build missing eligible vector indexes without holding open a bank write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Propagates PostgreSQL DDL errors. An interrupted build is repairable on retry.
+    pub async fn maintain_vector_indexes(&self, s: &Schema<'_>, bank: &str) -> Result<usize> {
+        let mut conn = self.acquire().await?;
+        conn.close_on_drop();
+        let lock_key = format!("vector-index:{}:{bank}", s.as_str());
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
+            .bind(lock_key)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db)?;
+        if !acquired {
+            return Ok(0);
+        }
+        let candidates = self
+            .index_candidates(&mut conn, s, bank, &FACT_TYPES, false)
+            .await?;
+        let mut built = 0;
+        for (id, PgFactType(fact), invalid) in candidates {
+            let index = bank_index_name(fact, id);
+            if invalid {
+                drop_index(&mut conn, s, &index).await?;
+            }
+            create_index(&mut conn, s, bank, id, fact, true).await?;
+            if bank_uuid(&mut conn, s, bank).await? != Some(id) {
+                drop_index(&mut conn, s, &index).await?;
+                break;
+            }
+            built += 1;
+        }
+        Ok(built)
+    }
+}
+
+async fn bank_uuid(conn: &mut PgConnection, s: &Schema<'_>, bank: &str) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(&format!(
+        "SELECT internal_id FROM {} WHERE bank_id = $1",
+        s.qualify("banks")
+    ))
+    .bind(bank)
+    .fetch_optional(conn)
+    .await
+    .map_err(db)
+}
+
+async fn drop_index(conn: &mut PgConnection, s: &Schema<'_>, name: &str) -> Result<()> {
+    sqlx::raw_sql(&format!(
+        "DROP INDEX CONCURRENTLY IF EXISTS {}",
+        s.qualify(name)
+    ))
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+pub(crate) async fn set_ann_tuning(
+    conn: &mut PgConnection,
+    budget: i64,
+    scan_tuples: Option<i32>,
+) -> Result<()> {
+    // These settings are local to the transaction serving the ANN query.
+    sqlx::query(
+        "SELECT set_config('hnsw.ef_search', $1, true),
+                set_config('hnsw.iterative_scan', $2, true),
+                CASE WHEN $3::text IS NOT NULL THEN set_config('hnsw.max_scan_tuples', $3, true) END",
+    )
+        .bind(budget.clamp(1, 1000).to_string())
+        .bind(if scan_tuples.is_some() { "strict_order" } else { "off" })
+        .bind(scan_tuples.map(|tuples| tuples.to_string()))
+        .execute(conn).await.map_err(db)?;
+    Ok(())
+}

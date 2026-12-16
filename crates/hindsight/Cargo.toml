@@ -11,3 +11,5 @@ workspace = true
 
 [dependencies]
 hs-core.workspace = true
+hs-store.workspace = true
+tokio.workspace = true

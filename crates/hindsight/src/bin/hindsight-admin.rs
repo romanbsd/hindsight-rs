@@ -2,26 +2,44 @@
 
 use std::{env, fs, io, process::ExitCode};
 
-use hs_core::config::render_config_docs;
+use hs_core::config::{HindsightConfig, render_config_docs};
+use hs_store::Schema;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let check = match args.as_slice() {
-        [command] if command == "config-docs" => false,
-        [command, flag] if command == "config-docs" && flag == "--check" => true,
+    let result = match args.as_slice() {
+        [command] if command == "config-docs" => generate(false),
+        [command, flag] if command == "config-docs" && flag == "--check" => generate(true),
+        [command] if command == "run-db-migration" => migrate("public").await,
+        [command, flag, schema] if command == "run-db-migration" && flag == "--schema" => {
+            match schema.to_str() {
+                Some(schema) => migrate(schema).await,
+                None => Err(io::Error::other("Schema must be valid UTF-8").into()),
+            }
+        }
         _ => {
-            eprintln!("Usage: hindsight-admin config-docs [--check] (run from the workspace root)");
+            eprintln!(
+                "Usage: hindsight-admin config-docs [--check] | run-db-migration [--schema NAME]"
+            );
             return ExitCode::FAILURE;
         }
     };
 
-    match generate(check) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hindsight-admin config-docs: {error}");
+            eprintln!("hindsight-admin: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+async fn migrate(schema: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let config = HindsightConfig::from_env()?;
+    hs_store::run_migrations(&config, &Schema::new(schema)?).await?;
+    println!("Database migrations applied for {schema}");
+    Ok(())
 }
 
 fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {

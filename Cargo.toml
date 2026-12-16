@@ -10,6 +10,7 @@ license = "MIT"
 
 [workspace.dependencies]
 hs-core = { version = "0.1.0", path = "crates/hs-core" }
+hs-store = { version = "0.1.0", path = "crates/hs-store" }
 anyhow = "1"
 async-trait = "0.1"
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
@@ -17,9 +18,12 @@ dotenvy = "0.15"
 figment = { version = "0.10", features = ["env"] }
 jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 moka = { version = "0.12", features = ["future"] }
+pgvector = { version = "0.4", features = ["sqlx", "halfvec"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["postgres"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "uuid", "time", "json", "migrate", "macros"] }
+time = "0.3"
 thiserror = "2"
 tiktoken = { version = "5.9.2", default-features = false, features = ["vocab-o200k_base", "vocab-cl100k_base"] }
 tokio = { version = "1", features = ["full"] }

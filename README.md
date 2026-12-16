@@ -6,7 +6,9 @@ agent-memory server. It is meant as a drop-in replacement for the Python `hindsi
 (`HINDSIGHT_API_*`), MCP tools and prompts. The existing web UI, SDKs and integrations work
 against it unchanged.
 
-Status: early. The specs are written; the crates are scaffolding.
+The Rust foundation and PostgreSQL 18 storage are implemented. The API and worker
+binaries initialize storage at startup. HTTP serving and task execution are tracked
+in their respective specs.
 
 ## Layout
 
@@ -23,7 +25,7 @@ Status: early. The specs are written; the crates are scaffolding.
 
 - Rust 1.100.1, pinned by `rust-toolchain.toml` for rustup and CI. The workspace supports Rust 1.100.x.
 - Node.js and npm (web UI)
-- Docker (integration tests use testcontainers with `pgvector/pgvector:pg17`)
+- PostgreSQL 18 with pgvector for storage integration tests (CI uses `pgvector/pgvector:pg18`)
 - [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) for `make coverage` and the toolchain's `llvm-tools` component.
   `cargo` must be rustup's proxy: a Homebrew `rust` install ahead of rustup in `PATH` ignores
   `rust-toolchain.toml` and has no `llvm-tools`. Either fix `PATH` or run
@@ -50,18 +52,18 @@ See [configuration](docs/configuration.md) for supported settings and defaults. 
 changing a config field, run `cargo run --locked --bin hindsight-admin -- config-docs`
 to regenerate the reference and `.env.example`.
 
-Run the server against Postgres with pgvector:
+Apply the baseline to a PostgreSQL 18 database with pgvector:
 
 ```sh
 HINDSIGHT_API_DATABASE_URL=postgresql://user:pass@localhost:5432/hindsight \
-  target/release/hindsight-api          # API on :8888, worker in-process
+  cargo run --locked --bin hindsight-admin -- run-db-migration
 ```
 
-Run the web UI against it:
+Run the storage integration suite on a disposable PostgreSQL 18 database:
 
 ```sh
-cd hindsight/hindsight-control-plane/standalone
-HINDSIGHT_CP_DATAPLANE_API_URL=http://localhost:8888 node server.js
+HINDSIGHT_STORAGE_TEST_URL=postgresql://user:pass@localhost:5432/hindsight_test \
+  cargo test --locked -p hs-store --test storage -- --ignored
 ```
 
 ## Contributing
@@ -73,7 +75,8 @@ behave the same, except for the differences listed in
 that file in the same change.
 
 CI (`.github/workflows/ci.yml`) checks generated prompts and configuration docs, formatting,
-Clippy, tests, rustdoc, and dependencies. The OpenAPI parity and system-test jobs are enabled
+Clippy, tests, PostgreSQL 18 schema parity and adoption, rustdoc, and dependencies.
+The OpenAPI parity and system-test jobs are enabled
 as their features land.
 
 ## License

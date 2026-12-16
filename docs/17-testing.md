@@ -7,7 +7,7 @@ Applies to every phase. One agent owns the harness (W0–W1); feature agents add
 | Layer | Where | Tools |
 |---|---|---|
 | Unit (pure logic: chunking, parsing, scoring, RRF, tag SQL builder, entity scoring, scopes) | `#[cfg(test)]` in each crate | `rstest` (tables), `proptest` (tag filter, chunker invariants), `insta` (prompt/schema snapshots) |
-| Repository / SQL | `crates/hs-store/tests/` | `testcontainers` + `testcontainers-modules` (`postgres` image `pgvector/pgvector:pg17`), one container per test binary, one schema per test |
+| Repository / SQL | `crates/hs-store/tests/` | PostgreSQL 18 with pgvector, one schema per test. CI supplies `pgvector/pgvector:pg18`; locally set `HINDSIGHT_STORAGE_TEST_URL` to a disposable database. |
 | Provider clients | `crates/hs-models/tests/` | `wiremock` |
 | Engine integration | `crates/hs-engine/tests/` | real PG + `MockLlm` + deterministic embedder (lexical hash, same algorithm as the system-test stub: `hindsight_system_tests/lexical.py`) |
 | HTTP contract | `crates/hs-api/tests/` | `tower::ServiceExt::oneshot`, OpenAPI diff (doc 11 §2) |
@@ -84,7 +84,8 @@ open its test files (`tests/test_<module>*.py`), port the **table-driven pure-lo
 
 Run Rust checks with the workspace-pinned Rust 1.100.1 toolchain.
 
-1. `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (testcontainers needs Docker).
+1. `cargo fmt`, `clippy -D warnings`, and `cargo test --workspace`. The PostgreSQL 18
+   storage job also runs `cargo test -p hs-store --test storage -- --ignored`.
 2. OpenAPI diff (doc 11).
 3. Baseline schema diff (doc 02 §8).
 4. System tests (enabled allowlist) against the release binary.

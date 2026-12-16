@@ -42,6 +42,72 @@ jobs:
       - run: cargo install cargo-deny --version 0.22.3 --locked
       - run: cargo deny check
 
+  storage:
+    name: PostgreSQL 18 storage
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: hindsight
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: hindsight
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hindsight"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      HINDSIGHT_STORAGE_TEST_URL: postgresql://hindsight:test@127.0.0.1:5432/hindsight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: hindsight/.python-version
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo test --locked -p hs-store --test storage -- --ignored
+      - name: Compare baseline with the reference schema
+        env:
+          PG18_CONTAINER: ${{ job.services.postgres.id }}
+          HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:test@127.0.0.1:5432/hindsight
+        run: |
+          docker exec "$PG18_CONTAINER" createdb -U hindsight reference
+          docker exec -i "$PG18_CONTAINER" psql -Xq -v ON_ERROR_STOP=1 -U hindsight -d reference < docs/reference/schema.sql
+          cargo run --locked --bin hindsight-admin -- run-db-migration
+          for database in reference hindsight; do
+            docker exec "$PG18_CONTAINER" pg_dump -s -O -x -U hindsight --exclude-table=public._sqlx_migrations "$database" |
+              sed -E '/^\\(un)?restrict |^-- (Started|Completed) on/d' > "${RUNNER_TEMP}/$database.sql"
+          done
+          diff -u "${RUNNER_TEMP}/reference.sql" "${RUNNER_TEMP}/hindsight.sql"
+      - name: Adopt a database migrated by the pinned Python code
+        env:
+          PG18_CONTAINER: ${{ job.services.postgres.id }}
+          HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:test@127.0.0.1:5432/adoption
+        run: |
+          python -m pip install ./hindsight/hindsight-api-slim
+          docker exec "$PG18_CONTAINER" createdb -U hindsight adoption
+          python - <<'PY'
+          import os
+          from hindsight_api.migrations import run_migrations
+
+          run_migrations(os.environ["HINDSIGHT_API_DATABASE_URL"])
+          PY
+          query() {
+            docker exec "$PG18_CONTAINER" psql -XqAt -v ON_ERROR_STOP=1 -U hindsight -d adoption -c "$1"
+          }
+          identity="$(query "INSERT INTO banks (bank_id) VALUES ('adopted') RETURNING internal_id")"
+          test -n "$identity"
+          for attempt in 1 2; do
+            cargo run --locked --bin hindsight-admin -- run-db-migration
+          done
+          test "$(query "SELECT internal_id FROM banks WHERE bank_id='adopted'")" = "$identity"
+          test "$(query 'SELECT version_num FROM alembic_version')" = d8f3b1a6c2e9
+          test "$(query 'SELECT count(*) FROM _sqlx_migrations WHERE version=1 AND success')" = 1
+
   openapi:
     name: OpenAPI parity
     # W1 provides the admin command and generated contract.
@@ -82,7 +148,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_USER: hindsight
           POSTGRES_PASSWORD: test

@@ -1,7 +1,7 @@
 # 02 — Storage (`hs-store`)
 
-Phase: W0 (pool, migrations, baseline, trait skeleton) → W1 (repositories, one agent per
-group in §5, parallelizable).
+Phase: W0 (pool, migrations, baseline) → W1 (repositories in §5).
+The storage target is PostgreSQL 18 with pgvector (D-014, D-015).
 
 Python references: `alembic/versions/*` (129 migrations), `migrations.py`,
 `engine/memories/base.py` (the store interface, 5k lines), `engine/memories/postgres.py`,
@@ -14,8 +14,7 @@ Python references: `alembic/versions/*` (129 migrations), `migrations.py`,
 | Crate | Use |
 |---|---|
 | `sqlx` 0.8 (`postgres`, `runtime-tokio`, `tls-rustls`, `uuid`, `time`, `json`, `migrate`, `macros`) | Pool, queries, migrations. |
-| `pgvector` 0.4 (`sqlx`) | `Vector` / `HalfVector` bind & decode. |
-| `moka` (future) | Small caches (bank existence, aliases). |
+| `pgvector` 0.4 (`sqlx`, `halfvec`) | `Vector` / `HalfVector` bind & decode. |
 
 Domain timestamps are `jiff::Timestamp`. At the SQLx 0.8 boundary, use
 `time::OffsetDateTime` for PostgreSQL `timestamptz`. Convert through Unix
@@ -23,16 +22,17 @@ nanoseconds with checked constructors in both directions. Keep that adapter
 inside `hs-store`. Use `PgFactType` to bind and decode the existing `fact_type`
 text column.
 
-Use `sqlx::query_as::<_, Row>(SQL)` with SQL in `const` strings for most queries; use
-`query!` macros only where the offline cache (`.sqlx/`, `cargo sqlx prepare`) is set up
-in CI — decide in W0 and stay consistent. Dynamic SQL (tag filters, optional arms) is built
+Use runtime-checked `sqlx::query` and `query_as` so the workspace builds offline without
+a PostgreSQL server. Integration tests exercise the queries on PostgreSQL 18.
+Dynamic SQL (tag filters, optional arms) is built
 with `sqlx::QueryBuilder<Postgres>`; never `format!` user values into SQL. Identifiers
 (schema names, per-bank index names) go through one `quote_ident()` helper.
 
 ## 2. Connection & multi-tenancy
 
-- One `PgPool` (`max_connections` from `HINDSIGHT_API_DB_POOL_*`; see `engine/db/postgresql.py`
-  for pool sizing, statement timeouts and the `acquire_with_retry` retry policy).
+- One `PgPool` sized by `HINDSIGHT_API_DB_POOL_*`. Connection acquisition retries
+  transient failures. PostgreSQL applies the lower nonzero configured command or
+  statement timeout (D-023).
 - Tenancy = **one PostgreSQL schema per tenant**; `public` when single-tenant. Every query is
   schema-qualified using `ctx.schema` (Python `fq_table()` in `engine/schema.py`). Do **not**
   rely on `SET search_path` per request (poolers break it). Store API takes a
@@ -44,8 +44,9 @@ with `sqlx::QueryBuilder<Postgres>`; never `format!` user values into SQL. Ident
 
 ## 3. Schema
 
-Exact DDL is in `reference/schema.sql` (33 tables, 85 indexes, 28 FKs all `ON DELETE
-CASCADE` from `banks`). Summary of what each table is for:
+Exact DDL is in `reference/schema.sql` (33 tables, 86 explicit indexes, and 29
+foreign keys with `ON DELETE CASCADE`). Some bank-scoped tables have no direct
+foreign key to `banks`; bank deletion handles them explicitly. Summary:
 
 | Table | Purpose | Notes |
 |---|---|---|
@@ -61,16 +62,16 @@ CASCADE` from `banks`). Summary of what each table is for:
 | `memory_links` | `from_unit_id`,`to_unit_id`,`link_type` CHECK, `entity_id`, `weight` ∈ [0,1] | graph arm |
 | `graph_maintenance_queue`, `entity_maintenance_queue` | work queues after deletes | doc 10 |
 | `observation_history` | observation versions | doc 08 |
-| `observation_sources` | Oracle-only evidence junction; **PG never reads or writes it** (evidence is `memory_units.source_memory_ids`). Keep the table, don't use it (doc 18 A14). | |
+| `observation_sources` | Oracle-only evidence junction, absent from the pinned PostgreSQL dump. Preserve any pre-existing copy without consulting it. Evidence lives in `memory_units.source_memory_ids` (doc 18 A14). | |
 | `mental_models` | standing documents (+ pages). `subtype` ∈ structural/emergent/pinned/learned, `trigger` jsonb, `structured_content` jsonb, generated `search_vector` | doc 09 |
-| `mental_model_history`, `mental_model_versions` | content history | |
+| `mental_model_history` | content history | |
 | `knowledge_pages` | folder/page tree (`kind` folder\|page, `mental_model_id`) | doc 09 |
 | `directives` | hard rules for reflect | |
 | `async_operations` | task queue + status (`pending/processing/completed/failed/cancelled`), `task_payload` jsonb, `worker_id`, `claimed_at`, `retry_count`, `next_retry_at`, `serialization_key`, `result_metadata` | doc 10 |
 | `webhooks` | per-bank or global (bank_id NULL) subscriptions; `http_config` jsonb | doc 10 |
 | `audit_log`, `llm_requests` | observability rows | doc 16 |
 | `bank_stats_cache` | cached counters | |
-| `attachments`, `document_attachments`, `file_storage` | inline attachments and blobs (`file_storage` = default PG blob backend) | doc 14 |
+| `attachments`, `file_storage` | inline attachments and blobs (`file_storage` = default PG blob backend) | doc 14 |
 | `sessions`, `session_turns`, `session_moments` | P2 | doc 15 |
 | `kb_documents`, `kb_passages`, `kb_passage_vectors`, `kb_staged_*` | P2 knowledge banks | doc 15 |
 | `learnings`, `pinned_reflections` | legacy names (renamed to mental models); keep tables untouched | |
@@ -88,10 +89,13 @@ the W2 benchmark gate (doc 18 B1). The baseline keeps them.
   Observations use `text` only. Port `pg_search_vector_expr` (`engine/db/ops_postgresql.py:71`)
   as one function returning the SQL fragment per backend (P0: `native` only).
 - `mental_models.search_vector` is a GENERATED column — never write it.
-- Embedding column dimension `D` (default 384) must equal the embedder's dimension.
+- Embedding column dimension `D` (default 384) must equal the embedder's dimension
+  for both `memory_units` and `mental_models`.
   Startup check (port `migrations.py::ensure_embedding_dimension`): equal → ok; differs and
   table empty → `ALTER COLUMN embedding TYPE vector(D)`; differs with data → fail with
   guidance to run `hindsight-admin reembed`.
+  Resizing an empty mental-model table drops its vector HNSW index above 2,000 dimensions
+  and restores it when returning to the supported HNSW range.
 
 ### 3.2 Vector indexes (per bank)
 
@@ -100,7 +104,7 @@ fact type: `CREATE INDEX … ON memory_units USING hnsw (embedding vector_cosine
 WHERE fact_type = '<t>' AND bank_id = '<bank>'`, named from `banks.internal_id`
 (`engine/vector_index_health.py::_bank_index_name`), dropped on bank delete.
 
-**Rust default differs from Python (doc 18 A1):** `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`
+**Rust default differs from Python (D-020, doc 18 A1):** `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`
 defaults to **10 000** (Python: 0 = eager at bank creation). Partial indexes are one per
 bank per fact type on one table; the planner checks every one on every `memory_units`
 query, so eager creation makes planning cost grow with bank count. Below the threshold,
@@ -109,14 +113,20 @@ semantic search is an exact scan over `idx_memory_units_bank_fact_type`; at or a
 CONCURRENTLY`. Banks that already have indexes (Python-created) keep them. The semantic
 SQL is identical in both modes — the planner picks the index when it exists. Tune the
 threshold at the W2 benchmark gate (doc 18 §5).
+One eligibility query checks the affected fact types and any in-flight maintenance
+for the bank. The shared operation enqueue sends the notification on commit.
 ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
-`hnsw.iterative_scan` when enabled (`_vector_index.py::ann_search_tuning_settings`).
+`hnsw.iterative_scan` and `hnsw.max_scan_tuples` when enabled
+(`_vector_index.py::ann_search_tuning_settings`). Embeddings wider than pgvector's
+2,000-dimension limit for HNSW use exact search at any row count (D-020).
 
 ## 4. Migrations
 
-- Tool: `sqlx::migrate!("../../migrations")`, run at startup by API and worker (guarded by
-  `pg_advisory_lock(hash(schema))`, port `_get_schema_lock_id`) and by
+- Tool: `sqlx::migrate!("../../migrations")`, run during storage startup by API and worker
+  and by
   `hindsight-admin run-db-migration [--schema S]`.
+  The migration transaction uses the Python `_get_schema_lock_id` key and a
+  schema-qualified SQLx ledger. The optional migration URL bypasses poolers.
 - `migrations/0001_baseline.sql` = `reference/schema.sql` with: extension creation moved to
   a bootstrap step (`CREATE EXTENSION IF NOT EXISTS vector; pg_trgm; btree_gin` in `public`),
   `public.` qualifiers removed (so it can run per tenant schema with `search_path` set
@@ -128,18 +138,20 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
     (checksum of 0001) without executing it;
   - any other version → refuse to start: "database is at Alembic revision X; run the
     Python `hindsight-admin run-db-migration` to head `d8f3b1a6c2e9` first".
-  - Keep `alembic_version` untouched so a rollback to Python remains possible until a Rust
-    migration > 0001 runs. Document this in the release notes.
+  - Keep `alembic_version` untouched on adoption so a rollback to Python remains possible
+    until a Rust migration > 0001 runs. Fresh Rust schemas record the equivalent Alembic head.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
-  Every migration must be idempotent (`IF NOT EXISTS`) because it may run per tenant schema.
+  A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
+  where appropriate. The baseline deliberately fails on conflicts with an unrecognized
+  partially initialized schema.
 
 ## 5. Store API (concrete `PgStore`)
 
 One concrete `PgStore` (doc 18 A8 — no storage trait layer, no dialect abstraction).
 The groups below are **modules** (`hs-store/src/{banks,documents,units,…}.rs`, each an
 `impl PgStore` block) so agents work in separate files; the `trait` blocks below only
-document the W0-frozen signatures. All methods are `async`, take `&Schema` and return
-`hs_core::Result`. Engine tests run against a real PG (testcontainers), so no mock store.
+document the W0-frozen signatures. All methods are `async`, take `&Schema` for tenant-scoped
+work, and return `hs_core::Result`. Engine tests use PostgreSQL 18 with pgvector.
 
 **Per-bank commit lock (doc 18 A3).** Every write path (retain Phase 2, delta/append,
 consolidation apply, curation, deletes, imports) commits through one helper:
@@ -159,7 +171,7 @@ Group A1 — banks & config
 ```rust
 trait BankRepo {
   async fn get_bank(&self, s:&Schema, bank:&str) -> Result<Option<Bank>>;
-  async fn ensure_bank(&self, s, bank, defaults:&BankDefaults) -> Result<(Bank, bool /*created*/)>; // also creates per-bank vector indexes
+  async fn ensure_bank(&self, s, bank, defaults:&BankDefaults) -> Result<(Bank, bool /*created*/)>; // creates vector indexes when threshold is zero
   async fn list_banks(&self, s, page:Page, filter:BankListFilter) -> Result<Paged<BankSummary>>;
   async fn update_bank(&self, s, bank, patch:BankPatch) -> Result<Bank>;
   async fn delete_bank(&self, s, bank) -> Result<()>;                   // cascade + drop per-bank indexes
@@ -180,7 +192,7 @@ trait UnitRepo {
   /// Single transaction: insert units (unnest bulk insert incl. search_vector expr),
   /// unit_entities, links; returns ids in input order. Port PostgreSQLOps.insert_facts_batch.
   async fn insert_facts_batch(&self, tx:&mut PgTx, s, bank, facts:&[NewUnit]) -> Result<Vec<MemoryId>>;
-  async fn insert_links(&self, tx, s, links:&[NewLink]) -> Result<()>;   // sorted by lock-order key, ON CONFLICT DO NOTHING
+  async fn insert_links(&self, tx, s, links:&[NewLink]) -> Result<()>;   // ON CONFLICT DO NOTHING, D-056
   async fn get_units(&self, s, bank, ids:&[MemoryId]) -> Result<Vec<MemoryUnit>>;
   async fn list_units(&self, s, bank, q:&UnitListQuery) -> Result<Paged<MemoryUnit>>;
   async fn update_unit(&self, s, bank, id, edit:&UnitEdit) -> Result<MemoryUnit>; // archives old row
@@ -189,6 +201,9 @@ trait UnitRepo {
   async fn temporal_neighbors(&self, s, bank, at:Timestamp, window_hours, k) -> Result<Vec<(MemoryId,Timestamp)>>;
 }
 ```
+The fact batch validates document, chunk and entity references before writing any rows.
+Facts and entity postings are inserted by one statement within the caller's transaction.
+
 Group A4 — entities: `find_entity_candidates(names, min_trgm_sim)` (pg_trgm `similarity()`
 on `lower(canonical_name)`, non-label only), `cooccurrences(entity_ids)`,
 `insert_entities`, `bump_entity_stats`, `upsert_cooccurrences`, `list_entities`,
@@ -197,7 +212,12 @@ on `lower(canonical_name)`, non-label only), `cooccurrences(entity_ids)`,
 Group A5 — recall arms (doc 06): `semantic_bm25_combined(...)`,
 `temporal_candidates(...)`, `link_expansion(...)`, and one `hydrate_results(ids, include)` query
 returning entities, chunks, source facts and attachments together (doc 18 A12).
-These mirror `engine/memories/pg/recall.py` and `link_expansion.py` one-to-one.
+The retrieval arms follow `engine/memories/pg/recall.py` and `link_expansion.py`.
+Combined recall binds the query embedding and keyword expression once. Keyword-only
+recall runs without an explicit transaction. The temporal query uses disjoint
+date ranges that preserve first-non-null precedence (doc 18 §5). Hydration projects
+the result fields and fetches only requested relations. Use `get_units` for stored
+embeddings and search vectors.
 
 Group A6 — consolidation & observations (doc 08): `unconsolidated_units(bank, scopes, limit)`,
 `observations_for_scope`, `insert_observation`, `update_observation` (+history row),
@@ -239,13 +259,18 @@ recursively to `(... AND ...)`, `(... OR ...)`, `NOT (...)` with leaf semantics 
 (`_build_group_clause`). Also port the in-memory evaluators (`filter_results_by_tags`,
 `tags_satisfy_groups`) — they must agree with the SQL; add a property test that generates
 random tag sets/groups and checks SQL == in-memory on a real PG.
+Exact matching on a nullable array yields false for a nonempty scope, including
+inside `NOT`. This matches the Python in-memory evaluator (D-041).
 
 ## 8. Done criteria
 
 - Baseline migration applies to empty DB and produces a `pg_dump -s` identical (modulo
   ordering/`_sqlx_migrations`) to `reference/schema.sql` — CI test.
 - Adoption path tested: start Python image → run migrations → start Rust server against it.
-- Per-group repository tests on testcontainers `pgvector/pgvector:pg17`.
+- Per-group repository tests on PostgreSQL 18 with pgvector. CI provisions
+  `pgvector/pgvector:pg18` and uses a separate schema per test. Run the live suite
+  locally on a disposable database with
+  `HINDSIGHT_STORAGE_TEST_URL=... cargo test -p hs-store --test storage -- --ignored`.
 - Tag-filter property test passes.
 - `with_bank_commit`: two concurrent committers on one bank serialize (second observes
   the first's writes); different banks don't block each other; a `Replan` is returned when

@@ -41,14 +41,17 @@ here, the Rust server is expected to behave like Python, and any difference is a
 | D-011 | Admin CLI | includes `chatgpt`, `cloud` | Not ported | Ops | Hosted-service specific | 16 §7 | planned |
 | D-012 | Knowledge banks | Implemented | Routes return 501 with a message until P2; `/version` reports `features.knowledge_banks=false`, so the web UI hides them | API | Scheduled last; native deps | 15 | planned |
 | D-013 | Event-loop metrics | `hindsight.event_loop.{lag,stalls,stall_duration}` measure the asyncio loop; watchdog dumps the loop's stack; per-worker `/metrics` merge (`METRICS_WORKER_LABEL`) | Same names, units and config vars, measuring the tokio runtime (probe task for lag, OS-thread watchdog for stalls; a stall = no worker free). No stack dump. New gauges `hindsight.runtime.{workers,alive_tasks,global_queue_depth}`. `METRICS_WORKER_LABEL` ignored (single process) | Ops | No asyncio loop | 16 §2.1 | planned |
+| D-014 | PostgreSQL version | Supports older PostgreSQL versions | Requires PostgreSQL 18 | Ops | One supported server version for production, migrations and CI | 00 §2.2, 02 §2 | implemented |
+| D-015 | Vector storage | Accepts multiple PostgreSQL vector backends | Native pgvector in `public` | Config, DB, Ops | One storage dialect with schema-qualified operators | 02 §1, §4 | implemented |
 
 ## 2. Changed defaults
 
 | Id | Setting | Python default | Rust default | Visible to | Why | Spec | Status |
 |---|---|---|---|---|---|---|---|
-| D-020 | `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `0` (3 partial HNSW indexes per bank at creation) | `10000` (exact scan below; indexes built lazily) | Config, DB, Ops | Planning cost grows with index count (doc 18 A1). W0 implements the config default. Threshold remains subject to the W2 benchmark | 01 §5.1, 02 §3.2 | planned |
-| D-021 | `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `500` | `5000` fallback poll; wake-up via `LISTEN/NOTIFY` | Config, Ops | Idle scans of every tenant schema (doc 18 A2). Python-enqueued rows wait up to 5 s. W0 implements the config default | 01 §5.1, 10 §2 | planned |
+| D-020 | `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `0` (3 partial HNSW indexes per bank at creation) | `10000` (exact scan below; indexes built lazily). Vectors wider than 2,000 dimensions always use exact search | Config, DB, Ops | Planning cost grows with index count (doc 18 A1); pgvector's vector HNSW operator class has a dimension limit. Threshold remains subject to the W2 benchmark | 01 §5.1, 02 §3.2 | implemented |
+| D-021 | `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `500` | `5000` fallback poll; wake-up via `LISTEN/NOTIFY` | Config, Ops | Idle scans of every tenant schema (doc 18 A2). Python-enqueued rows wait up to 5 s. The config default and database notification are implemented | 01 §5.1, 10 §2 | planned |
 | D-022 | `.env` precedence | The standalone entry point gives discovered `.env` values priority over process env | Process env takes priority over the optional `.env` in the working directory | Config | Explicit deployment values take precedence | 01 §5.1 | implemented |
+| D-023 | Database command timeout | Separate asyncpg command and PostgreSQL statement timeouts | PostgreSQL cancels a query at the lower nonzero configured timeout | Ops | One timeout cancels the work at its source | 02 §2 | implemented |
 
 ## 3. Behaviour differences
 
@@ -63,8 +66,9 @@ here, the Rust server is expected to behave like Python, and any difference is a
 | D-036 | Error messages | 500 `detail` = Python `str(exc)` | 500 `detail` = Rust error message. Status codes and 4xx messages match Python; 500 messages are not guaranteed to be byte-identical | API | Different runtime | 11 §3 | planned |
 | D-037 | File parsing | `markitdown` (default), `iris`, `llama_parse` | `kreuzberg` replaces `markitdown` (same parser name accepted); `iris`, `llama_parse` same APIs | API, LLM | No Python runtime. Markdown output differs, so facts extracted from files can differ | 14 §3 | planned |
 | D-038 | Local models | sentence-transformers / torch CrossEncoder | ONNX Runtime via `fastembed`; target cosine ≥ 0.999 (embeddings), Spearman ≥ 0.99 (rerank) vs Python | LLM, DB (embeddings written) | No torch. Small numeric drift; vectors stay compatible | 04 §5 | planned |
-| D-039 | Startup | Python creates missing extensions where it can and falls back (pg_trgm, see D-010) | Baseline bootstrap creates `vector`, `pg_trgm`, `btree_gin`; failure is fatal with a message | Ops | One code path | 02 §4 | planned |
+| D-039 | Startup | Python creates missing extensions where it can and falls back (pg_trgm, see D-010) | Baseline bootstrap creates `vector`, `pg_trgm`, `btree_gin`; failure is fatal with a message | Ops | One code path | 02 §4 | implemented |
 | D-040 | Bank configuration cache TTL | 30 seconds by default for engine reads | 5 seconds by default for engine reads. Config views are fresh and writes invalidate the local bank key | Config, Ops | Bounds cross-instance staleness | 01 §5.2 | implemented |
+| D-041 | Negated exact tag match on a NULL array | A nonempty exact match yields SQL NULL, so negation filters out the row | A nonempty exact match on NULL yields false, so negation keeps the row | API | Matches the in-memory filter on legacy nullable tag arrays | 02 §7 | implemented |
 
 ## 4. Internal differences (no external effect)
 
@@ -78,7 +82,7 @@ release-note entry.
 | D-052 | Config field defined in ~6 places | One `config_fields!` row; docs and `.env.example` generated | 01 §5.1 |
 | D-053 | Separate HTTP and MCP input models with a drift test | One input type per operation, shared | 11 §5, 12 §3 |
 | D-054 | Model-output repairs inside core logic | `normalize` modules per LLM-facing step | 05 §4.3, 08 §4 |
-| D-055 | Recall hydration in several queries | One `hydrate_results` query | 06 §2 |
+| D-055 | Recall hydration in several queries | One `hydrate_results` query with a recall projection and only requested relations | 02 §5, 06 §2 |
 | D-056 | Link inserts sorted by `_lock_order_key` | Not sorted (same-bank commits are serialized, D-030) | 05 §5.3 |
 | D-057 | `observation_sources` written on Oracle only | Never written (same as Python on Postgres) | 02 §3 |
 
