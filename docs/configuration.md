@@ -27,6 +27,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_LLM_SUPPORTS_STRING_PATTERN` | `llm_supports_string_pattern` | `bool` | `false` | Whether the LLM backend accepts JSON Schema `pattern` in structured-output schemas. |
 | `HINDSIGHT_API_EMBEDDINGS_PROVIDER` | `embeddings_provider` | `String` | `"local"` | Provider: `local`, `onnx`, `tei`, `hindsight`, `openai`, `openai-codex`, `openrouter`, `requesty`, `cohere`, `google`, `zeroentropy`, `nvidia`, `litellm`, or `litellm-sdk`. |
 | `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL` | `embeddings_local_model` | `String` | `"BAAI/bge-small-en-v1.5"` | Model for local provider. |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_CACHE_DIR` | `embeddings_local_cache_dir` | `Option<String>` | Unset | Cache for local Hugging Face model files. |
 | `HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU` | `embeddings_local_force_cpu` | `bool` | `false` | Force CPU mode for local embeddings even when CUDA/XPU is available. |
 | `HINDSIGHT_API_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE` | `embeddings_local_trust_remote_code` | `bool` | `false` | Allow loading models with custom code (security risk, disabled by default). |
 | `HINDSIGHT_API_EMBEDDINGS_LOCAL_MAX_CONCURRENT` | `embeddings_local_max_concurrent` | `i64` | `4` | Threads that run the local embedding model at once. |
@@ -46,9 +47,35 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE` | `embeddings_onnx_device` | `String` | `"cpu"` | ONNX Runtime execution device. `cuda` is opt-in and requires a compatible `onnxruntime-gpu` installation in a custom image; an unavailable CUDA provider fails startup. |
 | `HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID` | `embeddings_onnx_cuda_device_id` | `i64` | `0` | NVIDIA device ID passed to `CUDAExecutionProvider` when the ONNX device is `cuda`. |
 | `HINDSIGHT_API_EMBEDDINGS_TEI_URL` | `embeddings_tei_url` | `Option<String>` | Unset | TEI server URL. |
+| `HINDSIGHT_API_EMBEDDINGS_QUERY_PREFIX` | `embeddings_query_prefix` | `String` | `""` | Prefix for remote providers that take plain query text. |
+| `HINDSIGHT_API_EMBEDDINGS_PASSAGE_PREFIX` | `embeddings_passage_prefix` | `String` | `""` | Prefix for remote providers that take plain document text. |
+| `HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS` | `embeddings_max_input_tokens` | `Option<i64>` | `8192` | Maximum input tokens per remote text. Null disables client-side truncation. |
+| `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `embeddings_max_concurrent_requests` | `i64` | `8` | Maximum concurrent remote embedding requests. |
 | `HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY` | `embeddings_openai_api_key` | `Option<String>` | Unset | `OpenAI` embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
 | `HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL` | `embeddings_openai_model` | `String` | `"text-embedding-3-small"` | `OpenAI` embedding model. |
 | `HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL` | `embeddings_openai_base_url` | `Option<String>` | Unset | Custom base URL for OpenAI-compatible API (e.g., Azure `OpenAI`). |
+| `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_MODEL` | `query_embeddings_openai_model` | `Option<String>` | Unset | Optional distinct query model with the same output dimension. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_API_KEY` | `embeddings_openrouter_api_key` | `Option<String>` | Unset | `OpenRouter` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_MODEL` | `embeddings_openrouter_model` | `String` | `"perplexity/pplx-embed-v1-0.6b"` | `OpenRouter` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY` | `embeddings_requesty_api_key` | `Option<String>` | Unset | Requesty embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_MODEL` | `embeddings_requesty_model` | `String` | `"openai/text-embedding-3-small"` | Requesty embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY` | `embeddings_hindsight_api_key` | `Option<String>` | Unset | Hindsight Inference embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_API_KEY` | `embeddings_nvidia_api_key` | `Option<String>` | Unset | NVIDIA NIM embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_MODEL` | `embeddings_nvidia_model` | `String` | `"nvidia/llama-nemotron-embed-vl-1b-v2"` | NVIDIA NIM embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BASE_URL` | `embeddings_nvidia_base_url` | `String` | `"https://integrate.api.nvidia.com/v1"` | NVIDIA NIM embedding base URL. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_DIMENSIONS` | `embeddings_nvidia_dimensions` | `i64` | `1024` | Requested NVIDIA embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BATCH_SIZE` | `embeddings_nvidia_batch_size` | `i64` | `100` | Maximum texts per NVIDIA embedding request. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_BASE` | `embeddings_litellm_api_base` | `Option<String>` | Unset | Base URL of the `LiteLLM` embedding proxy. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_KEY` | `embeddings_litellm_api_key` | `Option<String>` | Unset | `LiteLLM` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_MODEL` | `embeddings_litellm_model` | `String` | `"text-embedding-3-small"` | `LiteLLM` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_DIMENSIONS` | `embeddings_litellm_dimensions` | `Option<i64>` | Unset | Requested `LiteLLM` embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_API_KEY` | `embeddings_zeroentropy_api_key` | `Option<String>` | Unset | `ZeroEntropy` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_MODEL` | `embeddings_zeroentropy_model` | `String` | `"zembed-1"` | `ZeroEntropy` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BASE_URL` | `embeddings_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | `ZeroEntropy` base URL. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_DIMENSIONS` | `embeddings_zeroentropy_dimensions` | `i64` | `1280` | Requested `ZeroEntropy` embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE` | `embeddings_zeroentropy_batch_size` | `i64` | `100` | Maximum texts per `ZeroEntropy` embedding request. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT` | `embeddings_zeroentropy_encoding_format` | `String` | `"float"` | `ZeroEntropy` embedding format. Float and base64 responses are supported. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_LATENCY` | `embeddings_zeroentropy_latency` | `Option<String>` | Unset | Optional `ZeroEntropy` inference latency policy. |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_API_KEY` | `embeddings_cohere_api_key` | `Option<String>` | Unset | Cohere API key for embeddings (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_MODEL` | `embeddings_cohere_model` | `String` | `"embed-english-v3.0"` | Cohere embedding model. |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_BASE_URL` | `embeddings_cohere_base_url` | `Option<String>` | Unset | Custom base URL for Cohere-compatible API (e.g., Azure-hosted). |
@@ -66,6 +93,16 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING` | `reranker_local_bucket_batching` | `bool` | `false` | Sort pairs by token length before batching to reduce padding waste. 36–54% faster across models; quality-identical by construction. |
 | `HINDSIGHT_API_RERANKER_LOCAL_BATCH_SIZE` | `reranker_local_batch_size` | `i64` | `32` | Batch size for local reranker `predict()`. |
 | `HINDSIGHT_API_RERANKER_LOCAL_TIMEOUT` | `reranker_local_timeout` | `f64` | `300.0` | Wall-clock ceiling for scoring one recall's candidates. |
+| `HINDSIGHT_API_RERANKER_ONNX_MODEL_ID` | `reranker_onnx_model_id` | `String` | `"hindsight-ai/hs-rerank-1"` | Hugging Face model repository for an ONNX reranker. |
+| `HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH` | `reranker_onnx_model_path` | `Option<String>` | Unset | Local ONNX reranker graph. |
+| `HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH` | `reranker_onnx_tokenizer_name_or_path` | `Option<String>` | Unset | Tokenizer directory or Hugging Face repository for the ONNX reranker. |
+| `HINDSIGHT_API_RERANKER_ONNX_FILE` | `reranker_onnx_file` | `String` | `"onnx/model.onnx"` | Path to the reranker graph in the Hugging Face repository. |
+| `HINDSIGHT_API_RERANKER_ONNX_MAX_TOKENS` | `reranker_onnx_max_tokens` | `i64` | `512` | Maximum tokens per ONNX query/document pair. |
+| `HINDSIGHT_API_RERANKER_ONNX_BATCH_SIZE` | `reranker_onnx_batch_size` | `i64` | `32` | Pairs per ONNX forward pass. |
+| `HINDSIGHT_API_RERANKER_ONNX_THREADS` | `reranker_onnx_threads` | `i64` | `0` | ONNX inference threads. Zero uses the runtime default. |
+| `HINDSIGHT_API_RERANKER_ONNX_MAX_CONCURRENT` | `reranker_onnx_max_concurrent` | `i64` | `1` | Maximum concurrent ONNX rerank jobs. |
+| `HINDSIGHT_API_RERANKER_ONNX_CPU_MEM_ARENA` | `reranker_onnx_cpu_mem_arena` | `bool` | `false` | Enable the ONNX Runtime CPU memory arena. |
+| `HINDSIGHT_API_RERANKER_ONNX_TIMEOUT` | `reranker_onnx_timeout` | `f64` | `300.0` | Wall-clock ceiling for an ONNX rerank job. |
 | `HINDSIGHT_API_RERANKER_TEI_URL` | `reranker_tei_url` | `Option<String>` | Unset | TEI server URL. |
 | `HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE` | `reranker_tei_batch_size` | `i64` | `128` | Batch size for TEI reranking. |
 | `HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT` | `reranker_tei_max_concurrent` | `i64` | `8` | Max concurrent TEI reranking requests. |
@@ -78,13 +115,24 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RECENCY_ALPHA` | `recency_alpha` | `f64` | `0.2` | How much recency can change a memory's final recall score, whatever decay function is used. |
 | `HINDSIGHT_API_RERANKER_COHERE_API_KEY` | `reranker_cohere_api_key` | `Option<String>` | Unset | Cohere API key for reranking (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
 | `HINDSIGHT_API_RERANKER_COHERE_MODEL` | `reranker_cohere_model` | `String` | `"rerank-english-v3.0"` | Cohere rerank model. |
-| `HINDSIGHT_API_RERANKER_COHERE_BASE_URL` | `reranker_cohere_base_url` | `Option<String>` | Unset | Custom base URL for any Cohere-compatible `/rerank` endpoint (Azure AI Foundry, Jina, Voyage, self-hosted BGE, etc.). |
+| `HINDSIGHT_API_RERANKER_COHERE_BASE_URL` | `reranker_cohere_base_url` | `Option<String>` | Unset | Full URL of a custom Cohere-compatible rerank endpoint. |
 | `HINDSIGHT_API_RERANKER_COHERE_TIMEOUT` | `reranker_cohere_timeout` | `f64` | `60.0` | Request timeout for the Cohere reranker (seconds). |
 | `HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT` | `reranker_cohere_max_concurrent` | `i64` | `16` | Rerank requests in flight at once per process, across all recalls. |
 | `HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY` | `reranker_siliconflow_api_key` | `Option<String>` | Unset | `SiliconFlow` API key for reranking. |
 | `HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL` | `reranker_siliconflow_model` | `String` | `"BAAI/bge-reranker-v2-m3"` | `SiliconFlow` rerank model (e.g., `BAAI/bge-reranker-v2-m3`). |
 | `HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL` | `reranker_siliconflow_base_url` | `String` | `"https://api.siliconflow.cn/v1"` | Base URL for the `SiliconFlow` `/rerank` endpoint. |
 | `HINDSIGHT_API_RERANKER_SILICONFLOW_TIMEOUT` | `reranker_siliconflow_timeout` | `f64` | `60.0` | HTTP request timeout for `SiliconFlow` reranker (seconds). |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_MODEL` | `reranker_openrouter_model` | `String` | `"cohere/rerank-v3.5"` | `OpenRouter` rerank model. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_API_KEY` | `reranker_openrouter_api_key` | `Option<String>` | Unset | `OpenRouter` rerank credential. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_BASE_URL` | `reranker_openrouter_base_url` | `String` | `"https://openrouter.ai/api/v1/rerank"` | Full `OpenRouter` rerank endpoint. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_EXTRA_BODY` | `reranker_openrouter_extra_body` | `Option<JsonObject>` | Unset | Additional `OpenRouter` rerank request settings. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_MODEL` | `reranker_zeroentropy_model` | `String` | `"zerank-2"` | `ZeroEntropy` rerank model. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_API_KEY` | `reranker_zeroentropy_api_key` | `Option<String>` | Unset | `ZeroEntropy` rerank credential. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_BASE_URL` | `reranker_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | `ZeroEntropy` rerank base URL. |
+| `HINDSIGHT_API_RERANKER_LITELLM_MODEL` | `reranker_litellm_model` | `String` | `"cohere/rerank-english-v3.0"` | `LiteLLM` rerank model. |
+| `HINDSIGHT_API_RERANKER_LITELLM_API_KEY` | `reranker_litellm_api_key` | `Option<String>` | Unset | `LiteLLM` rerank credential. |
+| `HINDSIGHT_API_RERANKER_LITELLM_API_BASE` | `reranker_litellm_api_base` | `Option<String>` | Unset | `LiteLLM` rerank proxy base URL. |
+| `HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE` | `reranker_max_tokens_per_candidate` | `Option<i64>` | Unset | Optional token cap for each remote rerank candidate. |
 | `HINDSIGHT_API_RERANKER_TYPESAFE_API_KEY` | `reranker_typesafe_api_key` | `Option<String>` | Unset | Deprecated with the `typesafe` provider, use `HINDSIGHT_API_DECISION_MODEL_API_KEY`. |
 | `HINDSIGHT_API_RERANKER_TYPESAFE_MODEL` | `reranker_typesafe_model` | `String` | `"jev-latest"` | Deprecated. `TypeSafe` model used to judge relevance. |
 | `HINDSIGHT_API_RERANKER_TYPESAFE_BASE_URL` | `reranker_typesafe_base_url` | `String` | `"https://api.typesafe.ai"` | Deprecated. Base URL for the `TypeSafe` API. |
@@ -175,17 +223,29 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_EXTENSION_PASSTHROUGH_HEADERS` | `extension_passthrough_headers` | `Vec<String>` | `[]` | Comma-separated request headers available to extensions. |
 | `HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS` | `maintenance_start_jitter_seconds` | `i64` | `60` | Upper bound on a random delay applied before a process runs its first maintenance tick. |
 | `HINDSIGHT_API_EMBEDDINGS_MAX_RETRIES` | `embeddings_max_retries` | `i64` | `4` | Retries after the first attempt when a remote embedding call fails transiently (5xx, timeout, connection error). `0` disables retrying. |
+| `HINDSIGHT_API_EMBEDDINGS_RETRY_BUDGET` | `embeddings_retry_budget` | `f64` | `15.0` | Total retry time in seconds shared across the batches of one Cohere, Google, NVIDIA, or `ZeroEntropy` embedding call. `0` disables retrying for these providers. |
 | `HINDSIGHT_API_RERANKER_MAX_RETRIES` | `reranker_max_retries` | `i64` | `3` | Retries after the first attempt when a remote rerank call fails transiently (5xx, timeout, connection error, `429` quota). `0` disables retrying. |
 | `HINDSIGHT_API_DECISION_MODEL_PROVIDER` | `decision_model_provider` | `String` | `"none"` | `none`, `hindsight`, `typesafe`, `cloudflare`, `openai` or `gemini` (see below). |
 | `HINDSIGHT_API_DECISION_MODEL_API_KEY` | `decision_model_api_key` | `Option<String>` | Unset | API key (Cloudflare: an API token with Workers AI access). |
 | `HINDSIGHT_API_DECISION_MODEL_BASE_URL` | `decision_model_base_url` | `Option<String>` | Unset | API base URL. |
+| `HINDSIGHT_API_DECISION_MODEL_MODEL` | `decision_model_model` | `Option<String>` | Unset | Override the provider's decision model. |
+| `HINDSIGHT_API_DECISION_MODEL_TIMEOUT` | `decision_model_timeout` | `f64` | `60.0` | Decision request timeout in seconds. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_CONCURRENT` | `decision_model_max_concurrent` | `i64` | `24` | Maximum concurrent decision requests. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS` | `decision_model_max_request_tokens` | `Option<i64>` | Unset | Override the provider's decision token window. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_QUESTIONS` | `decision_model_max_questions` | `Option<i64>` | Unset | Maximum questions per decision request. |
 | `HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK` | `recall_decision_model_fallback` | `bool` | `false` | When the decision model fails or refuses a recall's ranking after its retries, rank that recall with the configured `HINDSIGHT_API_RERANKER_*` reranker (failover chain included) instead of failing it. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER` | `recall_decision_model_provider` | `Option<String>` | Unset | Recall decision model provider. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_API_KEY` | `recall_decision_model_api_key` | `Option<String>` | Unset | Recall decision model credential. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_BASE_URL` | `recall_decision_model_base_url` | `Option<String>` | Unset | Recall decision model base URL. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_MODEL` | `recall_decision_model_model` | `Option<String>` | Unset | Recall decision model identifier. |
 | `HINDSIGHT_API_REFLECT_DECISION_MODEL_PROVIDER` | `reflect_decision_model_provider` | `Option<String>` | Unset | Reflect decision model provider. |
 | `HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY` | `reflect_decision_model_api_key` | `Option<String>` | Unset | Reflect decision model api key. |
 | `HINDSIGHT_API_REFLECT_DECISION_MODEL_BASE_URL` | `reflect_decision_model_base_url` | `Option<String>` | Unset | Reflect decision model base url. |
+| `HINDSIGHT_API_REFLECT_DECISION_MODEL_MODEL` | `reflect_decision_model_model` | `Option<String>` | Unset | Reflect decision model identifier. |
 | `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_PROVIDER` | `consolidation_decision_model_provider` | `Option<String>` | Unset | Consolidation decision model provider. |
 | `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_API_KEY` | `consolidation_decision_model_api_key` | `Option<String>` | Unset | Consolidation decision model api key. |
 | `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL` | `consolidation_decision_model_base_url` | `Option<String>` | Unset | Consolidation decision model base url. |
+| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_MODEL` | `consolidation_decision_model_model` | `Option<String>` | Unset | Consolidation decision model identifier. |
 
 ## Bank settings
 

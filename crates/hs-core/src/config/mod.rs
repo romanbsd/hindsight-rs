@@ -265,6 +265,9 @@ impl HindsightConfig {
         config.worker_slot_reservations = env::worker_reservations(&mut env)?;
         config.worker_consolidation_bank_priority = env::worker_priority(&mut env)?;
         let cohere_key = env.take::<Option<String>>("COHERE_API_KEY")?.flatten();
+        if config.reranker_cohere_api_key.is_none() {
+            config.reranker_cohere_api_key.clone_from(&cohere_key);
+        }
         config.embeddings_cohere_api_key = config.embeddings_cohere_api_key.or(cohere_key);
         env.report_unknown();
         config.database_backend.make_ascii_lowercase();
@@ -289,7 +292,7 @@ impl HindsightConfig {
     /// An absent result leaves credential handling to that client.
     #[must_use]
     pub fn embedding_api_key(&self, base_url: &str) -> Option<&str> {
-        let (provider, official_base, explicit) = match self.embeddings_provider.as_str() {
+        let (provider, official_base, explicit) = match self.embeddings_provider.trim() {
             "openai" => (
                 LlmProvider::OpenAi,
                 OPENAI_API_BASE_URL,

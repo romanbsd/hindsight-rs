@@ -189,11 +189,11 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | Vectors | `pgvector` 0.4 (`sqlx`, `halfvec` features) | PostgreSQL vector binding. |
 | LLM clients | `rig-core` 0.47 with `rig-reqwest` and optional `rig-vertexai` | Native Rig models, requests and provider responses (doc 03). |
 | HTTP client | `reqwest` 0.13 (rustls) for Rig | Explicit request and connection deadlines for HTTP model calls. |
-| OpenAI-compatible embeddings | `async-openai` (doc 04) | Embedding implementation is a separate phase. |
+| Remote embeddings, reranking, decisions | `reqwest` 0.13 (doc 04) | Typed payloads for OpenAI-compatible embeddings, TEI, Cohere, Gemini, and System One. |
 | JSON schema for structured output | `schemars` 1.x | Schema *names* must match Python's. |
-| Local embeddings / rerank | `fastembed` 5.x (ONNX via `ort`), `tokenizers` | bge-small-en-v1.5 (384-d) default; hs-rerank-1 via `UserDefinedRerankingModel`. |
+| Local embeddings / rerank | `fastembed` 8.x (ONNX via `ort`) | Default BGE embeddings and hs-rerank-1. Runtime library is loaded when opening a local model. |
 | Token counting | `tiktoken` 5 (`o200k_base` default, `count` without a token-ID vector) | Checked against the Python toktok-rs corpus. |
-| Date parsing in queries | port of `text2date` with `safetensors` + `ndarray` | 10 MB byte-level seq2seq; ~650 LOC (doc 04). |
+| Date parsing in queries | `text2date` 0.1.3 port with `safetensors`, `ndarray`, and Jiff | Install checksum-pinned hs-date-1 weights in the model cache (doc 04). |
 | Dates/timezones | `jiff` 1.1 (`serde`, `tzdb-bundle-always`) | `Timestamp` for UTC instants, `civil::DateTime` and `TimeZone` for bank-local dates. |
 | Cron | `croner` 5 (`std`, `jiff`, default features disabled) | Mental-model refresh schedules. |
 | Glob/fnmatch | `globset` | Consolidation strategy tag patterns, writable-tag patterns. |

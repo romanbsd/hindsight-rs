@@ -65,7 +65,8 @@ commit outputs under `crates/*/tests/golden/`:
 | `chunks.py` | `chunk_text` output for fixture inputs | doc 05 §3 |
 | `schemas.py` | `model_json_schema()` for every LLM response model + schema names | doc 03 §4 |
 | `prompts.py` | rendered prompts for fixed inputs (retain user/system, consolidation, reflect system, delta refresh) | docs 05, 07, 08, 09 |
-| `text2date.py` | query × anchor → window (extend `tests/data/query_analyzer_golden.json`) | doc 04 §4 |
+| `date_windows.py` | Replay the vendored query × anchor corpus through text2date 0.1.3 | doc 04 §4 |
+| `model_providers.py` | Python BGE vectors and hs-rerank-1 scores for 50 local model inputs | doc 04 §5 |
 | `scoring.py` | `apply_combined_scoring`, RRF, `_select_with_temporal_coverage` on fixtures | doc 06 |
 | `entity_scores.py` | SequenceMatcher ratio + trigram sims + final scores | doc 05 §5.2 |
 | `tokens.py` | token counts / truncations o200k_base | doc 01 |

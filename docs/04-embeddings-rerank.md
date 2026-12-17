@@ -1,147 +1,138 @@
-# 04 — Embeddings, rerankers, decision models, query date parser (`hs-models`)
+# 04 — Embeddings, rerankers, decision models, and temporal queries
 
-Phase W1. Three agents can split this: (a) embeddings, (b) rerankers + decision model,
-(c) text2date port. Depends only on `hs-core`.
+W1 adds these providers under `hs-models`. Retain and recall construct the
+providers once and reuse them. The model crate depends on `hs-core`. Engine
+startup, storage initialization, and recall fallback policy belong to docs 02,
+05, and 06.
 
-Python references: `engine/embeddings.py` (2.9k LOC), `engine/cross_encoder.py` (2.7k),
-`engine/tei_retry.py`, `engine/remote_retry.py`, `engine/retain/embedding_coalescer.py`,
+The Python references are `engine/embeddings.py`, `engine/cross_encoder.py`,
 `engine/decision_model.py`, `engine/decision_rerank_interface.py`,
-`engine/search/decision_reranker.py`, `engine/query_analyzer.py`, and the `text2date`
-package (installed in the Python venv: `site-packages/text2date/{runtime,resolve}.py`,
-`weights/model.safetensors`, `holidays.json`).
+`engine/query_analyzer.py`, and `text2date` 0.1.3.
 
 ## 1. Embeddings
 
-```rust
-#[async_trait]
-pub trait Embedder: Send + Sync {
-    fn dimension(&self) -> usize;                                     // detected at init
-    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
-    async fn embed_query(&self, text: &str) -> Result<Vec<f32>>;      // may use a different prompt/model
-    fn describe(&self) -> ProviderInfo;
-}
-```
+`embed::from_config` initializes an `Embedder`. The interface exposes
+`dimension()`, batched `embed_documents()`, single-text `embed_query()`, and
+`describe()`. Use the document model and observed dimension to check the vector
+space against storage. A separately configured OpenAI query model is probed at
+startup and must match that dimension.
 
-| Provider | Impl | Phase |
-|---|---|---|
-| `local` (default; `BAAI/bge-small-en-v1.5`, 384-d) | `fastembed::TextEmbedding` (ONNX Runtime via `ort`); model cached under `HINDSIGHT_API_EMBEDDINGS_LOCAL_CACHE_DIR`/HF cache. Run in `spawn_blocking`. Query prefix for BGE models as sentence-transformers' `encode_query` applies it (check `embeddings.py` LocalST). | P0 |
-| `onnx` (any HF ONNX export) | `fastembed` `UserDefinedEmbeddingModel` + `tokenizers` | P0 |
-| `hindsight` (`hs-embed-1`) | same as `onnx` with the HF repo id, or remote TEI | P1 |
-| `tei` | `reqwest` → `/embed` (batch size, retry policy from `tei_retry.py`) | P0 |
-| `openai`, `openrouter`, `requesty`, `nvidia`, `litellm`(proxy) | `async-openai` embeddings (pass `dimensions` when `..._OPENAI_DIMENSIONS` set — system tests use it); separate query model via `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_MODEL` | P0 |
-| `cohere` | `reqwest` → `/v2/embed` with `input_type` search_document/search_query | P0 |
-| `google` | Gemini `batchEmbedContents` (task types) | P1 |
-| `zeroentropy` | `reqwest` | P1 |
-| `openai-codex`, `litellm-sdk` | not ported | — |
+| Provider | Implementation |
+|---|---|
+| `local` | FastEmbed and ONNX Runtime. The default uses the ONNX export of `BAAI/bge-small-en-v1.5`, with its 384-dimensional CLS pooling and no query prefix. |
+| `onnx` | FastEmbed with a local ONNX graph or Hugging Face export, plus separate query and passage prefixes, configurable pooling, output selection, and normalization. |
+| `tei` | TEI `/info` and `/embed`. |
+| `openai`, `openrouter`, `requesty`, `litellm` | OpenAI-compatible JSON requests with configurable dimensions. OpenAI supports `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_MODEL`. |
+| `cohere` | Cohere Embed with `search_document` and `search_query`. The v2 route supports configurable output dimension. |
+| `google` | Gemini Developer API `batchEmbedContents` with one content per text. |
+| `nvidia`, `zeroentropy` | Native asymmetric text inputs using each provider's HTTP contract. |
+| `hindsight` | `hs-embed-1` on Hindsight Inference. |
 
-OpenAI and Gemini embedding clients should call
-`HindsightConfig::embedding_api_key(base_url)` after resolving the base URL
-they will use. An explicit embedding key takes precedence. The base LLM key
-can be reused only for the same provider family (OpenAI Chat or Responses,
-or Gemini) at the same normalized scheme, host, port, and base path (D-058).
-Gateway providers resolve their own credentials.
+OpenAI and Gemini resolve keys after choosing the destination. An explicit
+embedding key takes precedence. The global LLM key can be reused only for the
+same provider family and normalized base URL (D-058). Other providers use their
+own keys (D-059). Azure deployment and multimodal embedding variants can use
+their own provider-specific integrations in a later slice.
 
-Wrappers (generic, port once):
-- `CoalescingEmbedder` — batches concurrent `embed_documents` callers into one backend call
-  (`embedding_coalescer.py`): `tokio::sync::mpsc` + short flush window.
-- Max batch / max input token truncation per provider (`embedding_utils.py`).
-- Trace every remote call into `llm_requests` with scope `embedding_*` (doc 16).
+`CoalescingEmbedder` lets retain merge concurrent document batches without
+delaying queries and preserves the failure type for each caller. Remote providers
+split requests into configured batches with bounded concurrency and reassemble
+vectors in input order. They reject missing vectors, invalid indices,
+inconsistent dimensions or non-finite values.
+Remote HTTP attempts use bounded backoff and classify quota exhaustion from
+small error envelopes, even on the final attempt. An unreadable quota envelope
+falls back to the HTTP status and `Retry-After`. Cohere, Gemini, NVIDIA, and
+ZeroEntropy share `EMBEDDINGS_RETRY_BUDGET` seconds across an entire call. Other
+providers apply retry limits per request (D-059). Gemini normalizes vectors
+when an output dimension is configured. Attempts emit structured
+events with provider, status and duration. Bank attribution and writing traces
+into `llm_requests` belong to the engine and observability slice (D-063, doc 16).
 
-**Dimension contract**: startup computes `dimension()` and hands it to the storage check
-(doc 02 §3.1). Changing model = `hindsight-admin reembed`.
+## 2. Rerankers
 
-## 2. Rerankers (cross-encoders)
+`rerank::from_config` initializes a `Reranker`. Scores align with the input
+documents. Scores in `[0, 1]` pass through. If a result contains logits, sigmoid
+normalizes the result while omitted remote candidates retain a score of zero.
+The `rrf` backend returns an empty score list so recall can preserve fusion order.
 
-```rust
-pub struct RerankResult { pub scores: Vec<f32>, pub provider: String, pub normalized: bool }
-#[async_trait]
-pub trait Reranker: Send + Sync {
-    async fn rerank(&self, query: &str, docs: &[String]) -> Result<RerankResult>;
-    fn is_passthrough(&self) -> bool { false }        // true for "rrf"
-}
-```
+| Provider | Implementation |
+|---|---|
+| `local` | `hindsight-ai/hs-rerank-1` ONNX export and FastEmbed. |
+| `onnx` | FastEmbed with a configured Hugging Face or local graph and tokenizer. |
+| `tei` | TEI `/rerank` with bounded request fan-out. |
+| `cohere`, `siliconflow`, `openrouter`, `zeroentropy`, `litellm` | One client for Cohere-compatible requests. Use a full rerank URL for custom Cohere endpoints. |
+| `typesafe`, `hindsight` | System One pointwise scoring with optional pruning. |
+| `rrf` | Preserve RRF ordering. |
 
-| Provider | Impl | Phase |
-|---|---|---|
-| `local` (default `hindsight-ai/hs-rerank-1`) | `fastembed::TextRerank::try_new_from_user_defined` (ONNX + tokenizer files from the HF repo); batch 32 | P0 |
-| `onnx` | same, arbitrary model | P0 |
-| `tei` | `/rerank`, batch 128 | P0 |
-| `cohere` (and Cohere-compatible URLs: `siliconflow`, `alibaba`, `zeroentropy`, `nvidia`, `openrouter`, `litellm` proxy) | one `CohereCompatible` client parameterised by base URL/path/auth (`/v2/rerank` body `{model, query, documents, top_n}`) | P0 (`cohere`, `siliconflow` — the system tests use it), P1 rest |
-| `typesafe` (decision-model reranker), `hindsight` | via `DecisionModel` (§3) pointwise rank, optional prune | P0 (system tests use `typesafe`) |
-| `google` | Vertex ranking API | P1 |
-| `rrf` | passthrough (no scores; recall uses RRF-derived scores) | P0 |
-| `flashrank`, `jina-mlx`, `litellm-sdk` | not ported | — |
+For additional gateways, the P1 work covers Alibaba, NVIDIA, and Google
+Vertex Ranking. `FailoverReranker` accepts an ordered list of configured
+members and ends in RRF order. Numbered environment configuration and
+per-member health tracking are P1 (D-064). Measure candidates and batching
+before adding quantization or automatic batch tuning (doc 18 B4).
 
-Measure-first (doc 18 B4): the local reranker scores up to 300 pairs per recall and is
-recall's main CPU cost. Candidates: a `BatchingReranker` wrapper that collects concurrent
-`rerank` calls for ≤ 5 ms into one ONNX run (same pattern as `CoalescingEmbedder`), an int8
-ONNX export, and per-budget candidate caps (`reranker_max_candidates_{low,mid,high}`
-already exist). Gate on Spearman ≥ 0.99 vs the Python scores (§5).
+### Local runtime
 
-Score normalisation (recall depends on it): scores already in [0,1] pass through; otherwise
-`sigmoid(logit)` (`reranking.py`). Failover chain `HINDSIGHT_API_RERANKER_<n>_*` with `rrf`
-as the terminal fallback (P1; port the chain logic from `cross_encoder.py`).
+The default `local-models` Cargo feature uses a dynamically loaded ONNX
+Runtime. Set `ORT_DYLIB_PATH` to the installed shared library if it is outside
+the loader's search path. FastEmbed 8 uses ONNX Runtime API 24 or newer.
+Local model initialization and inference run on Tokio blocking workers. Each
+model shares one session and admission waits asynchronously. CUDA for the
+`onnx` embedder also needs the `cuda` Cargo feature and a compatible ONNX
+Runtime CUDA distribution (D-061). Hugging Face downloads occur only when the
+configured graph and tokenizer are absent from the cache. A model directory
+can be used for offline inference.
 
-## 3. Decision model client (P0 for `typesafe` in recall; rest P1)
+## 3. Decision model
 
-A decision model answers typed questions (System One shape): `choice`, `score`, `noul`
-(yes/no-ish). Port `decision_model.py`:
+`decide::DecisionModel` handles the operation-specific `typesafe` and
+`hindsight` System One providers. An operation can opt out with `none`.
+It posts typed Noul, choice, and score questions to `/v1/systemone`, with
+optional image assets. Self-hosted Hindsight endpoints must identify the
+serving plugin before the client reads their answer. A proxy's HTTP 413 can
+still trigger splitting without a plugin header (D-062). The model client
+validates the whole batch plan before sending requests, merges answers by
+question ID, and accumulates usage. It splits on
+configured limits and HTTP 413 and applies a cooldown
+after repeated transport or server failures. The shared Hindsight Inference
+endpoint fits the token window itself (D-062).
 
-```rust
-pub struct DecisionQuestion { pub id: String, pub kind: QuestionKind, pub text: String, pub options: Vec<String> }
-pub struct DecisionAnswer { pub id: String, pub choice: Option<String>, pub probability: Option<f32>, pub scores: Option<BTreeMap<String,f32>> }
-#[async_trait]
-pub trait DecisionModel: Send + Sync {
-    async fn ask(&self, state: &str, qs: &[DecisionQuestion], assets: &[Asset]) -> Result<DecisionResponse>;
-    async fn ask_all(&self, state: &str, qs: &[DecisionQuestion]) -> Result<DecisionResponse>; // splits to fit window (≤54k tokens/request default)
-}
-```
-Providers: `typesafe` / `hindsight` → `POST {base}/v1/systemone`; responses from a
-self-hosted `hindsight` endpoint must carry `x-hindsight-decision-*` headers else
-`NotServedByPlugin` error. `cloudflare`, `openai` (Decisions API), `gemini` wire formats:
-P2. Circuit breaker: endpoint marked down after consecutive failures
-(`DecisionModelUnavailableError`, #7251) — a small `AtomicU64` "down until" timestamp.
+The TypeSafe reranker asks the reference pointwise relevance question for
+each candidate. Ties preserve input order, and optional pruning keeps at
+least the best candidate. The legacy `typesafe` setting uses this same
+implementation (D-062). The broader recall, consolidation, reflect, and
+knowledge-page decision workflows live in docs 06–09. Cloudflare, OpenAI
+Decisions, and Gemini Decisions are P2.
 
-Consumers: recall ranking (doc 06 §5), consolidation triage (doc 08 §4), reflect
-orchestration (doc 07 §5), mental-model delta gate (doc 09 §4). The **question texts** live
-in `decision_rerank_interface.py`, `consolidation/triage.py`, `reflect/agent.py`,
-`mental_model_refresh.py` — port verbatim like prompts.
+## 4. Temporal query parser
 
-## 4. Query date parser: port of `text2date`
+`dates::Text2Date` ports the pinned text2date 0.1.3 network to ndarray and
+loads its weights with safetensors. Jiff resolves the meaning codes using the
+caller-local civil anchor and timezone. Recall uses only the first range.
+Both bounds must be present. The window runs from midnight through
+`23:59:59.999999` on the last day. Inference stops once it finds the first
+range. Decoding stops when confidence falls below the configured cutoff, which
+defaults to 0.5.
 
-Recall's temporal arm needs `query → Option<(start_date, end_date)>`. Python's default is
-`text2date` (`hs-date-1`): a ~9 MB byte-level encoder-decoder (attention + conv) in
-`safetensors`, run with numpy, greedy decoding to a small "meaning code" vocabulary, then a
-calendar resolver (`resolve.py`, holidays from `holidays.json`, southern-hemisphere
-seasons by timezone).
+Run `python3 scripts/fetch-text2date-model.py` to install the public
+MIT-licensed weights in the local cache. The installer verifies the pinned
+archive and weight checksums. Alternatively set `TEXT2DATE_WEIGHTS` to a
+compatible safetensors file. Deployments can preload the verified cache
+artifact. The Rust parser runs fully offline once the weights are installed
+(D-060).
 
-Port plan (one agent, ~650 LOC + tests):
-1. `dates/model.rs`: load weights with the `safetensors` crate into `ndarray::Array2/3`;
-   implement `_norm`, `_attn_qkv`, `_attn1`, `_conv`, `_fold` and `Parser.code()` greedy
-   decode op-for-op from `runtime.py` (MAX_BYTES 256, MAX_OUT 24, `MIN_CONFIDENCE` 0.5,
-   vocabulary construction must be byte-identical incl. the "added later" tail).
-   Alternative if numerics are painful: `candle-core` (CPU) — same weights file.
-2. `dates/resolve.rs`: port `resolve.py` (344 LOC) using Jiff civil dates and bank timezones. Embed `holidays.json`
-   with `include_str!`.
-3. Ship `model.safetensors` via build-time download into `OUT_DIR` (checksum-pinned) or
-   `include_bytes!` from a git-LFS path — decide in W0 (licence: check the HF repo).
-4. Parity test: start from the existing fixture
-   `hindsight-api-slim/tests/data/query_analyzer_golden.json` (query × anchor → window),
-   extend to ~500 multilingual queries generated with the Python package (script in
-   doc 17). Must match 100%.
-5. Runs in `spawn_blocking` (~1 ms/query). Global lazy-loaded `OnceLock<Parser>`.
+## 5. Verification
 
-Semantics to keep (`query_analyzer.py::Text2DateQueryAnalyzer`): use the **first** range
-only; one-sided ranges → no constraint; ranges are whole days in the caller's clock
-(`query_timestamp` or now in bank timezone) → `start 00:00:00`, `end 23:59:59.999999`.
-Also port `_query_can_score`/`_is_bare_year_span` guards that prevent bare numbers being read
-as years (check where they are applied — they live in the dateparser path but some are
-shared).
-
-## 5. Done criteria
-
-- Local embeddings produce vectors with cosine ≥ 0.999 vs sentence-transformers for 50
-  sample texts (golden file).
-- Local reranker scores Spearman ≥ 0.99 vs Python CrossEncoder on 50 pairs.
-- text2date parity test 100%.
-- `wiremock` tests for TEI/OpenAI/Cohere/typesafe, incl. retries and batch splitting.
+- Run `cargo test -p hs-models --test providers --test dates` for local HTTP
+  contracts and calendar tests.
+- Run `scripts/golden/model_providers.py` with the pinned Python model
+  dependencies and the local model directories. Set
+  `HINDSIGHT_MODEL_PARITY_DIR` and run
+  `cargo test -p hs-models --test local_models -- --ignored --nocapture`.
+  Require cosine ≥ 0.999 for 50 BGE document vectors and Spearman ≥ 0.99 for
+  the same 50 rerank pairs.
+- Run `scripts/golden/date_windows.py` with Python text2date 0.1.3 and tzdata
+  2025.2 to replay the 2,538 vendored dateparser inputs. The expected outputs
+  come from text2date. With `TEXT2DATE_WEIGHTS` and
+  `HINDSIGHT_TEXT2DATE_GOLDEN` set, run
+  `cargo test -p hs-models --release --test dates -- --ignored --nocapture`.
+  Require every date window to match.

@@ -9,16 +9,38 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["local-models"]
+cuda = ["local-models", "ort/cuda"]
+local-models = ["dep:fastembed", "dep:hf-hub", "dep:once_cell", "dep:ort"]
 vertexai = ["dep:google-cloud-auth", "dep:rig-vertexai"]
 
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64 = "0.23"
+fastembed = { version = "8", default-features = false, features = ["ort-load-dynamic", "fancy-regex"], optional = true }
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 google-cloud-auth = { workspace = true, optional = true }
+half = "2.7"
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"], optional = true }
 hs-core.workspace = true
-reqwest.workspace = true
+httpdate = "1"
+jiff.workspace = true
+ndarray = "0.17"
+once_cell = { version = "1", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"], optional = true }
+reqwest = { workspace = true, features = ["json"] }
 rig-core.workspace = true
 rig-reqwest.workspace = true
 rig-vertexai = { workspace = true, optional = true }
-serde_json = { workspace = true, features = ["preserve_order"] }
+safetensors = "0.8"
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
 webpki-root-certs.workspace = true
 
 [dev-dependencies]
@@ -26,7 +48,6 @@ h2 = "0.4"
 http = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 schemars.workspace = true
-tokio.workspace = true
 tokio-rustls = "0.26"
 wiremock.workspace = true
 

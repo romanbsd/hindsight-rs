@@ -1,19 +1,28 @@
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # ptr_hash exports FxHash, but tk-encode's perfect-hash tables instantiate NoHash.
+    # Remove when ptr_hash drops the unused dependency.
+    { id = "RUSTSEC-2025-0057", reason = "Transitive fxhash is an unused alternate hasher in the tokenizer's ptr_hash dependency" },
+]
 
 [licenses]
 version = 2
 allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
-# The SQLx and Rig TLS transports use these libraries and bundled public CA data.
+# TLS, ONNX Runtime loading, model cache paths, and tokenizer internals.
 exceptions = [
     { crate = "aws-lc-rs", allow = ["ISC"] },
     { crate = "aws-lc-sys", allow = ["ISC", "MIT-0"] },
+    { crate = "colored", allow = ["MPL-2.0"] },
+    { crate = "libloading", allow = ["ISC"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
     { crate = "ring", allow = ["ISC"] },
     { crate = "rustls-webpki", allow = ["ISC"] },
     { crate = "untrusted", allow = ["ISC"] },
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
 ]
 
 [bans]
