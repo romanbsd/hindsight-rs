@@ -189,9 +189,9 @@ impl RequestContext {
 - The table generates the defaults, field readers, typed bank overrides, and metadata.
   Figment's `Env` provider supplies raw environment strings. Field readers decode
   comma lists, JSON and booleans. The LLM slot table documents shared settings and
-  reads base and numbered operation overrides. Shared LLM fields use the same suffixes
-  and parsers. Numbered members keep retry and timeout overrides optional, while
-  primary slots validate their resolved limits. Aliases are normalized before parsing.
+  reads base and operation overrides. Each slot validates its resolved limits.
+  Configuration loading rejects numbered members and routing strategies (D-044).
+  Aliases are normalized before parsing.
 - Startup config rejects unsupported backends and provider modes (D-001 through D-005,
   D-008 and D-009). Worker fallback polling and the vector threshold use D-021 and D-020.
 - **Do not port all 621 at once.** W0 ports the fields needed by P0 (≈150; grep each P0

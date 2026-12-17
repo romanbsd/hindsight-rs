@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use hs_core::{
     Error, RequestContext, Result,
     config::{
-        BankConfigMutation, BankConfigStore, CONFIGURABLE_FIELDS, ConfigResolver, HindsightConfig,
-        LlmStrategyMode, ObservationScopeMode, ObservationScopes, TenantConfigProvider,
+        BankConfigMutation, BankConfigStore, CONFIGURABLE_FIELDS, ConfigResolver,
+        GEMINI_API_BASE_URL, HindsightConfig, LlmOperation, LlmProvider, LlmSlotConfig,
+        OPENAI_API_BASE_URL, ObservationScopeMode, ObservationScopes, TenantConfigProvider,
         apply_strategy, normalize_config_key, render_config_docs,
     },
     tokens::Encoding,
@@ -134,21 +135,6 @@ fn llm_operation_slots_select_provider_defaults_and_inherit_base_settings() {
         ("HINDSIGHT_API_REFLECT_LLM_MODEL", "reflect-model"),
         ("HINDSIGHT_API_CONSOLIDATION_LLM_TIMEOUT", "90"),
         ("HINDSIGHT_API_LLM_TEMPERATURE_CONSOLIDATION", "0.5"),
-        ("HINDSIGHT_API_RETAIN_LLM_1_PROVIDER", "mock"),
-        ("HINDSIGHT_API_RETAIN_LLM_1_MAX_RETRIES", "4"),
-        (
-            "HINDSIGHT_API_RETAIN_LLM_1_BASE_URL",
-            "https://member.invalid",
-        ),
-        (
-            "HINDSIGHT_API_RETAIN_LLM_1_EXTRA_BODY",
-            r#"{"member":true}"#,
-        ),
-        ("HINDSIGHT_API_RETAIN_LLM_3_PROVIDER", "none"),
-        (
-            "HINDSIGHT_API_RETAIN_LLM_STRATEGY",
-            r#"{"mode":"round-robin","weights":[2,1]}"#,
-        ),
     ])
     .unwrap();
 
@@ -158,23 +144,10 @@ fn llm_operation_slots_select_provider_defaults_and_inherit_base_settings() {
         config.retain_llm.api_key.as_deref(),
         Some("private-override")
     );
+    assert!(config.retain_llm.base_url.is_none());
+    assert!(config.retain_llm.extra_body.is_none());
     assert!(!config.retain_llm.strict_schema);
-    assert_eq!(config.retain_llm.members.len(), 1);
-    assert_eq!(config.retain_llm.members[0].model, "mock-model");
-    assert_eq!(config.retain_llm.members[0].max_retries, Some(4));
-    assert_eq!(config.retain_llm.members[0].timeout, None);
-    assert_eq!(
-        config.retain_llm.members[0].extra_body.as_ref().unwrap()["member"],
-        true
-    );
-    assert_eq!(
-        config.retain_llm.members[0].base_url.as_deref(),
-        Some("https://member.invalid")
-    );
-    assert_eq!(
-        config.retain_llm.strategy.unwrap().mode,
-        LlmStrategyMode::RoundRobin
-    );
+    assert_eq!(config.retain_llm.provider, LlmProvider::Anthropic);
     assert_eq!(config.reflect_llm.timeout, 54.0);
     assert_eq!(config.reflect_llm.connect_timeout, 7.0);
     assert_eq!(
@@ -193,28 +166,452 @@ fn llm_operation_slots_select_provider_defaults_and_inherit_base_settings() {
 }
 
 #[test]
-fn llm_members_preserve_reference_optional_limits() {
-    for key in ["HINDSIGHT_API_LLM_TIMEOUT", "HINDSIGHT_API_LLM_MAX_RETRIES"] {
-        assert!(matches!(
-            HindsightConfig::from_env_vars([(key, "-1")]),
-            Err(Error::BadRequest(_))
-        ));
-    }
-    let config = HindsightConfig::from_env_vars([
-        ("HINDSIGHT_API_LLM_1_PROVIDER", "mock"),
-        ("HINDSIGHT_API_LLM_1_TIMEOUT", "-1"),
-        ("HINDSIGHT_API_LLM_1_MAX_RETRIES", "-1"),
+fn serialized_llm_slots_share_environment_inheritance() {
+    let serialized: HindsightConfig = serde_json::from_value(json!({
+        "llm": {"provider":"ollama", "model":"local-model", "timeout":54.0, "temperature":null, "ollama_num_ctx":8192},
+        "retain_llm": {"model":"retain-model"},
+        "reflect_llm": {"timeout":17.0},
+        "consolidation_llm": {"temperature":0.5},
+        "vlm": {"provider":"gemini", "vision":true},
+    })).unwrap();
+    let environment = HindsightConfig::from_env_vars([
+        ("HINDSIGHT_API_LLM_PROVIDER", "ollama"),
+        ("HINDSIGHT_API_LLM_MODEL", "local-model"),
+        ("HINDSIGHT_API_LLM_TIMEOUT", "54"),
+        ("HINDSIGHT_API_LLM_TEMPERATURE", "off"),
+        ("HINDSIGHT_API_LLM_OLLAMA_NUM_CTX", "8192"),
+        ("HINDSIGHT_API_RETAIN_LLM_MODEL", "retain-model"),
+        ("HINDSIGHT_API_REFLECT_LLM_TIMEOUT", "17"),
+        ("HINDSIGHT_API_LLM_TEMPERATURE_CONSOLIDATION", "0.5"),
+        ("HINDSIGHT_API_VLM_PROVIDER", "gemini"),
+        ("HINDSIGHT_API_VLM_VISION", "true"),
     ])
     .unwrap();
-    assert_eq!(config.llm.members[0].timeout, Some(-1.0));
-    assert_eq!(config.llm.members[0].max_retries, Some(-1));
-    assert!(matches!(
+    for (actual, expected) in [
+        (&serialized.llm, &environment.llm),
+        (&serialized.retain_llm, &environment.retain_llm),
+        (&serialized.reflect_llm, &environment.reflect_llm),
+        (
+            &serialized.consolidation_llm,
+            &environment.consolidation_llm,
+        ),
+        (
+            &serialized.mental_model_refresh_llm,
+            &environment.mental_model_refresh_llm,
+        ),
+        (&serialized.vlm, &environment.vlm),
+    ] {
+        assert_eq!(actual.provider, expected.provider);
+        assert_eq!(actual.model, expected.model);
+        assert_eq!(actual.timeout, expected.timeout);
+        assert_eq!(actual.temperature, expected.temperature);
+        assert_eq!(actual.ollama_num_ctx, expected.ollama_num_ctx);
+        assert_eq!(actual.vision, expected.vision);
+    }
+
+    let minimal: HindsightConfig =
+        serde_json::from_value(json!({"llm":{"provider":"ollama", "model":"local-model"}}))
+            .unwrap();
+    assert_eq!(minimal.retain_llm.provider, LlmProvider::Ollama);
+    assert_eq!(minimal.retain_llm.model, "local-model");
+    assert_eq!(minimal.retain_llm.temperature, Some(0.1));
+    assert_eq!(minimal.reflect_llm.timeout, 30.0);
+    assert_eq!(minimal.reflect_llm.temperature, Some(0.9));
+    let error = serde_json::from_value::<HindsightConfig>(json!({"reflect_llm":{"timeout":0}}))
+        .unwrap_err();
+    assert!(error.to_string().contains("REFLECT_LLM_TIMEOUT"));
+}
+
+#[test]
+fn documented_slot_keys_configure_each_operation() {
+    use LlmOperation as Op;
+    let (docs, _) = render_config_docs().unwrap();
+    for (operation, prefix, temperature, strict) in [
+        (
+            Op::Base,
+            "LLM_",
+            Some("LLM_TEMPERATURE"),
+            "LLM_STRICT_SCHEMA",
+        ),
+        (
+            Op::Retain,
+            "RETAIN_LLM_",
+            Some("LLM_TEMPERATURE_RETAIN"),
+            "LLM_STRICT_SCHEMA_RETAIN",
+        ),
+        (
+            Op::Reflect,
+            "REFLECT_LLM_",
+            Some("LLM_TEMPERATURE_REFLECT"),
+            "LLM_STRICT_SCHEMA_REFLECT",
+        ),
+        (
+            Op::Consolidation,
+            "CONSOLIDATION_LLM_",
+            Some("LLM_TEMPERATURE_CONSOLIDATION"),
+            "LLM_STRICT_SCHEMA_CONSOLIDATION",
+        ),
+        (
+            Op::MentalModelRefresh,
+            "MENTAL_MODEL_REFRESH_LLM_",
+            Some("LLM_TEMPERATURE_MENTAL_MODEL_REFRESH"),
+            "LLM_STRICT_SCHEMA_MENTAL_MODEL_REFRESH",
+        ),
+        (Op::Vlm, "VLM_", None, "VLM_STRICT_SCHEMA"),
+    ] {
+        let mut env = vec![
+            (format!("HINDSIGHT_API_{prefix}MODEL"), "fixture-model"),
+            (format!("HINDSIGHT_API_{strict}"), "true"),
+        ];
+        assert!(docs.contains(&format!("`HINDSIGHT_API_{prefix}*`")));
+        assert!(docs.contains(&format!("`HINDSIGHT_API_{strict}`")));
+        if let Some(temperature) = temperature {
+            assert!(docs.contains(&format!("`HINDSIGHT_API_{temperature}`")));
+            env.push((format!("HINDSIGHT_API_{temperature}"), "0.7"));
+        } else {
+            env.push(("HINDSIGHT_API_LLM_TEMPERATURE".to_owned(), "0.7"));
+        }
+        let config = HindsightConfig::from_env_vars(env).unwrap();
+        let slot = config.llm_slot(operation);
+        assert_eq!(slot.model, "fixture-model");
+        assert!(slot.strict_schema);
+        assert_eq!(slot.temperature, Some(0.7));
+    }
+}
+
+#[test] // D-058
+fn embedding_key_fallback_requires_a_matching_provider_and_destination() {
+    for (llm_provider, embedding_provider, endpoint, expected) in [
+        ("anthropic", "openai", OPENAI_API_BASE_URL, None),
+        ("anthropic", "google", GEMINI_API_BASE_URL, None),
+        ("gemini", "openai", OPENAI_API_BASE_URL, None),
+        ("openai", "google", GEMINI_API_BASE_URL, None),
+        ("openrouter", "openai", OPENAI_API_BASE_URL, None),
+        (
+            "openai",
+            "openai",
+            "https://API.OPENAI.COM:443/v1/",
+            Some("fixture-key"),
+        ),
+        (
+            "openai-responses",
+            "openai",
+            OPENAI_API_BASE_URL,
+            Some("fixture-key"),
+        ),
+        ("gemini", "google", GEMINI_API_BASE_URL, Some("fixture-key")),
+        ("openai", "openai", "http://api.openai.com/v1", None),
+        ("openai", "openai", "https://api.openai.com:9443/v1", None),
+        ("openai", "openai", "https://api.openai.com/v2", None),
+        ("openai", "openai", "https://gateway.invalid/v1", None),
+        ("openai", "openai", "not a URL", None),
+        ("openai", "openrouter", OPENAI_API_BASE_URL, None),
+    ] {
+        let config = HindsightConfig::from_env_vars([
+            ("HINDSIGHT_API_EMBEDDINGS_PROVIDER", embedding_provider),
+            ("HINDSIGHT_API_LLM_PROVIDER", llm_provider),
+            ("HINDSIGHT_API_LLM_API_KEY", "fixture-key"),
+        ])
+        .unwrap();
+        assert!(config.embeddings_openai_api_key.is_none());
+        assert!(config.embeddings_gemini_api_key.is_none());
+        assert_eq!(
+            config.embedding_api_key(endpoint),
+            expected,
+            "{llm_provider} -> {embedding_provider} at {endpoint}"
+        );
+    }
+}
+
+#[test] // D-058
+fn embedding_keys_resolve_after_selecting_a_url() {
+    let mut config: HindsightConfig = serde_json::from_value(json!({
+        "embeddings_provider": "openai",
+        "embeddings_openai_base_url": "https://GATEWAY.invalid/service",
+        "llm": {
+            "provider": "openai",
+            "api_key": "fixture-key",
+            "base_url": "https://gateway.invalid:443/service/",
+        },
+    }))
+    .unwrap();
+    let destination = config.embeddings_openai_base_url.as_deref().unwrap();
+    assert_eq!(config.embedding_api_key(destination), Some("fixture-key"));
+    assert_eq!(config.embedding_api_key(OPENAI_API_BASE_URL), None);
+    config.llm.base_url = Some("https://name:secret@gateway.invalid/service".into());
+    assert_eq!(
+        config.embedding_api_key("https://gateway.invalid/service"),
+        None
+    );
+    config.embeddings_openai_api_key = Some("embedding-key".into());
+    assert_eq!(
+        config.embedding_api_key(OPENAI_API_BASE_URL),
+        Some("embedding-key")
+    );
+    config.llm.provider = LlmProvider::Gemini;
+    config.llm.base_url = Some("https://gemini-proxy.invalid".into());
+    config.embeddings_provider = "google".into();
+    assert_eq!(config.embedding_api_key(GEMINI_API_BASE_URL), None);
+    config.embeddings_gemini_api_key = Some("gemini-embedding-key".into());
+    assert_eq!(
+        config.embedding_api_key(GEMINI_API_BASE_URL),
+        Some("gemini-embedding-key")
+    );
+}
+
+#[test]
+fn serialized_config_preserves_defaults_and_non_llm_fields() {
+    let config: HindsightConfig = serde_json::from_value(json!({
+        "port":9000,
+        "retain_chunk_size":1200,
+        "database_url":null,
+        "worker_slot_reservations":{"consolidation":5},
+        "unrecognized_field":true,
+    }))
+    .unwrap();
+    assert_eq!(config.port, 9000);
+    assert_eq!(config.retain_chunk_size, 1200);
+    assert_eq!(config.worker_slot_reservations["consolidation"], 5);
+    assert!(config.database_url.is_none());
+    assert_eq!(config.reflect_llm.timeout, 30.0);
+    assert!(serde_json::from_value::<HindsightConfig>(json!({"port":null})).is_err());
+}
+
+#[test] // D-048
+fn serialized_llm_overrides_can_clear_values_without_sending_inherited_credentials_to_new_endpoints()
+ {
+    let config: HindsightConfig = serde_json::from_value(json!({
+        "llm": {
+            "base_url": "https://gateway.invalid/v1",
+            "api_key": "base-fixture",
+            "default_headers": {"X-Fixture":"base-fixture"},
+            "extra_body": {"seed":23}
+        },
+        "retain_llm": {"base_url":"https://gateway.invalid/v1/", "api_key": null},
+        "reflect_llm": {"base_url":"https://gateway.invalid/v2", "api_key":"reflect-fixture"},
+        "consolidation_llm": {"base_url":null},
+        "vlm": {"provider":"gemini"},
+    }))
+    .unwrap();
+    assert!(config.retain_llm.api_key.is_none());
+    assert!(config.retain_llm.default_headers.is_some() && config.retain_llm.extra_body.is_some());
+    assert_eq!(
+        config.reflect_llm.api_key.as_deref(),
+        Some("reflect-fixture")
+    );
+    assert!(config.consolidation_llm.base_url.is_none());
+    assert!(config.consolidation_llm.api_key.is_none());
+    assert!(config.vlm.api_key.is_none() && config.vlm.base_url.is_none());
+    for slot in [&config.reflect_llm, &config.consolidation_llm, &config.vlm] {
+        assert!(slot.default_headers.is_none() && slot.extra_body.is_none());
+    }
+    for field in ["provider", "model", "timeout"] {
+        assert!(serde_json::from_value::<HindsightConfig>(json!({"llm":{(field):null}})).is_err());
+    }
+}
+
+#[test] // D-048
+fn llm_endpoint_override_does_not_inherit_credentials_or_headers() {
+    let config = HindsightConfig::from_env_vars([
+        ("HINDSIGHT_API_LLM_API_KEY", "base-only"),
+        (
+            "HINDSIGHT_API_LLM_DEFAULT_HEADERS",
+            r#"{"authorization":"base-only"}"#,
+        ),
+        (
+            "HINDSIGHT_API_REFLECT_LLM_BASE_URL",
+            "https://gateway.invalid/v1",
+        ),
+    ])
+    .unwrap();
+    assert_eq!(config.retain_llm.api_key.as_deref(), Some("base-only"));
+    assert_eq!(
+        config.reflect_llm.base_url.as_deref(),
+        Some("https://gateway.invalid/v1")
+    );
+    assert!(config.reflect_llm.api_key.is_none());
+    assert!(config.reflect_llm.default_headers.is_none());
+}
+
+#[test] // D-048
+fn llm_credentials_follow_the_normalized_full_endpoint() {
+    for (provider, base, retain, same_destination) in [
+        (
+            "openai",
+            "HTTPS://Gateway.Invalid:443/v1",
+            "https://gateway.invalid/v1/",
+            true,
+        ),
+        (
+            "openai",
+            "https://gateway.invalid/v1/",
+            "https://gateway.invalid/v2/",
+            false,
+        ),
+        (
+            "openai",
+            "https://gateway.invalid/a%2Fb/",
+            "https://gateway.invalid/a/b",
+            false,
+        ),
+        (
+            "ollama",
+            "http://localhost:11434",
+            "http://localhost:11434/v1/",
+            true,
+        ),
+        (
+            "lmstudio",
+            "http://localhost:1234",
+            "http://localhost:1234/v1/",
+            true,
+        ),
+    ] {
+        let config = HindsightConfig::from_env_vars([
+            ("HINDSIGHT_API_LLM_PROVIDER", provider),
+            ("HINDSIGHT_API_LLM_BASE_URL", base),
+            ("HINDSIGHT_API_LLM_API_KEY", "base-only"),
+            (
+                "HINDSIGHT_API_LLM_DEFAULT_HEADERS",
+                r#"{"authorization":"base-only"}"#,
+            ),
+            ("HINDSIGHT_API_LLM_EXTRA_BODY", r#"{"fixture":true}"#),
+            ("HINDSIGHT_API_RETAIN_LLM_BASE_URL", retain),
+        ])
+        .unwrap();
+        let slot = config.retain_llm;
+        assert_eq!(
+            slot.api_key.as_deref(),
+            same_destination.then_some("base-only"),
+            "{base} -> {retain}"
+        );
+        assert_eq!(slot.default_headers.is_some(), same_destination);
+        assert_eq!(slot.extra_body.is_some(), same_destination);
+    }
+}
+
+#[test]
+fn llm_slot_limits_match_in_environment_and_json() {
+    for (name, setting, value) in [
+        ("temperature", "TEMPERATURE", json!(3.0)),
+        ("max_concurrent", "MAX_CONCURRENT", json!(0)),
+        ("max_retries", "MAX_RETRIES", json!(-1)),
+        ("initial_backoff", "INITIAL_BACKOFF", json!(-1)),
+        ("max_backoff", "MAX_BACKOFF", json!(-1)),
+        ("timeout", "TIMEOUT", json!(1e-12)),
+        ("timeout", "TIMEOUT", json!(1e30)),
+        ("connect_timeout", "CONNECT_TIMEOUT", json!(0)),
+    ] {
+        let key = format!("HINDSIGHT_API_LLM_{setting}");
+        let from_env = HindsightConfig::from_env_vars([(key.as_str(), value.to_string())])
+            .unwrap_err()
+            .to_string();
+        let from_json = serde_json::from_value::<LlmSlotConfig>(json!({(name): value}))
+            .unwrap_err()
+            .to_string();
+        assert!(from_env.contains(&key), "{from_env}");
+        assert!(from_json.contains(setting), "{from_json}");
+    }
+    let bad_reflect =
+        HindsightConfig::from_env_vars([("HINDSIGHT_API_LLM_TEMPERATURE_REFLECT", "3.0")])
+            .unwrap_err()
+            .to_string();
+    assert!(bad_reflect.contains("HINDSIGHT_API_LLM_TEMPERATURE_REFLECT"));
+    let edges: LlmSlotConfig = serde_json::from_value(json!({"temperature": 2.0, "initial_backoff": 0, "max_backoff": 0, "max_retries": 0, "max_concurrent":1})).unwrap();
+    assert_eq!(edges.temperature, Some(2.0));
+    let from_env =
+        HindsightConfig::from_env_vars([("HINDSIGHT_API_LLM_TEMPERATURE", "off")]).unwrap();
+    let from_json: LlmSlotConfig = serde_json::from_value(json!({"temperature":null})).unwrap();
+    assert_eq!(from_env.llm.temperature, from_json.temperature);
+    assert_eq!(from_env.reflect_llm.temperature, None);
+}
+
+#[test]
+fn reflect_timeout_uses_its_override_then_the_explicit_base_timeout() {
+    for (global, reflect, base_timeout, reflect_timeout) in [
+        (None, None, 120.0, 30.0),
+        (Some(""), Some(""), 120.0, 30.0),
+        (Some("120"), None, 120.0, 120.0),
+        (Some("54"), Some("17"), 54.0, 17.0),
+        (None, Some("17"), 120.0, 17.0),
+    ] {
+        let vars = global
+            .map(|value| ("HINDSIGHT_API_LLM_TIMEOUT", value))
+            .into_iter()
+            .chain(reflect.map(|value| ("HINDSIGHT_API_REFLECT_LLM_TIMEOUT", value)));
+        let config = HindsightConfig::from_env_vars(vars).unwrap();
+        assert_eq!(config.llm.timeout, base_timeout);
+        assert_eq!(config.reflect_llm.timeout, reflect_timeout);
+    }
+    for invalid in ["0", "   "] {
+        let error = HindsightConfig::from_env_vars([("HINDSIGHT_API_LLM_TIMEOUT", invalid)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HINDSIGHT_API_LLM_TIMEOUT"));
+    }
+}
+
+#[test] // D-044
+fn llm_routing_is_rejected_during_configuration() {
+    for (key, value) in [
+        ("HINDSIGHT_API_LLM_1_PROVIDER", "openai"),
+        ("HINDSIGHT_API_RETAIN_LLM_3_API_KEY", "private"),
+        (
+            "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_STRATEGY",
+            "not-json",
+        ),
+        ("HINDSIGHT_API_VLM_12_MODEL", "vision-model"),
+    ] {
+        let error = HindsightConfig::from_env_vars([(key, value)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(error.contains("gateway"), "{error}");
+        assert!(!error.contains(value), "{error}");
+    }
+    assert!(
         HindsightConfig::from_env_vars([
-            ("HINDSIGHT_API_LLM_1_PROVIDER", "mock"),
-            ("HINDSIGHT_API_LLM_1_TIMEOUT", "invalid"),
-        ]),
-        Err(Error::BadRequest(_))
-    ));
+            ("HINDSIGHT_API_REFLECT_LLM_STRATEGY", "null"),
+            ("HINDSIGHT_API_LLM_STRATEGY", ""),
+        ])
+        .is_ok()
+    );
+    for legacy in [
+        json!({"members":[{"provider":"openai"}]}),
+        json!({"strategy":{"mode":"failover"}}),
+    ] {
+        assert!(serde_json::from_value::<LlmSlotConfig>(legacy).is_err());
+    }
+}
+
+#[test]
+fn llm_provider_names_and_defaults_use_the_same_catalog() {
+    let config = HindsightConfig::from_env_vars([
+        ("HINDSIGHT_API_LLM_PROVIDER", "  OPENAI-RESPONSES  "),
+        ("HINDSIGHT_API_VLM_PROVIDER", "ollama-cloud"),
+    ])
+    .unwrap();
+    assert_eq!(config.llm.provider, LlmProvider::OpenAiResponses);
+    assert_eq!(config.llm.provider.as_str(), "openai-responses");
+    assert_eq!(config.llm.model, "gpt-5.6");
+    assert_eq!(config.vlm.provider, LlmProvider::OllamaCloud);
+    assert_eq!(config.vlm.model, "gemma3:12b");
+    let slot: LlmSlotConfig = serde_json::from_value(json!({"provider":" GEMINI "})).unwrap();
+    assert_eq!(slot.provider, LlmProvider::Gemini);
+    assert_eq!(slot.model, "gemini-3.8-flash");
+    let explicit: LlmSlotConfig =
+        serde_json::from_value(json!({"provider":"gemini", "model":"gemini-custom"})).unwrap();
+    assert_eq!(explicit.model, "gemini-custom");
+    assert_eq!(
+        serde_json::from_value::<LlmSlotConfig>(json!({}))
+            .unwrap()
+            .model,
+        LlmSlotConfig::default().model
+    );
+    assert!(
+        serde_json::from_value::<LlmSlotConfig>(json!({"provider":"gemini", "model":""})).is_err()
+    );
+    assert!(serde_json::from_value::<LlmSlotConfig>(json!({"provider":"invalid"})).is_err());
 }
 
 #[derive(Default)]

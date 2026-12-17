@@ -70,6 +70,16 @@ impl ConfigEnv {
         self.0.remove(key)
     }
 
+    pub(super) fn entries_with_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.0
+            .range(prefix.to_owned()..)
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
     pub(super) fn take<T: EnvValue>(&mut self, key: &str) -> Result<Option<T>> {
         self.raw(key)
             .map(|value| T::parse(&value).ok_or_else(|| invalid(key)))
@@ -164,9 +174,9 @@ macro_rules! json_env {
 }
 json_env!(
     JsonObject,
+    Value,
     Vec<Value>,
     EntityLabels,
-    super::LlmStrategy,
     super::RetainStrategies,
 );
 

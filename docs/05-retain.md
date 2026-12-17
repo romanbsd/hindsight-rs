@@ -121,14 +121,14 @@ pure fn — the `/prompts/preview` endpoint uses it too.
 
 ### 4.2 Call & retry loop (`_extract_facts_from_chunk`)
 
-- `temperature = llm_temperature_retain`, `strict_schema = llm_strict_schema_retain`,
-  `max_completion_tokens = retain_max_completion_tokens` (64000), `skip_validation = true`,
-  `scope = "retain_extract_facts"`, prompt cache prefix = (system prompt, schema),
-  `accept_reply = has_fact_envelope`.
+- Build a Rig request from the retain slot with the fact schema and
+  `retain_max_completion_tokens` (64000). Set the cache point at the stable system
+  prefix where supported. Retain reads the returned content and checks
+  `has_fact_envelope` before normalization (D-042, D-043).
 - Outer attempts = `retain_llm_max_retries + 1`. On reply without a top-level `facts` list
   → re-ask with `_ENVELOPE_CORRECTION`; on facts with drifted keys → re-ask with
   `_shape_repair_message`; final failure **raises** (never commit 0 facts silently).
-- `OutputTooLong` → `_extract_facts_with_auto_split`: split chunk in half
+- Rig's `FinishReason::Length` → `_extract_facts_with_auto_split`: split chunk in half
   (`_split_chunk_for_output_retry`, structure-preserving), recurse, floor 500 chars.
 
 ### 4.3 Lenient parsing of one fact

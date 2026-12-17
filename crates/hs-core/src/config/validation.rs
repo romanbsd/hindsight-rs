@@ -149,7 +149,9 @@ pub(super) fn completion_budget(config: &HindsightConfig) -> Result<()> {
 }
 
 fn check_completion_budget(config: &HindsightConfig, chunk_size: i64) -> Result<()> {
-    if config.llm.provider != "none" && config.retain_max_completion_tokens <= chunk_size {
+    if config.llm.provider != super::LlmProvider::None
+        && config.retain_max_completion_tokens <= chunk_size
+    {
         return Err(bad(
             "retain_max_completion_tokens",
             "must be greater than retain_chunk_size",

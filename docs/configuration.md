@@ -46,14 +46,14 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE` | `embeddings_onnx_device` | `String` | `"cpu"` | ONNX Runtime execution device. `cuda` is opt-in and requires a compatible `onnxruntime-gpu` installation in a custom image; an unavailable CUDA provider fails startup. |
 | `HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID` | `embeddings_onnx_cuda_device_id` | `i64` | `0` | NVIDIA device ID passed to `CUDAExecutionProvider` when the ONNX device is `cuda`. |
 | `HINDSIGHT_API_EMBEDDINGS_TEI_URL` | `embeddings_tei_url` | `Option<String>` | Unset | TEI server URL. |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY` | `embeddings_openai_api_key` | `Option<String>` | Unset | `OpenAI` API key (falls back to `HINDSIGHT_API_LLM_API_KEY`). |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY` | `embeddings_openai_api_key` | `Option<String>` | Unset | `OpenAI` embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
 | `HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL` | `embeddings_openai_model` | `String` | `"text-embedding-3-small"` | `OpenAI` embedding model. |
 | `HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL` | `embeddings_openai_base_url` | `Option<String>` | Unset | Custom base URL for OpenAI-compatible API (e.g., Azure `OpenAI`). |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_API_KEY` | `embeddings_cohere_api_key` | `Option<String>` | Unset | Cohere API key for embeddings (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_MODEL` | `embeddings_cohere_model` | `String` | `"embed-english-v3.0"` | Cohere embedding model. |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_BASE_URL` | `embeddings_cohere_base_url` | `Option<String>` | Unset | Custom base URL for Cohere-compatible API (e.g., Azure-hosted). |
 | `HINDSIGHT_API_EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS` | `embeddings_cohere_output_dimensions` | `Option<i64>` | Unset | Output embedding dimensions for Cohere (e.g., `256`, `512`, `1024`). |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_API_KEY` | `embeddings_gemini_api_key` | `Option<String>` | Unset | Gemini API key for embeddings (falls back to `HINDSIGHT_API_LLM_API_KEY`). |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_API_KEY` | `embeddings_gemini_api_key` | `Option<String>` | Unset | Gemini embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
 | `HINDSIGHT_API_EMBEDDINGS_GEMINI_MODEL` | `embeddings_gemini_model` | `String` | `"gemini-embedding-001"` | Gemini embedding model. |
 | `HINDSIGHT_API_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY` | `embeddings_gemini_output_dimensionality` | `Option<i64>` | `768` | Output embedding dimensions (Gemini supports configurable dimensionality). |
 | `HINDSIGHT_API_EMBEDDINGS_GEMINI_FORCE_IPV4` | `embeddings_gemini_force_ipv4` | `bool` | `false` | Force the Gemini embeddings client to use an IPv4-only HTTP transport. |
@@ -191,7 +191,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 
 | Environment variable | Field | Type | Default | Description |
 |---|---|---|---|---|
-| `HINDSIGHT_API_LLM_GEMINI_SAFETY_SETTINGS` | `llm_gemini_safety_settings` | `Option<JsonObject>` | Unset | JSON safety settings for Gemini model requests. |
+| `HINDSIGHT_API_LLM_GEMINI_SAFETY_SETTINGS` | `llm_gemini_safety_settings` | `Option<Value>` | Unset | Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043). |
 | `HINDSIGHT_API_MCP_ENABLED_TOOLS` | `mcp_enabled_tools` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of MCP tools to expose globally (empty = all tools). |
 | `HINDSIGHT_API_RETAIN_CHUNK_SIZE` | `retain_chunk_size` | `i64` | `3000` | Max characters per chunk for fact extraction. |
 | `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` | `retain_structured_chunk_size` | `Option<i64>` | Unset | Maximum characters per structured extraction chunk. Unset uses the regular chunk size. |
@@ -262,10 +262,17 @@ Environment variables override values in `.env`, followed by the compiled defaul
 
 ## LLM slots
 
-The main slot uses `HINDSIGHT_API_LLM_*`. Use the same suffixes with
-`HINDSIGHT_API_RETAIN_LLM_*`, `HINDSIGHT_API_REFLECT_LLM_*`,
-`HINDSIGHT_API_CONSOLIDATION_LLM_*`, `HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_*`,
-or `HINDSIGHT_API_VLM_*` to override a slot.
+Use the operation prefix with the suffixes below. Use the full variable
+names in the temperature and strict-schema columns for those settings.
+
+| Operation | Prefix | Temperature | Strict schema |
+|---|---|---|---|
+| base | `HINDSIGHT_API_LLM_*` | `HINDSIGHT_API_LLM_TEMPERATURE` | `HINDSIGHT_API_LLM_STRICT_SCHEMA` |
+| retain | `HINDSIGHT_API_RETAIN_LLM_*` | `HINDSIGHT_API_LLM_TEMPERATURE_RETAIN` | `HINDSIGHT_API_LLM_STRICT_SCHEMA_RETAIN` |
+| reflect | `HINDSIGHT_API_REFLECT_LLM_*` | `HINDSIGHT_API_LLM_TEMPERATURE_REFLECT` | `HINDSIGHT_API_LLM_STRICT_SCHEMA_REFLECT` |
+| consolidation | `HINDSIGHT_API_CONSOLIDATION_LLM_*` | `HINDSIGHT_API_LLM_TEMPERATURE_CONSOLIDATION` | `HINDSIGHT_API_LLM_STRICT_SCHEMA_CONSOLIDATION` |
+| mental-model refresh | `HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_*` | `HINDSIGHT_API_LLM_TEMPERATURE_MENTAL_MODEL_REFRESH` | `HINDSIGHT_API_LLM_STRICT_SCHEMA_MENTAL_MODEL_REFRESH` |
+| vision | `HINDSIGHT_API_VLM_*` | Inherits base | `HINDSIGHT_API_VLM_STRICT_SCHEMA` |
 
 | Suffix | Meaning | Base default |
 |---|---|---|
@@ -275,28 +282,30 @@ or `HINDSIGHT_API_VLM_*` to override a slot.
 | `REASONING_EFFORT` | Provider reasoning setting | Unset |
 | `EXTRA_BODY` | Additional JSON request settings | Unset |
 | `DEFAULT_HEADERS` | JSON object of HTTP headers | Unset |
-| `CACHE_AFFINITY` | Provider cache routing mode | Unset |
+| `CACHE_AFFINITY` | Legacy cache affinity setting. Direct Rig calls use native provider caching | Unset |
+| `GROQ_SERVICE_TIER` | Groq processing tier | Unset |
+| `OPENAI_SERVICE_TIER` | OpenAI processing tier | Unset |
+| `BEDROCK_SERVICE_TIER` | Bedrock processing tier | Unset |
+| `GEMINI_SERVICE_TIER` | Gemini processing tier | Unset |
+| `OLLAMA_NUM_CTX` | Native Ollama context window | Unset |
+| `VERTEXAI_PROJECT_ID` | Vertex AI project ID | Unset |
+| `VERTEXAI_REGION` | Vertex AI region | Unset |
+| `VERTEXAI_SERVICE_ACCOUNT_KEY` | Path to a Vertex AI service account JSON file | Unset |
 | `API_KEY` | Provider credential | Unset |
 | `VISION` | Override vision support | Unset |
 | `TIMEOUT` | Request deadline in seconds | `120.0` |
-| `MAX_RETRIES` | Request retry limit | `3` |
-| `MAX_CONCURRENT` | Concurrent requests | `32` |
-| `INITIAL_BACKOFF` | Initial retry delay in seconds | `1.0` |
-| `MAX_BACKOFF` | Maximum retry delay in seconds | `60.0` |
+| `MAX_RETRIES` | Legacy retry limit. Direct Rig calls use the caller's retry policy | `3` |
+| `MAX_CONCURRENT` | Legacy concurrency limit. Direct Rig calls leave concurrency to the caller | `32` |
+| `INITIAL_BACKOFF` | Legacy initial retry delay in seconds | `1.0` |
+| `MAX_BACKOFF` | Legacy maximum retry delay in seconds | `60.0` |
 | `CONNECT_TIMEOUT` | Connection deadline in seconds | `10.0` |
-| `STRICT_SCHEMA` | Request strict structured output | `false` |
+| `STRICT_SCHEMA` | Legacy schema preference. Rig requests select their own output schema | `false` |
 | `TEMPERATURE` | Override operation temperature | Unset |
-| `STRATEGY` | JSON routing strategy | Unset |
 
 The reflect timeout defaults to 30 seconds when no global or reflect timeout is set.
-Use `HINDSIGHT_API_LLM_STRICT_SCHEMA` and its `_RETAIN`, `_REFLECT`, `_CONSOLIDATION`,
-and `_MENTAL_MODEL_REFRESH` variants. The VLM uses `HINDSIGHT_API_VLM_STRICT_SCHEMA`.
-Temperature is set by `HINDSIGHT_API_LLM_TEMPERATURE` or
-`HINDSIGHT_API_LLM_TEMPERATURE_{RETAIN,REFLECT,CONSOLIDATION,MENTAL_MODEL_REFRESH}`.
-Numbered members use the same slot prefixes with an index before the setting,
-for example `HINDSIGHT_API_LLM_1_PROVIDER`. Indices start at 1 and are consecutive.
-Numbered members can also set `BEDROCK_SERVICE_TIER`, `GEMINI_SERVICE_TIER`,
-`VERTEXAI_PROJECT_ID`, `VERTEXAI_REGION`, and `VERTEXAI_SERVICE_ACCOUNT_KEY`.
+Numbered member settings such as `HINDSIGHT_API_LLM_1_PROVIDER` and legacy
+`STRATEGY` settings produce a configuration error (D-044). Configure a gateway
+through the slot's `BASE_URL` to route requests across providers.
 
 ## Other environment settings
 

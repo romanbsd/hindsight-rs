@@ -1,147 +1,143 @@
 # 03 — LLM providers (`hs-models::llm`)
 
-Phase W1. 1–2 agents (OpenAI-compatible + core wrapper; Anthropic + Gemini/Vertex).
-Independent of storage; depends only on `hs-core`.
+The model layer builds native Rig models from Hindsight configuration. It depends on
+`hs-core` for settings and can run independently of PostgreSQL and the memory engine.
 
-Python references: `engine/llm_interface.py` (contract), `engine/llm_wrapper.py`
-(`create_llm_provider`, retries, semaphores, JSON parsing, `call_with_tools`),
-`engine/providers/{openai_compatible_llm,anthropic_llm,gemini_llm,gemini_cache,mock_llm,none_llm,
-tools_via_schema,openai_responses_llm,fireworks_llm,llamacpp_llm}.py`, `engine/multi_llm.py`,
-`engine/structured_output.py`, `engine/remote_retry.py`, `engine/llm_trace.py`.
+Python references: `engine/llm_interface.py`, `engine/llm_wrapper.py`,
+`engine/providers/`, `engine/multi_llm.py`, `engine/structured_output.py`, and
+`engine/llm_trace.py`.
 
-## 1. Key design fact
+## 1. Library choice
 
-**Hindsight never uses native provider tool calling.** Every structured interaction is a
-**response-schema** (JSON Schema) call; "tool calls" are emulated by asking for a reply
-matching a schema that encodes "one of these functions with its arguments"
-(`providers/tools_via_schema.py`). So the provider surface is small: *chat completion
-with an optional JSON schema*. Port the emulation layer once, provider-agnostic.
+`rig-core` 0.47 provides chat, streaming, multimodal messages, structured output,
+provider errors, usage, Anthropic cache markers, and Gemini cache resources.
+`rig-reqwest` supplies the HTTP transport. Standard builds use the HTTP providers.
+Enable the `vertexai` Cargo feature on `hs-models` to include Rig's Vertex
+prediction-service client. Use Rig's models directly so new capabilities are
+available at the call site. The lockfile is verified with Rust 1.100.x.
 
-## 2. Contract (W0 freeze)
+[GenAI](https://docs.rs/genai/latest/genai/) provides another unified chat client.
+[async-openai](https://docs.rs/async-openai/latest/async_openai/) covers OpenAI including
+batch jobs. Rig's [provider wires](https://docs.rs/rig-core/0.47.2/rig_core/providers/)
+and [Gemini cache resources](https://docs.rs/crate/rig-core/0.47.2/source/README.md)
+cover more of this layer directly.
+
+## 2. Rust interface
+
+At engine construction, build `LlmModels::from_config(&config)`. It resolves
+the base, retain, reflect, consolidation, mental-model refresh, and vision slots
+using `hs-core`'s configuration. `ModelSlot::model()` borrows the native Rig
+completion model when the slot is enabled. `provider()` and `vision()` expose
+the resolved slot metadata. A call site can create a native Rig `CompletionRequest`
+with the slot's defaults, customize it, and call the model directly.
 
 ```rust
-pub struct ChatMessage { pub role: Role, pub content: Content }       // Role: System|User|Assistant
-pub enum Content { Text(String), Parts(Vec<Part>) }                    // Part: Text | Image{media_type, data_b64}
-
-pub struct ResponseSchema { pub name: String, pub schema: serde_json::Value, pub strict: bool }
-
-pub struct LlmRequest<'a> {
-    pub messages: &'a [ChatMessage],
-    pub response_schema: Option<&'a ResponseSchema>,
-    pub max_completion_tokens: Option<u32>,
-    pub temperature: Option<f32>,
-    pub scope: &'static str,                 // "retain_extract_facts", "consolidation", "reflect", ... (trace + semaphore bucket)
-    pub retry: RetryPolicy,                  // max_retries (default 10), initial_backoff 1s, max_backoff 60s
-    pub skip_validation: bool,               // return raw JSON Value, caller validates leniently
-    pub prompt_cache: Option<PromptCachePrefix>, // system prefix + schema to cache (Gemini/Anthropic)
-    pub accept_reply: Option<&'a (dyn Fn(&Value) -> bool + Sync)>, // reject reply → next failover member
-}
-
-pub struct LlmResponse { pub content: LlmContent /* Text(String) | Json(Value) */, pub usage: TokenUsage,
-                         pub provider: String, pub model: String, pub finish_reason: Option<String> }
-
-#[async_trait]
-pub trait LlmProvider: Send + Sync {
-    async fn call(&self, req: LlmRequest<'_>) -> Result<LlmResponse, LlmError>;
-    fn supports_vision(&self) -> Option<bool>;           // None = unknowable (gateways)
-    fn supports_prompt_caching(&self) -> bool { false }
-    async fn verify_connection(&self) -> Result<(), LlmError>;
-    fn describe(&self) -> ProviderInfo;                   // provider, model, base_url (for traces/health)
-}
-
-pub enum LlmError {           // mirrors llm_interface.py exceptions
-    OutputTooLong,            // finish_reason=length → caller splits chunk & retries
-    ContentPolicy(String),    // refuse; no retry
-    Auth(String),             // 401/403; no retry
-    RateLimitReset { at: jiff::Timestamp },
-    Transport(String), Status{code:u16, body:String}, Parse(String), Cancelled,
+let slot = &models.retain;
+if let Some(model) = slot.model() {
+    let request = slot.request("Extract the facts in this passage.");
+    let response = model.call(request).await?;
+    // Read response.choice, response.usage, and response.finish_reason().
 }
 ```
 
-`ConfiguredLlm` = `Arc<dyn LlmProvider>` + per-bank settings (temperature per op, Gemini
-safety settings, trace context) — port `ConfiguredLLMProvider`/`with_config`.
+The provider catalog defines the canonical configuration names and default model IDs.
+Environment and serialized settings use the same slot inheritance rules. In a
+serialized slot, an omitted field inherits and `null` clears an optional field.
+Slot temperatures and numeric limits
+use the same validation for environment settings, serialized settings, and direct
+Rust construction. Reflect uses its own timeout if set, then the explicit global
+`LLM_TIMEOUT`, then its 30-second default. Each slot resolves Rig generation
+options before creating its transport. Configuration errors identify the operation
+and the invalid setting when applicable. Slots with the same timeouts and no default
+headers can share an HTTP client across origins. Clients with default headers are
+scoped to one origin. The HTTPS transport uses bundled Mozilla roots and supports
+HTTP/2 negotiation (D-043).
 
-### 2.1 Behaviour owned by the wrapper (not by each provider)
+An operation that changes provider starts with that provider's defaults. Explicit
+URL overrides inherit credentials and request options when the full normalized
+endpoint matches the inherited explicit URL. A different endpoint requires its
+own credentials and headers (D-048).
 
-Port from `llm_wrapper.py::LLMProvider.call/_call`:
-1. **Concurrency**: global + per-operation semaphores (`_build_per_op_semaphores`,
-   `_scope_to_operation`); permits held **per upstream attempt**, never during backoff.
-2. **Retries**: exponential backoff with jitter on 429/5xx/transport errors (`backon`),
-   honour `Retry-After`; no retry on auth/content-policy/400 schema errors.
-3. **Text sanitation**: `sanitize_text`/`sanitize_value` (strip lone surrogates/control
-   chars) on every response string.
-4. **JSON parsing**: `parse_llm_json` order: strip code fences → `serde_json` → escape raw
-   control chars inside strings → `llm_json::repair_json` → error. `validate_reply`:
-   decode fields the model sent as JSON-encoded strings.
-5. **Re-ask**: `reask_messages(messages, refused_reply, hint)` builds a corrective turn
-   (used by retain/consolidation on shape errors).
-6. **Tracing**: every call emits a `llm_requests` row via the trace recorder (doc 16) and
-   a `tracing` span with GenAI semantic attributes.
-7. **Tool-call emulation**: `call_with_tools(messages, tools, choice)` → builds the
-   schema from `tools_via_schema.py`, calls `call`, returns `LlmToolCall {name, args}`.
+Rig owns the completion response, including usage, finish reasons, refusal
+information, provider request IDs and errors. Engine call sites can use these
+details for chunk splitting, cancellation, and tracing. The model layer follows
+Rig's provider defaults and option mappings (D-043). Authentication failures
+come from the provider on a model call. For additional provider-specific headers,
+use `DEFAULT_HEADERS`. Retries, concurrency limits, corrective turns,
+connectivity probes, and the LLM request log belong to the caller. The memory
+engine and worker will wire those entry points as their own slices land.
 
 ## 3. Providers
 
-| Provider name(s) | Impl | Crate | Phase |
-|---|---|---|---|
-| `openai`, `groq`, `ollama`, `ollama-cloud`, `lmstudio`, `minimax`, `deepseek`, `volcano`, `openrouter`, `requesty`, `zai`, `opencode-go`, `atlas`, `meta`, `fireworks`, `llamacpp` (external server), `litellm` (proxy), `bedrock` (via LiteLLM proxy or OpenAI-compatible endpoint) | `OpenAiCompatible` (base URL table from `config.py`) | `async-openai` (chat completions; `response_format: json_schema{strict}` or `json_object`) | P0 |
-| `openai-responses` | Responses API | `async-openai` | P1 |
-| `anthropic` | `Anthropic` | in-house `reqwest` client (~400 LOC): Messages API, `cache_control` on system prefix, structured output via schema-in-prompt + prefill / tool-forced JSON as Python does (`anthropic_llm.py`) | P0 |
-| `gemini`, `vertexai` | `Gemini` | in-house `reqwest` client: `generateContent` with `responseSchema`/`responseMimeType`, `CachedContent` API for prompt caching (`gemini_cache.py`), safety settings; Vertex auth via `gcp_auth` crate (ADC/service account) | P0 (gemini), P1 (vertex, caching) |
-| `mock` | `MockLlm` | scripted responses + call recording for tests (port `mock_llm.py`) | P0 |
-| `none` | `NoneLlm` | errors on any call; allows chunks-mode-only deployments | P0 |
-| `claude-code`, `openai-codex`, `chatgpt`, `cursor`, `github-copilot`, `xai-oauth`, `nous`, `antigravity`, `litellmrouter`, custom `module:Class` | — | **not ported**; config validation fails with a clear message | — |
+| Provider names | Rig API |
+|---|---|
+| `openai`, `groq`, `lmstudio`, `minimax`, `deepseek`, `volcano`, `openrouter`, `requesty`, `zai`, `opencode-go`, `atlas`, `meta`, `fireworks`, `ollama-cloud` | Chat Completions using the vendor dialect where available, or the compatible OpenAI wire with the configured endpoint |
+| `litellm`, `bedrock` | Chat Completions through an explicit OpenAI-compatible gateway URL |
+| `llamacpp` | Chat Completions on an explicitly configured external llama.cpp server (D-018) |
+| `openai-responses` | Responses API |
+| `ollama` | Native Ollama chat for all requests. `OLLAMA_NUM_CTX` sets Rig's native context option. `EXTRA_BODY` can override it (D-018) |
+| `anthropic` | Messages, including native structured output and Rig cache points |
+| `gemini` | GenerateContent with optional safety settings. `ModelSlot::gemini_cached_contents()` exposes Rig's cache resource on the slot's client |
+| `vertexai` | Vertex GenerateContent with the `hs-models/vertexai` Cargo feature, using ADC or a configured service account file (D-047) |
+| `none` | Disabled slot |
 
-Why not `genai`/`rig`: we need strict-schema control per call, Gemini cache handles,
-Anthropic cache markers, detailed usage (cached/thinking tokens), finish-reason handling for
-chunk splitting, and failover semantics. Those crates prioritise breadth over this depth;
-our surface is a single method, so thin clients are cheaper to own.
+Selecting `vertexai` in a standard build reports the required Cargo feature at
+model construction. With that feature, slots with the same project, region, and
+credential source share Rig's Vertex client (D-047).
 
-Structured-output strategy per provider (port exactly; it is behaviour, not style):
-- OpenAI-compatible: `strict_schema=true` → `response_format={type:json_schema, json_schema:{name, schema, strict:true}}`
-  (schema must be OpenAI-strict-compatible: all props required, `additionalProperties:false`;
-  port `structured_output.py` transforms incl. `_with_optional_dimensions`,
-  `_null_instead_of_na`, optional `pattern` stripping when
-  `HINDSIGHT_API_LLM_SUPPORTS_STRING_PATTERN=false`). Otherwise `json_object` + schema in
-  the system prompt.
-- Ollama native options (`num_ctx` → `_validate_ollama_num_ctx`), reasoning effort,
-  `service_tier` (Groq/OpenAI) are request extras.
+The `mock` configuration is available only through a test fixture endpoint or
+Rig's test facilities (D-046). The omitted provider names in D-002 are rejected by
+configuration. HTTP endpoints must be HTTP(S) origins with optional paths.
+Credential and option inputs belong in the provider settings (D-048).
+The specialized decision-model protocols are outside this completion registry
+(D-049).
 
-## 4. Schemas
+## 4. Structured outputs, tools, and caching
 
-Generate JSON schemas with `schemars` from Rust structs, **then post-process to match
-Python's Pydantic output** (names, `required` lists, descriptions — descriptions are part
-of the prompt the model sees). Keep a golden-file test per schema: dump the Python schema
-once (`Model.model_json_schema()`; script in doc 17) into `crates/hs-engine/tests/schemas/*.json`
-and assert equality. Schema **names** (e.g. the `response_format.json_schema.name`) must
-match Python's — the system-test stub routes on them.
+Supply a native Rig output schema generated from the downstream Rust type or
+from a raw JSON Schema. Keep Python schema names and descriptions for engine
+calls that rely on them, and check the serialized requests when those schema
+types are implemented. Rig normalizes supported response schemas for each
+provider. The Python schema-prompt fallback and automatic JSON repair are
+separate behaviors (D-042).
 
-## 5. Batch API (P1)
+The registry sends no tool declarations on its own. Callers can use Rig's tool
+facilities or send a response schema for an engine-specific turn. The Python
+schema-tool emulator and its replay and corrective-turn rules are outside the
+direct Rig integration (D-045).
 
-`supports_batch_api`, `submit_batch`, `get_batch_status`, `retrieve_batch_results` for
-OpenAI and Groq (JSONL upload → `/v1/batches`). Used by retain when
-`HINDSIGHT_API_RETAIN_BATCH_ENABLED=true` (`fact_extraction.py::extract_facts_from_contents_batch_api`);
-the retain operation parks in `processing` and the worker polls the batch.
+Use Rig cache points for Anthropic. For Gemini explicit caching, create or
+retrieve a handle through `slot.gemini_cached_contents()`. The slot pairs the
+cache resource and completion model when it creates the Gemini client. Set
+`cachedContent` through the request's `additional_params` and send it through
+`slot.model()`. Cache lifetimes and cleanup belong to the caller.
 
-## 6. Multi-LLM routing (P1)
+Gemini and Vertex slots share a global safety default. The registry validates
+and normalizes it when the first slot uses it. Array entries require nonempty
+string `category` and `threshold` fields. A category-to-threshold object
+requires nonempty category keys and string thresholds. A slot's explicit
+`EXTRA_BODY.safetySettings` replaces the global default (D-043).
 
-`MultiLlm` implements `LlmProvider` over members configured as `HINDSIGHT_API_LLM_<n>_*`
-(and per-op `..._RETAIN_LLM_<n>_*`). Strategies: `failover` (next member on
-`_should_failover` errors or `accept_reply` false), `round_robin`, `weighted` (nginx smooth
-weighted RR), `metadata` routing (retain item metadata key/value → member). Port
-`engine/multi_llm.py` (400 LOC). `supports_vision` = all members; batch = any member.
+## 5. Batch API
 
-## 7. Per-operation slots
+The direct integration covers live completions (D-016). Python exposes batch
+submission, status, and results for OpenAI, Groq, Anthropic, Gemini, and Fireworks.
 
-Separate `ConfiguredLlm` instances, each falling back to the base slot:
-`retain`, `vlm` (images only, doc 14), `reflect`, `consolidation`, `mental_model_refresh`,
-`decision`… (enumerate from `config.py` `*_LLM_PROVIDER` env names). Built once at startup
-in `MemoryEngine::new`.
+## 6. Multi-LLM routing
 
-## 8. Tests
+A slot selects one model. Configure an OpenAI-compatible gateway for provider
+routing. Configuration loading rejects numbered member settings and legacy
+routing strategies and identifies the offending environment key (D-044).
 
-- `wiremock` fixtures per provider: success, schema reply, 429 with Retry-After, 500 then
-  success, 401, finish_reason=length → `OutputTooLong`, malformed JSON repaired.
-- Golden schemas (§4).
-- `MockLlm` used by every engine unit test; it records requests so tests can assert prompt
-  substrings deterministically.
+## 7. Tests
+
+Use local HTTP fixtures to check outbound prompts, credentials, request limits
+and schema names for the Rig protocols, then check typed replies, usage,
+finish reasons and provider errors. A local HTTPS fixture verifies HTTP/2
+negotiation. Vertex can use Rig's native SDK for live verification when Google
+credentials and a project are configured.
+
+For a live smoke test against an installed model on local Ollama, run
+`cargo run -p hs-models --example ollama_smoke -- MODEL`.
+An optional second argument sets the context window. The example requires a
+valid extracted fact, a stop finish reason, and positive output-token usage.

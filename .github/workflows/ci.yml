@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo install cargo-deny --version 0.22.3 --locked
-      - run: cargo deny check
+      - run: cargo deny --all-features check
 
   storage:
     name: PostgreSQL 18 storage

@@ -5,12 +5,15 @@ yanked = "deny"
 [licenses]
 version = 2
 allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
-# SQLx's rustls feature uses these libraries and the bundled public CA list.
+# The SQLx and Rig TLS transports use these libraries and bundled public CA data.
 exceptions = [
+    { crate = "aws-lc-rs", allow = ["ISC"] },
+    { crate = "aws-lc-sys", allow = ["ISC", "MIT-0"] },
     { crate = "ring", allow = ["ISC"] },
     { crate = "rustls-webpki", allow = ["ISC"] },
     { crate = "untrusted", allow = ["ISC"] },
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [bans]

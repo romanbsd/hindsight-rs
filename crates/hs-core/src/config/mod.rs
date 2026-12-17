@@ -20,7 +20,9 @@ use crate::{Result, tokens::Encoding, types::JsonObject};
 use env::{ConfigEnv, EnvValue};
 
 pub use docs::{ConfigField, render_config_docs};
-pub use llm::{LlmMemberConfig, LlmMetadataRoute, LlmSlotConfig, LlmStrategy, LlmStrategyMode};
+pub use llm::{
+    GEMINI_API_BASE_URL, LlmOperation, LlmProvider, LlmSlotConfig, LlmTimeouts, OPENAI_API_BASE_URL,
+};
 pub use resolver::{
     BankConfigMutation, BankConfigStore, BankConfigView, BankProfile, ConfigResolver,
     TenantConfigProvider, apply_strategy, normalize_config_key,
@@ -55,36 +57,49 @@ pub enum EntityLabels {
     Object(JsonObject),
 }
 
+// The field is present even when its value is null. Omitted fields keep their default.
+fn deserialize_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 // Keeping the field, default, env name, and override policy together makes it
 // impossible to expose an infrastructure setting by forgetting a second filter.
 macro_rules! config_fields {
+    ($($fields:tt)*) => { llm::llm_slot_catalog!(define_config_fields $($fields)*); };
+}
+
+macro_rules! define_config_fields {
     (
         static_fields { $($static:ident: $static_ty:ty = $static_default:expr, $static_env:literal, $static_doc:literal;)* }
         bank_fields { $($bank:ident: $bank_ty:ty = $bank_default:expr, $bank_env:literal, $bank_doc:literal;)* }
+        slots { $($operation:ident: $slot:ident, $name:literal, $prefix:literal, $temperature:expr, $strict:literal;)* }
     ) => {
         /// Global server settings and defaults for bank-configurable settings.
-        #[derive(Clone, Deserialize)]
-        #[serde(default)]
+        #[derive(Clone)]
         pub struct HindsightConfig {
             $(#[doc = $static_doc] pub $static: $static_ty,)*
             $(#[doc = $bank_doc] pub $bank: $bank_ty,)*
             pub recall_strategy_boosts: JsonObject,
             pub worker_slot_reservations: BTreeMap<String, i64>,
             pub worker_consolidation_bank_priority: BTreeMap<String, i64>,
-            pub llm: LlmSlotConfig,
-            pub retain_llm: LlmSlotConfig,
-            pub reflect_llm: LlmSlotConfig,
-            pub consolidation_llm: LlmSlotConfig,
-            pub mental_model_refresh_llm: LlmSlotConfig,
-            pub vlm: LlmSlotConfig,
+            $(pub $slot: LlmSlotConfig,)*
         }
 
-        /// The complete allowlist for bank and tenant overrides.
-        pub const CONFIGURABLE_FIELDS: &[&str] = &[$(stringify!($bank)),*];
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct HindsightConfigInput {
+            $($static: $static_ty,)*
+            $($bank: $bank_ty,)*
+            recall_strategy_boosts: JsonObject,
+            worker_slot_reservations: BTreeMap<String, i64>,
+            worker_consolidation_bank_priority: BTreeMap<String, i64>,
+            $($slot: llm::LlmSlotOverrides,)*
+        }
 
-        impl Default for HindsightConfig {
+        impl Default for HindsightConfigInput {
             fn default() -> Self {
-                let llm = LlmSlotConfig::default();
                 Self {
                     $($static: $static_default,)*
                     $($bank: $bank_default,)*
@@ -93,23 +108,51 @@ macro_rules! config_fields {
                         "consolidation".into(), env::CONSOLIDATION_RESERVED_SLOTS,
                     )]),
                     worker_consolidation_bank_priority: BTreeMap::new(),
-                    retain_llm: LlmSlotConfig {
-                        temperature: llm::RETAIN_TEMPERATURE, ..llm.clone()
-                    },
-                    reflect_llm: LlmSlotConfig {
-                        timeout: llm::REFLECT_TIMEOUT,
-                        temperature: llm::REFLECT_TEMPERATURE,
-                        ..llm.clone()
-                    },
-                    consolidation_llm: llm.clone(),
-                    mental_model_refresh_llm: llm.clone(),
-                    vlm: llm.clone(),
-                    llm,
+                    $($slot: llm::LlmSlotOverrides::default(),)*
                 }
             }
         }
 
+        impl<'de> Deserialize<'de> for HindsightConfig {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+                let mut input = HindsightConfigInput::deserialize(deserializer)?;
+                let slots = llm::LlmSlots {
+                    $($slot: std::mem::take(&mut input.$slot),)*
+                }.resolve();
+                slots.validate().map_err(|(prefix, setting)| serde::de::Error::custom(
+                    format_args!("Invalid LLM slot setting {prefix}{setting}"),
+                ))?;
+                Ok(Self::with_llm_slots(input, slots))
+            }
+        }
+
+        /// The complete allowlist for bank and tenant overrides.
+        pub const CONFIGURABLE_FIELDS: &[&str] = &[$(stringify!($bank)),*];
+
+        impl Default for HindsightConfig {
+            fn default() -> Self {
+                Self::with_llm_slots(HindsightConfigInput::default(), llm::LlmSlots::default().resolve())
+            }
+        }
+
         impl HindsightConfig {
+            /// Resolved LLM settings for the selected engine operation.
+            #[must_use]
+            pub const fn llm_slot(&self, operation: LlmOperation) -> &LlmSlotConfig {
+                match operation { $(LlmOperation::$operation => &self.$slot,)* }
+            }
+
+            fn with_llm_slots(input: HindsightConfigInput, slots: llm::LlmSlots<LlmSlotConfig>) -> Self {
+                Self {
+                    $($static: input.$static,)*
+                    $($bank: input.$bank,)*
+                    recall_strategy_boosts: input.recall_strategy_boosts,
+                    worker_slot_reservations: input.worker_slot_reservations,
+                    worker_consolidation_bank_priority: input.worker_consolidation_bank_priority,
+                    $($slot: slots.$slot,)*
+                }
+            }
+
             fn load_fields(&mut self, env: &mut ConfigEnv) -> Result<()> {
                 $(env.read_into($static_env, &mut self.$static)?;)*
                 $(env.read_into($bank_env, &mut self.$bank)?;)*
@@ -215,24 +258,14 @@ impl HindsightConfig {
     }
 
     fn load(mut env: ConfigEnv) -> Result<Self> {
-        let mut config = Self::default();
+        let mut config =
+            Self::with_llm_slots(HindsightConfigInput::default(), llm::load_slots(&mut env)?);
         config.load_fields(&mut env)?;
-        llm::load_slots(&mut config, &mut env)?;
         config.recall_strategy_boosts = env::recall_boosts(&mut env)?;
         config.worker_slot_reservations = env::worker_reservations(&mut env)?;
         config.worker_consolidation_bank_priority = env::worker_priority(&mut env)?;
         let cohere_key = env.take::<Option<String>>("COHERE_API_KEY")?.flatten();
         config.embeddings_cohere_api_key = config.embeddings_cohere_api_key.or(cohere_key);
-        if config.embeddings_openai_api_key.is_none() {
-            config
-                .embeddings_openai_api_key
-                .clone_from(&config.llm.api_key);
-        }
-        if config.embeddings_gemini_api_key.is_none() {
-            config
-                .embeddings_gemini_api_key
-                .clone_from(&config.llm.api_key);
-        }
         env.report_unknown();
         config.database_backend.make_ascii_lowercase();
         config.vector_extension.make_ascii_lowercase();
@@ -248,6 +281,40 @@ impl HindsightConfig {
             .for_each(|name| name.make_ascii_lowercase());
         validation::global(&config)?;
         Ok(config)
+    }
+
+    /// Resolve the configured `OpenAI` or Gemini embedding credential for the
+    /// base URL the embedding client will use. Other providers resolve their
+    /// credentials separately. An explicit embedding key takes precedence.
+    /// An absent result leaves credential handling to that client.
+    #[must_use]
+    pub fn embedding_api_key(&self, base_url: &str) -> Option<&str> {
+        let (provider, official_base, explicit) = match self.embeddings_provider.as_str() {
+            "openai" => (
+                LlmProvider::OpenAi,
+                OPENAI_API_BASE_URL,
+                &self.embeddings_openai_api_key,
+            ),
+            "google" => (
+                LlmProvider::Gemini,
+                GEMINI_API_BASE_URL,
+                &self.embeddings_gemini_api_key,
+            ),
+            _ => return None,
+        };
+        if let Some(key) = explicit.as_deref() {
+            return Some(key);
+        }
+        // D-058: the same credential family and normalized destination must match.
+        let same_provider = self.llm.provider == provider
+            || (provider == LlmProvider::OpenAi
+                && self.llm.provider == LlmProvider::OpenAiResponses);
+        if !same_provider {
+            return None;
+        }
+        let key = self.llm.api_key.as_deref()?;
+        let llm_url = self.llm.http_endpoint(Some(official_base)).ok()?;
+        (llm_url == provider.http_endpoint(base_url).ok()?).then_some(key)
     }
 }
 

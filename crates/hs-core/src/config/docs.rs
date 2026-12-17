@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use serde_json::Value;
 
-use super::{HindsightConfig, env::CONSOLIDATION_RESERVED_SLOTS};
+use super::{HindsightConfig, LlmOperation, env::CONSOLIDATION_RESERVED_SLOTS};
 use crate::Result;
 
 /// Metadata for a field declared by the configuration table.
@@ -96,10 +96,8 @@ pub fn render_config_docs() -> Result<(String, String)> {
                 .map_err(anyhow::Error::from)?;
         }
     }
-    markdown.push_str(LLM_INTRO);
-    dotenv.push_str(
-        "\n# LLM settings. See docs/configuration.md for operation and member prefixes.\n",
-    );
+    write_llm_slots(&mut markdown).map_err(anyhow::Error::from)?;
+    dotenv.push_str("\n# LLM settings. See docs/configuration.md for operation prefixes.\n");
     for (suffix, description, default) in
         super::llm::documented_slot_settings(&defaults.llm).map_err(anyhow::Error::from)?
     {
@@ -121,7 +119,8 @@ pub fn render_config_docs() -> Result<(String, String)> {
         );
         writeln!(
             dotenv,
-            "# {description}\n# HINDSIGHT_API_LLM_{suffix}={example}"
+            "# {description}\n# HINDSIGHT_API_{}{suffix}={example}",
+            LlmOperation::Base.env_prefix(),
         )
         .map_err(anyhow::Error::from)?;
     }
@@ -139,14 +138,9 @@ fn write_special_settings(
         markdown,
         r"
 The reflect timeout defaults to {reflect_timeout} seconds when no global or reflect timeout is set.
-Use `HINDSIGHT_API_LLM_STRICT_SCHEMA` and its `_RETAIN`, `_REFLECT`, `_CONSOLIDATION`,
-and `_MENTAL_MODEL_REFRESH` variants. The VLM uses `HINDSIGHT_API_VLM_STRICT_SCHEMA`.
-Temperature is set by `HINDSIGHT_API_LLM_TEMPERATURE` or
-`HINDSIGHT_API_LLM_TEMPERATURE_{{RETAIN,REFLECT,CONSOLIDATION,MENTAL_MODEL_REFRESH}}`.
-Numbered members use the same slot prefixes with an index before the setting,
-for example `HINDSIGHT_API_LLM_1_PROVIDER`. Indices start at 1 and are consecutive.
-Numbered members can also set `BEDROCK_SERVICE_TIER`, `GEMINI_SERVICE_TIER`,
-`VERTEXAI_PROJECT_ID`, `VERTEXAI_REGION`, and `VERTEXAI_SERVICE_ACCOUNT_KEY`.
+Numbered member settings such as `HINDSIGHT_API_LLM_1_PROVIDER` and legacy
+`STRATEGY` settings produce a configuration error (D-044). Configure a gateway
+through the slot's `BASE_URL` to route requests across providers.
 
 ## Other environment settings
 
@@ -183,14 +177,36 @@ fn dotenv_quote(value: &str) -> String {
     )
 }
 
-const LLM_INTRO: &str = r"
+fn write_llm_slots(markdown: &mut String) -> std::fmt::Result {
+    markdown.push_str(
+        r"
 ## LLM slots
 
-The main slot uses `HINDSIGHT_API_LLM_*`. Use the same suffixes with
-`HINDSIGHT_API_RETAIN_LLM_*`, `HINDSIGHT_API_REFLECT_LLM_*`,
-`HINDSIGHT_API_CONSOLIDATION_LLM_*`, `HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_*`,
-or `HINDSIGHT_API_VLM_*` to override a slot.
+Use the operation prefix with the suffixes below. Use the full variable
+names in the temperature and strict-schema columns for those settings.
 
+| Operation | Prefix | Temperature | Strict schema |
+|---|---|---|---|
+",
+    );
+    for &operation in LlmOperation::ALL {
+        let temperature = operation.temperature_key().map_or_else(
+            || "Inherits base".to_owned(),
+            |key| format!("`HINDSIGHT_API_{key}`"),
+        );
+        writeln!(
+            markdown,
+            "| {} | `HINDSIGHT_API_{}*` | {temperature} | `HINDSIGHT_API_{}` |",
+            operation.name(),
+            operation.env_prefix(),
+            operation.strict_schema_key(),
+        )?;
+    }
+    markdown.push_str(
+        r"
 | Suffix | Meaning | Base default |
 |---|---|---|
-";
+",
+    );
+    Ok(())
+}

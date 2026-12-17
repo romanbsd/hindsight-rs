@@ -39,14 +39,14 @@ config_fields! {
         embeddings_onnx_device: String = "cpu".into(), "EMBEDDINGS_ONNX_DEVICE", "ONNX Runtime execution device. `cuda` is opt-in and requires a compatible `onnxruntime-gpu` installation in a custom image; an unavailable CUDA provider fails startup.";
         embeddings_onnx_cuda_device_id: i64 = 0, "EMBEDDINGS_ONNX_CUDA_DEVICE_ID", "NVIDIA device ID passed to `CUDAExecutionProvider` when the ONNX device is `cuda`.";
         embeddings_tei_url: Option<String> = None, "EMBEDDINGS_TEI_URL", "TEI server URL.";
-        embeddings_openai_api_key: Option<String> = None, "EMBEDDINGS_OPENAI_API_KEY", "`OpenAI` API key (falls back to `HINDSIGHT_API_LLM_API_KEY`).";
+        embeddings_openai_api_key: Option<String> = None, "EMBEDDINGS_OPENAI_API_KEY", "`OpenAI` embedding credential. LLM key fallback requires the same provider and base URL (D-058).";
         embeddings_openai_model: String = "text-embedding-3-small".into(), "EMBEDDINGS_OPENAI_MODEL", "`OpenAI` embedding model.";
         embeddings_openai_base_url: Option<String> = None, "EMBEDDINGS_OPENAI_BASE_URL", "Custom base URL for OpenAI-compatible API (e.g., Azure `OpenAI`).";
         embeddings_cohere_api_key: Option<String> = None, "EMBEDDINGS_COHERE_API_KEY", "Cohere API key for embeddings (falls back to `HINDSIGHT_API_COHERE_API_KEY`).";
         embeddings_cohere_model: String = "embed-english-v3.0".into(), "EMBEDDINGS_COHERE_MODEL", "Cohere embedding model.";
         embeddings_cohere_base_url: Option<String> = None, "EMBEDDINGS_COHERE_BASE_URL", "Custom base URL for Cohere-compatible API (e.g., Azure-hosted).";
         embeddings_cohere_output_dimensions: Option<i64> = None, "EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS", "Output embedding dimensions for Cohere (e.g., `256`, `512`, `1024`).";
-        embeddings_gemini_api_key: Option<String> = None, "EMBEDDINGS_GEMINI_API_KEY", "Gemini API key for embeddings (falls back to `HINDSIGHT_API_LLM_API_KEY`).";
+        embeddings_gemini_api_key: Option<String> = None, "EMBEDDINGS_GEMINI_API_KEY", "Gemini embedding credential. LLM key fallback requires the same provider and base URL (D-058).";
         embeddings_gemini_model: String = "gemini-embedding-001".into(), "EMBEDDINGS_GEMINI_MODEL", "Gemini embedding model.";
         embeddings_gemini_output_dimensionality: Option<i64> = Some(768), "EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY", "Output embedding dimensions (Gemini supports configurable dimensionality).";
         embeddings_gemini_force_ipv4: bool = false, "EMBEDDINGS_GEMINI_FORCE_IPV4", "Force the Gemini embeddings client to use an IPv4-only HTTP transport.";
@@ -181,7 +181,7 @@ config_fields! {
         consolidation_decision_model_base_url: Option<String> = None, "CONSOLIDATION_DECISION_MODEL_BASE_URL", "Consolidation decision model base url.";
     }
     bank_fields {
-        llm_gemini_safety_settings: Option<JsonObject> = None, "LLM_GEMINI_SAFETY_SETTINGS", "JSON safety settings for Gemini model requests.";
+        llm_gemini_safety_settings: Option<Value> = None, "LLM_GEMINI_SAFETY_SETTINGS", "Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043).";
         mcp_enabled_tools: Option<Vec<String>> = None, "MCP_ENABLED_TOOLS", "Comma-separated allowlist of MCP tools to expose globally (empty = all tools).";
         retain_chunk_size: i64 = 3000, "RETAIN_CHUNK_SIZE", "Max characters per chunk for fact extraction.";
         retain_structured_chunk_size: Option<i64> = None, "RETAIN_STRUCTURED_CHUNK_SIZE", "Maximum characters per structured extraction chunk. Unset uses the regular chunk size.";

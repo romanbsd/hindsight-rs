@@ -34,6 +34,13 @@ pub trait Embedder: Send + Sync {
 | `zeroentropy` | `reqwest` | P1 |
 | `openai-codex`, `litellm-sdk` | not ported | — |
 
+OpenAI and Gemini embedding clients should call
+`HindsightConfig::embedding_api_key(base_url)` after resolving the base URL
+they will use. An explicit embedding key takes precedence. The base LLM key
+can be reused only for the same provider family (OpenAI Chat or Responses,
+or Gemini) at the same normalized scheme, host, port, and base path (D-058).
+Gateway providers resolve their own credentials.
+
 Wrappers (generic, port once):
 - `CoalescingEmbedder` — batches concurrent `embed_documents` callers into one backend call
   (`embedding_coalescer.py`): `tokio::sync::mpsc` + short flush window.

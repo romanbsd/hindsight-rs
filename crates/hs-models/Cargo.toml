@@ -8,3 +8,25 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+vertexai = ["dep:google-cloud-auth", "dep:rig-vertexai"]
+
+[dependencies]
+google-cloud-auth = { workspace = true, optional = true }
+hs-core.workspace = true
+reqwest.workspace = true
+rig-core.workspace = true
+rig-reqwest.workspace = true
+rig-vertexai = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+webpki-root-certs.workspace = true
+
+[dev-dependencies]
+h2 = "0.4"
+http = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+schemars.workspace = true
+tokio.workspace = true
+tokio-rustls = "0.26"
+wiremock.workspace = true
+

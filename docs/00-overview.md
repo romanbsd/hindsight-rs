@@ -187,11 +187,10 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | MCP | `rmcp` 3.x (`server`, `transport-streamable-http-server`, `macros`) | Official SDK. |
 | Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `time`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. Convert SQLx timestamps to Jiff at the store boundary. |
 | Vectors | `pgvector` 0.4 (`sqlx`, `halfvec` features) | PostgreSQL vector binding. |
-| HTTP client | `reqwest` 0.12 (rustls, json, stream, multipart), `backon` (retry/backoff) | |
-| OpenAI-compatible LLM + embeddings | `async-openai` | Covers ~20 providers via base URL. |
-| Anthropic / Gemini / Vertex | thin in-house `reqwest` clients | No official Rust SDKs; community crates lag features (cache_control, thinking, strict schemas). |
+| LLM clients | `rig-core` 0.47 with `rig-reqwest` and optional `rig-vertexai` | Native Rig models, requests and provider responses (doc 03). |
+| HTTP client | `reqwest` 0.13 (rustls) for Rig | Explicit request and connection deadlines for HTTP model calls. |
+| OpenAI-compatible embeddings | `async-openai` (doc 04) | Embedding implementation is a separate phase. |
 | JSON schema for structured output | `schemars` 1.x | Schema *names* must match Python's. |
-| LLM JSON repair | `llm_json` (port of Python `json_repair`) | Last-resort parse, as in `parse_llm_json`. |
 | Local embeddings / rerank | `fastembed` 5.x (ONNX via `ort`), `tokenizers` | bge-small-en-v1.5 (384-d) default; hs-rerank-1 via `UserDefinedRerankingModel`. |
 | Token counting | `tiktoken` 5 (`o200k_base` default, `count` without a token-ID vector) | Checked against the Python toktok-rs corpus. |
 | Date parsing in queries | port of `text2date` with `safetensors` + `ndarray` | 10 MB byte-level seq2seq; ~650 LOC (doc 04). |
@@ -250,7 +249,7 @@ W5 (P2)             ─ sessions │ knowledge banks │ extra BM25 backends │
 ```
 
 Each wave ends when its system-test stories pass (doc 17 maps stories → modules).
-Interfaces frozen at the end of W0 (doc 01 §4, doc 02 §5, doc 03 §2, doc 04 §2) may only
+Interfaces frozen at the end of W0 (doc 01 §4, doc 02 §5, doc 04 §2) may only
 change via a short ADR in `docs/adr/`.
 
 ## 7. Where to look in the Python code
