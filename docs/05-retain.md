@@ -1,8 +1,8 @@
 # 05 — Retain pipeline (`hs-engine::retain`)
 
-Phase W2. Two agents: (a) chunking + fact extraction (pure, LLM-facing), (b) orchestration
-+ storage (entities, links, documents, delta/append). Depends on docs 01–04, store groups
-A1–A4.
+Phase W2. The engine entry points are implemented in `hs-engine::retain` over the Doc 01–04
+configuration, storage, LLM, and embedding interfaces. HTTP routing and worker dispatch
+are handled by Docs 10–12.
 
 Python references (read in this order):
 `hindsight-docs/docs/developer/retain.md` and `api/retain.mdx` (behaviour in prose) →
@@ -20,9 +20,11 @@ impl MemoryEngine {
     pub async fn retain_batch(&self, bank: &str, items: Vec<RetainItem>, opts: RetainOptions, ctx: &RequestContext)
         -> Result<RetainOutcome>;            // sync path
     pub async fn submit_async_retain(&self, bank, items, opts, ctx) -> Result<Vec<OperationId>>; // async=true
+    pub async fn run_queued_retain(&self, bank, operation, ctx) -> Result<RetainOutcome>;
+    pub async fn reprocess_document(&self, bank, document, ctx) -> Result<RetainOutcome>;
 }
 pub struct RetainItem {            // = API MemoryItem
-    pub content: Content,          // String | Vec<Block{Text|Image|File}>
+    pub content: Content,          // String | Vec<Block{Text|Image|File}> (D-065)
     pub timestamp: TimestampArg,   // Now (default) | At(DateTime) | Unset ("unset")
     pub context: Option<String>, pub metadata: Option<Map<String,String>>,
     pub document_id: Option<String>, pub entities: Option<Vec<EntityInput>>, pub resolve_entities: bool,
@@ -33,9 +35,18 @@ pub struct RetainOptions { pub document_tags: Option<Vec<String>>, pub operation
 pub struct RetainOutcome { pub unit_ids: Vec<Vec<MemoryId>>, pub usage: TokenUsage, pub processed_content_tokens: Option<u64> }
 ```
 
-`async=true`: split items into sub-batches of ≤ `retain_batch_tokens` (10k) and enqueue one
-`retain` operation each (doc 10); response carries `operation_id(s)`. Same-document
-operations get a `serialization_key` so they run in order.
+Async retain queues one operation per document with a stable ID and document-scoped
+`serialization_key`. Documents stay intact, including oversized items. The worker
+partitions extraction internally with a target of 10,000 source tokens and the
+configured chunk count. Batch insertion assigns monotonic enqueue timestamps under
+the bank lock, preserving FIFO order, and returns only operation IDs. The engine
+exposes the handler the worker dispatches to. Parent operation aggregation belongs
+to Doc 10 (D-069). Both entry points validate every document group, update
+mode, source item, resolved strategy, and timestamp before starting model work
+or writes. Queued execution verifies the operation and its bank in one read.
+Fresh direct retains and enqueue provision banks. Queued execution and
+reprocessing require an existing bank. Losing an operation before its
+checkpoint write rolls back that fact transaction.
 
 ## 2. Pipeline overview
 
@@ -54,13 +65,44 @@ items ─► validate & resolve per-item config (strategy overlay, doc 01 §5.3)
       ─► webhooks retain.completed [P1], audit [P1], metrics
 ```
 
-Large documents use the **streaming** variant: an LLM-producer / DB-consumer pipeline over
-mini-batches of `retain_chunk_batch_size` chunks (`_streaming_retain_batch`, "LLM Producer" /
-"DB Consumer" sections at L3176/L3303). In Rust: `tokio::sync::mpsc` bounded channel between a
-producer task (extract+embed, `buffer_unordered(n)`) and a consumer that runs Phases 1–3 per
-mini-batch. Crash-recovery checkpoint: after each committed mini-batch, write
-`facts_committed` into `async_operations.result_metadata` (`_persist_facts_committed_checkpoint`)
-so a retried operation skips committed chunks.
+Large replaces stream extraction and embedding through a channel that holds one
+prepared part. The consumer resolves entities and writes facts in
+parts bounded by `retain_chunk_batch_size` and `retain_batch_tokens` under the
+bank lock. Only chunks needing extraction consume these limits; reused chunks
+remain in the ordered ranges for output IDs and prefix checkpoints. A sparse
+delta that fits a single extraction window commits atomically. In-progress operations record
+`retain_chunk_progress` in the same transaction, alongside an internal
+`retain_part_checkpoint` containing the bank identity, document version,
+source/extraction plan fingerprint, written fact count and mutation state.
+A restart verifies the version and committed chunk hashes before reusing the
+prefix, including multi-item documents. When the document finishes, the checkpoint
+adds `facts_committed`, per-item fact IDs, written count and any pending semantic
+refresh, and removes the internal prefix checkpoint. Consolidation is queued
+once in the final write whenever any part inserted, deleted or reclassified
+facts, including deletion-only recovery. Appends, reprocesses,
+and replacements that change document metadata or source-text policy use one document transaction
+(D-066). The document body is written once when changed. Subsequent parts
+advance its version without transferring its body. Only changed chunk hashes or
+text-storage states are upserted. Final pruning deletes only the obsolete
+chunk IDs identified during planning and skips the delete when none exist.
+Within an extraction window, requests complete unordered and replenish the
+concurrency slots immediately. Results are reordered by source chunk before
+causal offsets, embeddings, and persistence. The per-part memory estimate is
+shared by in-flight response parsing, normalized facts awaiting reordering,
+and prepared facts. Discarded attempts release their transient reservations. The
+estimate includes metadata, causal and attachment data, embedding workspace,
+pair counts and bounded graph allocations. Rig decodes provider responses before
+this estimate can be applied; the configured completion-token limit also bounds
+provider output. The producer
+reserves its channel slot before extraction, limiting prepared state to two
+active parts. The fact batch sends shared document identity, context,
+metadata, and observation scopes once per source item using a shared row
+ordinal. Per-fact tags, text, dates and signals are encoded individually.
+The memory estimate charges the shared payload once per item per part.
+
+Text blocks are accepted inline. File and image ingestion, memory-defense hooks,
+retain-completed webhooks, and document history belong to the later slices marked
+in the pipeline (D-065).
 
 ## 3. Chunking
 
@@ -82,12 +124,10 @@ by the Python server. Rules:
 - `chunk_id = format!("{bank}_{doc}_{index}")` with `chunk_index_offset` for sub-batches
   (`engine/chunk_ids.py`).
 
-Crates: none beyond std + `unicode-segmentation` (sentence boundaries — compare with
-Python's regex splitter on the golden set; if they differ, port the regex with `regex`).
-`text-splitter` is **not** used here because boundary parity matters.
-
-Golden test: 100 inputs (prose, markdown, chat JSON, JSONL, CJK, oversized turns) → exact
-chunk lists produced by Python `chunk_text` (script in doc 17).
+The Rust chunker uses the reference's ordered separators and Unicode character
+counts. It uses the Python JSON field order and separator spacing for structured
+chunks (D-068). `scripts/golden/retain.py` extracts the Python chunking definitions
+from the pinned checkout and produces the Rust golden fixtures.
 
 ## 4. Fact extraction
 
@@ -125,9 +165,10 @@ pure fn — the `/prompts/preview` endpoint uses it too.
   `retain_max_completion_tokens` (64000). Set the cache point at the stable system
   prefix where supported. Retain reads the returned content and checks
   `has_fact_envelope` before normalization (D-042, D-043).
-- Outer attempts = `retain_llm_max_retries + 1`. On reply without a top-level `facts` list
-  → re-ask with `_ENVELOPE_CORRECTION`; on facts with drifted keys → re-ask with
-  `_shape_repair_message`; final failure **raises** (never commit 0 facts silently).
+- Outer attempts = `retain_llm_max_retries + 1`. Missing envelopes and unreadable
+  fact rows receive corrective user turns. Exhausting this budget returns an error.
+  Rig transport errors propagate as described in D-043. The field schema and base
+  prompts use the pinned Python assets (D-068).
 - Rig's `FinishReason::Length` → `_extract_facts_with_auto_split`: split chunk in half
   (`_split_chunk_for_output_retry`, structure-preserving), recurse, floor 500 chars.
 
@@ -155,7 +196,14 @@ From L2577 onward (verbatim-port this block):
 - Causal indices are chunk-local → convert to global (`_convert_causal_relations`), drop
   references to filtered facts (`_remap_causal_relations`); only `target_index < own index`.
 - `_add_temporal_offsets`: tiny per-fact offsets on `mentioned_at` to preserve order.
-- `mentioned_at` = item timestamp (or now; `unset` → NULL); `event_date` likewise.
+- Resolve each chunk's timestamp before extraction and use it for the prompt,
+  relative-date normalization, embedding augmentation and persisted dates.
+  Default-dated re-extraction uses the earliest retained mention of matching
+  chunk content, or the newest retained chunk date when the body is unchanged
+  and chunk boundaries changed. A default-dated recut append uses the old tail
+  date for pieces covering old text. Explicit timestamps win; `unset` → NULL.
+  Apply the per-fact offset to `mentioned_at`, with the unshifted timestamp in
+  `event_date`.
 - `_apply_default_observation_scopes`, `_inject_label_tags` (labels with `tag=true` → tags).
 - Item tags ∪ document_tags → unit tags. `observation_scopes` stored as given (doc 08 §2).
 - Metadata: item metadata (string→string) stored on units.
@@ -177,7 +225,8 @@ Per mention (text, nearby entities in the same fact, event date, `resolve` flag)
 1. Labels (`entity_kind='label'`) resolve by exact case-insensitive match only.
 2. `resolve=false` (caller-supplied with `resolve_entities=false`): reuse only on
    case-insensitive canonical match, else create.
-3. Otherwise candidates = existing non-label entities with pg_trgm `similarity ≥
+3. Match exact regular names using PostgreSQL case folding first. Unresolved
+   names probe existing non-label entities with pg_trgm `similarity ≥
    entity_trgm_similarity_threshold (0.3)` (store A4): one batched query,
    `unnest($names) CROSS JOIN LATERAL (… ORDER BY similarity(...) DESC, id LIMIT k)`.
    `pg_trgm` is required (baseline migration); Python's `full` fallback that loads the
@@ -193,20 +242,21 @@ Per mention (text, nearby entities in the same fact, event date, `resolve` flag)
 4. In-batch new names: cluster near-duplicates (trigram sim ≥ `entity_intrabatch_merge_similarity`
    0.5, max 250 names) with union-find and pick one canonical name
    (`_find_intrabatch_similar_pairs`, `_cluster_new_entity_names`).
-5. After commit: flush `mention_count`, `last_seen`, co-occurrence pair counts (canonical
-   `(a<b)` order) — `flush_pending_stats`.
+5. Inside the fact commit, aggregate mention counts and canonical co-occurrence
+   pairs before updating `mention_count`, `last_seen` and pair counts.
 
-Crates: `difflib` (Python `SequenceMatcher` port — needed for score parity; verify
-`ratio()` matches on a golden set incl. autojunk behaviour) and an in-house pg_trgm-compatible
-`trigram_set()` (port `trigram.py`, ~40 LOC: lowercase, split on non-word, pad `"  w "`,
-3-grams; similarity = |A∩B| / |A∪B|). Union-find: 15 lines inline.
+The engine uses matching blocks with Python's tie-breaking and autojunk behavior
+for sequence ratios. In-batch candidates use padded word trigrams and union-find.
+Context queries fetch only matched nearby partners of undecided candidates and
+compute their full degrees. Exact names are checked again inside the commit lock before creating an entity
+(D-068).
 
 ### 5.3 Links (`links.py`)
 
 | Type | Rule | Weight |
 |---|---|---|
 | `temporal` | units within ±`time_window_hours` (24) of each other's event date (`COALESCE(occurred_start, mentioned_at, …)`), both directions, cap `MAX_TEMPORAL_LINKS_PER_UNIT = 20` per unit by weight | `max(0.3, 1 − Δh/24)` |
-| `semantic` | top-k (50) ANN neighbours per new unit **per fact_type** with cosine ≥ `semantic_link_min_similarity` (0.7), from existing units (Phase 1, outside tx, temp table + LATERAL HNSW probe) plus within-batch pairs (in memory) | similarity |
+| `semantic` | atomic: top-k (50) ANN neighbours of matching fact type with cosine ≥ `semantic_link_min_similarity` (0.7), plus within-batch pairs. Streaming: one final top-20 ANN pass over committed document IDs (including recovered IDs). Probes are grouped by fact type and use custom plans to select partial HNSW indexes (D-067) | similarity |
 | `caused_by` / `causes` | from the LLM's causal relations (`_causal_links`, allowed relation types) | `DEFAULT_CAUSAL_LINK_WEIGHT` |
 | `entity` | **not written by retain.** Entity connectivity is computed at query time by a self-join through `unit_entities` (`link_expansion.py` header). The `entity` link type exists only for legacy rows/imports. | — |
 
@@ -222,37 +272,66 @@ query-time ANN from seeds. Until then, write both exactly as above.
 ### 5.4 Transactions & concurrency
 
 - **Parallel extract, serial commit per bank** (doc 18 A3). Chunking, LLM extraction,
-  embedding, Phase 1 entity candidate reads and ANN neighbour reads run without locks and
-  concurrently. Phase 2 (document/chunk upsert, units, unit_entities, links, entity stats)
+  embedding, and Phase 1 entity candidate and temporal neighbour reads run without
+  locks. Atomic retains also probe semantic neighbours in Phase 1. Streaming
+  skips both Phase 1 ANN and within-part cosine matrices, deferring semantic
+  links to the final document-wide pass (D-067). Phase 2 (document/chunk upsert, units, unit_entities, links, entity stats)
   runs inside `PgStore::with_bank_commit` (doc 02 §5) — one committer per bank at a time,
-  across processes. Inside it, re-read the document `content_hash` the plan was made
-  against; if it moved, return `Error::Replan` and re-plan (≤ 3 times, then fail the
-  operation as retryable). Entities resolved in Phase 1 but pruned meanwhile are re-created
-  inside the lock (replaces `bulk_reassert_entities`). Phase 3 (post-commit semantic ANN
-  pass) runs after the lock is released.
+  across processes. Inside it, re-read the document's `content_hash` and
+  `updated_at` together under a row lock; if either moved, return `Error::Replan` and re-plan (≤ 3 times, then fail the
+  operation as retryable). Fact deletions and independent chunk replacements
+  advance the document version in the same bank transaction, so a stale plan
+  cannot return deleted IDs. Fact UUIDs, row projections, label tags, text
+  signals and graph candidates are prepared before acquiring the lock.
+  Entities resolved in Phase 1 but pruned meanwhile are re-created inside the
+  lock (replaces `bulk_reassert_entities`), using PostgreSQL case folding for
+  exact identity. A single statement returns existing and newly created IDs.
+  A fresh lookup handles an external writer winning a unique conflict
+  (D-068). Temporal probes use disjoint date-precedence branches and bounded
+  ascending/descending index scans, merging the nearest candidates by distance
+  and ID. Undated batches skip the query. Custom plans handle variable-size
+  exclusions. In a synthetic PostgreSQL 18 benchmark (120,000 densely dated
+  facts, 100 probes), this reduced median execution time from 3,432 ms to
+  11.5 ms with identical 2,000 results. On a synthetic 20,000-chunk document,
+  pruning one obsolete identity took 0.013 ms versus 1,688 ms with a generic
+  survivor-exclusion plan. Link insertion uses shared typed column arrays.
+  Retained IDs and first-mention dates are read by chunk, and fuzzy entity
+  probes project only scoring fields. Phase 3 joins committed seed IDs
+  directly to stored embeddings, with bounded batches and brief link-write
+  transactions. A queued refresh failure propagates to the worker for retry;
+  the durable checkpoint stores the ANN similarity threshold and committed IDs
+  so a completed document can replay without resolving its extraction profile
+  or source content. Legacy checkpoints fall back to the existing recovery
+  path. The operation cannot complete while an ANN refresh is pending.
+  Direct retain logs post-commit refresh failures and returns its durable facts
+  (D-067).
 - `retain_max_concurrent` (4) semaphore still bounds concurrent DB phases per process.
 - A retain whose bank was deleted meanwhile aborts before writing
   (`assert_job_bank_alive_on_pool`).
 
 ## 6. Documents: replace, delta, append
 
-- `document_id` absent → generated UUID string per item (check: Python may group items
-  without id — follow `_build_contents`/`retain_batch` grouping).
+- When every item omits `document_id`, all items share one generated document ID.
+  In a mixed batch, each item without an ID gets its own generated ID.
 - **Replace** (default) on existing document: if `attempts_delta_retain` (bank allows,
   same retain params), run **delta retain** (§6.1); otherwise delete old units/chunks/links
   (invalidating dependent observations, doc 08 §7) and reprocess.
-- Document row: `original_text` stored unless `store_document_text=false`;
-  `content_hash`; `retain_params` jsonb (context, metadata, tags, observation_scopes,
-  strategy, timestamp) used by reprocess and delta comparison; `tags` = document tags.
+- Document row: `original_text` stored unless a contributing item disables
+  `store_document_text`. Disabled chunk text is stored as an empty string;
+  chunk hashes still identify real source text. Retaining unchanged content
+  updates the stored text when the policy changes. `content_hash`; `retain_params` jsonb (context, metadata, tags, observation_scopes,
+  strategy, timestamp) used by reprocess and delta comparison. The document row
+  stores the union of document and item tags.
 
 ### 6.1 Delta retain (`_try_delta_retain` L4219, `_classify_chunk_diff` L4200)
 
 Chunk the new body the same way, hash chunks, compare with stored chunk hashes:
-unchanged → keep facts/entities/links; changed/new → extract & store; removed → delete their
-units (+ invalidate observations). Metadata/tag-only changes → `_delta_metadata_only`
-(update in place, no LLM). Unchanged chunks keep their original `mentioned_at`
+unchanged → keep facts/entities/links; changed/new → extract and store; removed → delete
+their units and invalidate dependent observations. Single-item metadata and tag changes
+update retained facts in place. Visibility changes invalidate observations that reference
+the affected facts so consolidation can refresh them. Unchanged chunks keep their original `mentioned_at`
 (`_PriorChunkDates`). Concurrent writers: the commit runs under the per-bank lock (§5.4)
-and re-checks the document `content_hash`; a moved hash means re-plan. This replaces
+and re-checks the document version (`content_hash` and `updated_at`); a moved version means re-plan. This replaces
 Python's `_chunks_moved_since_plan` recheck.
 
 ### 6.2 Reprocess
@@ -262,10 +341,15 @@ config (new mission etc.); no re-upload.
 
 ### 6.3 Append (`update_mode=append`)
 
+Append requires an explicit document ID and enabled document-text storage.
+Both synchronous and queued submission validate these conditions.
+
 Body = stored body ⧺ new content (`append_document_body`, `join_document_parts`, JSON
 arrays merged by `merge_json_array_parts`), guarded by `assert_append_extends_stored_body`
 (refuse truncation). Keep stored chunks, re-cut only the last stored chunk with the new tail
-(`_frozen_append_chunks`). Concurrent appends: two appends to one document serialize at
+(`_frozen_append_chunks`). Planning loads the prefix hashes and at most the final two
+chunk texts. If these do not establish a trustworthy tail boundary, re-chunk the
+combined body (D-066). Concurrent appends: two appends to one document serialize at
 the commit lock (§5.4); the second sees the first's `content_hash`, re-plans its body from
 the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict` deferral
 (doc 10) only as the `Replan`-budget-exhausted fallback.
@@ -273,6 +357,12 @@ the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict
 ## 7. Outputs & side effects
 
 - `RetainResponse { success, bank_id, items_count, async, operation_id(s), usage }`.
+- `processed_content_tokens` is the sum of source and caller-context tokens for
+  chunks actually extracted during delta retention or checkpoint recovery.
+  Ordinary full submissions, including replacements without matching chunks
+  or documents with legacy missing chunk hashes, return `None` (bill the
+  submitted content); a mixed batch containing a full submission also returns
+  `None`.
 - Document history event (`_record_retain_event`, `engine/document_history.py`) [P1].
 - Metric `hindsight.retain.documents.total{outcome}` incl. `no_facts` (doc 16).
 - Consolidation trigger: enqueue/merge a `consolidation` operation for the bank (doc 08 §3).
@@ -282,7 +372,23 @@ the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict
 - Unit: chunking golden set; lenient parser table tests (port cases from
   `tests/test_fact_extraction*.py`, `test_input_robustness.py`); entity scoring table tests;
   temporal link weights; augment text.
-- Integration (MockLlm + real PG): retain → units/entities/links counts; delta retain keeps
-  unchanged chunk ids; append refuses truncation; async retain creates operations.
+- PostgreSQL 18 integration tests use a loopback Rig fixture and deterministic embeddings.
+  They exercise extraction repair, fact and graph writes, metadata delta, concurrent
+  append, reprocess, single- and multi-item checkpoint recovery, stale checkpoint
+  rejection, Unicode entity identity and partner degree, temporal date precedence,
+  FIFO claim ordering, disabled source-text storage, recovered deletion-only
+  consolidation, semantic refresh replay, shared-metadata budget accounting
+  and oversized shared-payload rejection.
+  Regression cases cover sparse dirty windows, prior-date prompt and normalization
+  parity, explicit/unset append dates, delta and recovery token counts, ANN failure
+  followed by retry without extraction, and oversized provider replies.
+  Additional regressions cover ordered results from unordered requests,
+  exact tail pruning, dense temporal top-k parity with ties and exclusions,
+  concurrent fact deletion, input validation before writes, deleted banks
+  and operations, shared payloads across distinct items, and concurrent
+  entity identity insertion.
+- Run the ignored retain integrations with `HINDSIGHT_STORAGE_TEST_URL` pointing at a
+  disposable PostgreSQL 18 with pgvector and
+  `cargo test --locked -p hs-engine --test retain -- --ignored`.
 - System stories: `test_01_retain_and_recall`, `test_05_fact_types`, `test_06_tag_filtering`,
   `test_07_temporal`, and every `*retain*`/`*document*` story (doc 17).

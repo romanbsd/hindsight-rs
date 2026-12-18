@@ -62,26 +62,26 @@ impl PgStore {
         bank: &str,
         operation: &NewOperation,
     ) -> Result<AsyncOperation> {
-        if operation.payload.is_null() || operation.operation_type.is_empty() {
-            return Err(Error::BadRequest(
-                "An operation needs a type and non-null payload".into(),
-            ));
-        }
-        let row = sqlx::query(&format!(
-            "INSERT INTO {} (operation_id,bank_id,operation_type,task_payload,serialization_key)
-             VALUES ($1,$2,$3,$4,$5) RETURNING *",
-            s.qualify("async_operations"),
-        ))
-        .bind(operation.id)
-        .bind(bank)
-        .bind(&operation.operation_type)
-        .bind(Json(&operation.payload))
-        .bind(&operation.serialization_key)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db)?;
-        notify_work(tx, s).await?;
-        decode_operation(&row)
+        let rows = insert_operations(tx, s, bank, std::slice::from_ref(operation), "*").await?;
+        decode_operation(
+            rows.first()
+                .ok_or_else(|| Error::Upstream("Operation insert returned no row".into()))?,
+        )
+    }
+
+    /// Enqueue a batch under the bank commit lock, returning identities without
+    /// retransmitting task bodies. A single notification wakes the worker.
+    ///
+    /// # Errors
+    /// Rejects invalid tasks and propagates PostgreSQL errors.
+    pub async fn insert_operations_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        operations: &[NewOperation],
+    ) -> Result<Vec<OperationId>> {
+        insert_operations(tx, s, bank, operations, "operation_id").await?;
+        Ok(operations.iter().map(|operation| operation.id).collect())
     }
 
     /// Claim ready tasks in one schema, skipping locked rows and respecting bank-scoped FIFO keys.
@@ -161,7 +161,9 @@ impl PgStore {
              worker_id=CASE WHEN $4='pending' THEN NULL ELSE worker_id END,
              completed_at=CASE WHEN $4='pending' THEN NULL ELSE clock_timestamp() END,
              updated_at=clock_timestamp()
-             WHERE bank_id=$1 AND operation_id=$2 AND worker_id=$3 AND status='processing'",
+             WHERE bank_id=$1 AND operation_id=$2 AND worker_id=$3 AND status='processing'
+               AND NOT ($4='completed' AND operation_type='retain'
+                 AND coalesce(result_metadata->'retain_ann_pending','{{}}'::jsonb) <> '{{}}'::jsonb)",
             s.qualify("async_operations"),
         ))
         .bind(bank)
@@ -180,6 +182,9 @@ impl PgStore {
     }
 
     /// Complete a claim and store its result.
+    ///
+    /// Returns false if the claim is no longer owned or the retain ANN refresh
+    /// is pending (D-067). The worker must retry the latter claim.
     ///
     /// # Errors
     ///
@@ -326,7 +331,52 @@ impl PgStore {
     }
 }
 
-pub(crate) async fn notify_work(conn: &mut PgConnection, s: &Schema<'_>) -> Result<()> {
+pub(crate) async fn insert_operations(
+    tx: &mut PgTx,
+    s: &Schema<'_>,
+    bank: &str,
+    operations: &[NewOperation],
+    returning: &str,
+) -> Result<Vec<PgRow>> {
+    if operations.is_empty() {
+        return Ok(Vec::new());
+    }
+    if operations
+        .iter()
+        .any(|operation| operation.payload.is_null() || operation.operation_type.is_empty())
+    {
+        return Err(Error::BadRequest(
+            "An operation needs a type and non-null payload".into(),
+        ));
+    }
+    let ids: Vec<_> = operations.iter().map(|operation| operation.id).collect();
+    let types: Vec<_> = operations
+        .iter()
+        .map(|operation| operation.operation_type.as_str())
+        .collect();
+    let payloads: Vec<_> = operations
+        .iter()
+        .map(|operation| Json(&operation.payload))
+        .collect();
+    let keys: Vec<_> = operations
+        .iter()
+        .map(|operation| operation.serialization_key.as_deref())
+        .collect();
+    let table = s.qualify("async_operations");
+    let rows = sqlx::query(&format!(
+        "WITH base AS MATERIALIZED (
+            SELECT greatest(clock_timestamp(),(SELECT max(created_at) FROM {table} WHERE bank_id=$1)) AS at
+         )
+         INSERT INTO {table} (operation_id,bank_id,operation_type,task_payload,serialization_key,created_at,updated_at)
+         SELECT id,$1,kind,payload,key,base.at + position * interval '1 microsecond',base.at + position * interval '1 microsecond'
+         FROM unnest($2::uuid[],$3::text[],$4::jsonb[],$5::text[]) WITH ORDINALITY AS input(id,kind,payload,key,position)
+         CROSS JOIN base RETURNING {returning}"
+    )).bind(bank).bind(ids).bind(types).bind(payloads).bind(keys).fetch_all(&mut **tx).await.map_err(db)?;
+    notify_work(tx, s).await?;
+    Ok(rows)
+}
+
+async fn notify_work(conn: &mut PgConnection, s: &Schema<'_>) -> Result<()> {
     sqlx::query("SELECT pg_notify('hs_work',$1)")
         .bind(s.as_str())
         .execute(conn)

@@ -15,9 +15,10 @@ use hs_core::{
     },
 };
 use hs_store::{
-    AuditRecord, BankDefaults, BankListFilter, BankPatch, DocumentListFilter, HalfVector,
-    KnowledgePage, KnowledgePageKind, LlmRequest, NewEntity, NewLink, NewOperation, NewUnit, Page,
-    PgStore, RetentionTable, Schema, UnitEdit, UnitListQuery, Vector, bank_index_name,
+    AuditRecord, BankDefaults, BankListFilter, BankPatch, DocumentListFilter, FactBatch, FactWrite,
+    HalfVector, KnowledgePage, KnowledgePageKind, LlmRequest, NewEntity, NewLink, NewOperation,
+    NewUnit, Page, PgStore, RetentionTable, Schema, UnitEdit, UnitListQuery, Vector,
+    bank_index_name,
     recall::{
         CombinedRecall, HydrateOptions, LinkExpansion, RecallFilter, RecallSource, TemporalRecall,
     },
@@ -327,6 +328,15 @@ async fn rejected_fact_batches_leave_the_bank_transaction_clean() {
     };
     let id = store
         .with_bank_commit(&schema, "target", async |tx| {
+            let fact_row = fact("Misaligned entity list", FactType::World);
+            let rows = [FactWrite::from(&fact_row)];
+            let batch = FactBatch::new(&rows);
+            assert!(matches!(
+                store
+                    .insert_prepared_fact_batch(tx, &schema, "target", &batch, &[])
+                    .await,
+                Err(Error::BadRequest(_))
+            ));
             for bad in [orphan_document, orphan_chunk, foreign_entity] {
                 let failure = store
                     .insert_facts_batch(
@@ -1512,4 +1522,225 @@ async fn exercise_observability(store: &PgStore, s: &Schema<'_>, bank: &str) {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn operations_enqueued_in_one_transaction_claim_in_submission_order() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let bank_id = "fifo-batch";
+    bank(&store, &schema, bank_id).await;
+    let operations: Vec<_> = [3, 2, 1]
+        .into_iter()
+        .map(|id| NewOperation {
+            id: Uuid::from_u128(id),
+            operation_type: "retain".into(),
+            payload: json!({"type":"retain"}),
+            serialization_key: Some("document".into()),
+        })
+        .collect();
+    let expected: Vec<_> = operations.iter().map(|op| op.id).collect();
+    let ids = store
+        .with_bank_commit(&schema, bank_id, async |tx| {
+            PgStore::insert_operations_in(tx, &schema, bank_id, &operations).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids, expected);
+    for id in expected {
+        let claims = store
+            .claim_batch(&schema, "fifo-worker", &["retain".into()], 10)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].operation_id, id);
+        assert!(
+            store
+                .complete_operation(&schema, bank_id, id, "fifo-worker", JsonObject::new())
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn typed_link_batches_validate_endpoints_and_keep_entity_ids() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "links").await;
+    bank(&store, &schema, "other").await;
+    let (ids, entity) = store
+        .with_bank_commit(&schema, "links", async |tx| {
+            let ids = store
+                .insert_facts_batch(
+                    tx,
+                    &schema,
+                    "links",
+                    &[
+                        fact("First", FactType::World),
+                        fact("Second", FactType::World),
+                    ],
+                )
+                .await?;
+            let entities = store
+                .insert_entities(
+                    tx,
+                    &schema,
+                    "links",
+                    &[NewEntity {
+                        canonical_name: "Ada".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    }],
+                )
+                .await?;
+            Ok((ids, entities[0]))
+        })
+        .await
+        .unwrap();
+    let other = store
+        .with_bank_commit(&schema, "other", async |tx| {
+            store
+                .insert_facts_batch(tx, &schema, "other", &[fact("Other", FactType::World)])
+                .await
+        })
+        .await
+        .unwrap();
+    let kinds = [
+        LinkType::Temporal,
+        LinkType::Semantic,
+        LinkType::Entity,
+        LinkType::Causes,
+        LinkType::CausedBy,
+        LinkType::Enables,
+        LinkType::Prevents,
+    ];
+    let links: Vec<_> = kinds
+        .into_iter()
+        .map(|kind| NewLink {
+            from_unit_id: ids[0],
+            to_unit_id: ids[1],
+            link_type: kind,
+            entity_id: (kind == LinkType::Entity).then_some(entity),
+            weight: 0.8,
+        })
+        .collect();
+    store
+        .with_bank_commit(&schema, "links", async |tx| {
+            store.insert_links(tx, &schema, &links).await?;
+            store.insert_links(tx, &schema, &links).await?;
+            let mut invalid = links[0].clone();
+            invalid.to_unit_id = other[0];
+            assert!(matches!(
+                store.insert_links(tx, &schema, &[invalid]).await,
+                Err(Error::BadRequest(_))
+            ));
+            let mut invalid = links[2].clone();
+            invalid.entity_id = Some(Uuid::new_v4());
+            assert!(matches!(
+                store.insert_links(tx, &schema, &[invalid]).await,
+                Err(Error::BadRequest(_))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_link_rows(&store, &schema, &links).await;
+    assert_compact_candidates(&store, &schema).await;
+    clean(&store, &schema).await;
+}
+
+async fn assert_link_rows(store: &PgStore, schema: &Schema<'_>, links: &[NewLink]) {
+    let persisted: Vec<(String, Option<Uuid>, f64)> = sqlx::query_as(&format!(
+        "SELECT link_type,entity_id,weight FROM {} ORDER BY link_type",
+        schema.qualify("memory_links"),
+    ))
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let mut expected: Vec<_> = links
+        .iter()
+        .map(|link| {
+            (
+                serde_json::to_value(link.link_type)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                link.entity_id,
+                link.weight,
+            )
+        })
+        .collect();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(persisted, expected);
+}
+
+async fn assert_compact_candidates(store: &PgStore, schema: &Schema<'_>) {
+    let names = ["Ada".into()];
+    let full = store
+        .find_entity_candidates(schema, "links", &names, 0.3)
+        .await
+        .unwrap();
+    let compact = store
+        .find_retain_entity_candidates(schema, "links", &names, 0.3)
+        .await
+        .unwrap();
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact[0].id, full[0].entity.id);
+    assert_eq!(compact[0].canonical_name, full[0].entity.canonical_name);
+    assert_eq!(compact[0].last_seen, full[0].entity.last_seen);
+    assert!((compact[0].similarity - full[0].similarity).abs() < f32::EPSILON);
+    assert!(matches!(
+        store
+            .find_retain_entity_candidates(schema, "links", &names, -0.1)
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn retain_entity_identity_rechecks_a_concurrent_insert_winner() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "identity").await;
+    let table = schema.qualify("entities");
+    let winner = Uuid::new_v4();
+    let mut external = store.pool().begin().await.unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO {table}(bank_id,id,canonical_name) VALUES('identity',$1,'Already')"
+    ))
+    .bind(winner)
+    .execute(&mut *external)
+    .await
+    .unwrap();
+    let names = ["Already", "ALREADY", "Fresh"];
+    let resolve = store.with_bank_commit(&schema, "identity", async |tx| {
+        PgStore::ensure_retain_entities_in(tx, &schema, "identity", &names, &[false, false, false])
+            .await
+    });
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5),async {
+            loop {
+                let blocked:bool=sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE $1 AND query LIKE '%WITH input AS MATERIALIZED%')"
+                ).bind(format!("%{table}%")).fetch_one(store.pool()).await.unwrap();
+                if blocked { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        external.commit().await.unwrap();
+    };
+    let (resolved, ()) = tokio::join!(resolve, release);
+    let (matches, created) = resolved.unwrap();
+    assert_eq!(matches.len(), 3);
+    assert_eq!(created.len(), 1);
+    let matches: std::collections::HashMap<_, _> = matches.into_iter().collect();
+    assert_eq!(matches["Already"], winner);
+    assert_eq!(matches["ALREADY"], winner);
+    assert_eq!(matches["Fresh"], created[0]);
+    clean(&store, &schema).await;
 }

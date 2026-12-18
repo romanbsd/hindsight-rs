@@ -1,0 +1,550 @@
+{
+  "concise": {
+    "$defs": {
+      "ExtractedFact": {
+        "description": "A single extracted fact.",
+        "properties": {
+          "what": {
+            "description": "Core fact - concise but complete (1-2 sentences)",
+            "title": "What",
+            "type": "string"
+          },
+          "when": {
+            "description": "When it happened. 'N/A' if unknown.",
+            "title": "When",
+            "type": "string"
+          },
+          "where": {
+            "description": "Location if relevant. 'N/A' if none.",
+            "title": "Where",
+            "type": "string"
+          },
+          "who": {
+            "description": "People involved with relationships. 'N/A' if general.",
+            "title": "Who",
+            "type": "string"
+          },
+          "why": {
+            "description": "Context/significance if important. 'N/A' if obvious.",
+            "title": "Why",
+            "type": "string"
+          },
+          "fact_kind": {
+            "default": "conversation",
+            "description": "'event' or 'conversation'",
+            "title": "Fact Kind",
+            "type": "string"
+          },
+          "occurred_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "ISO timestamp for events",
+            "title": "Occurred Start"
+          },
+          "occurred_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "ISO timestamp for event end",
+            "title": "Occurred End"
+          },
+          "fact_type": {
+            "description": "'world' = objective/external facts, including user preferences, rules, corrections, and constraints even when stated during a conversation. 'assistant' = actions, experiences, or observations the assistant/agent actually performed.",
+            "enum": [
+              "world",
+              "assistant"
+            ],
+            "title": "Fact Type",
+            "type": "string"
+          },
+          "entities": {
+            "description": "People, places, concepts - plain strings, e.g. [\"Alice\", \"Kubernetes\"]",
+            "items": {
+              "type": "string"
+            },
+            "title": "Entities",
+            "type": "array"
+          },
+          "causal_relations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/FactCausalRelation"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Links to previous facts (target_index < this fact's index)",
+            "title": "Causal Relations"
+          },
+          "from_attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Numbers of the attachments this fact's information came from, as listed under ATTACHMENTS. Leave empty for facts drawn from the surrounding text. Only list an attachment when the fact could not be stated without looking at it.",
+            "title": "From Attachments"
+          }
+        },
+        "required": [
+          "what",
+          "when",
+          "where",
+          "who",
+          "why",
+          "fact_type"
+        ],
+        "title": "ExtractedFact",
+        "type": "object"
+      },
+      "FactCausalRelation": {
+        "description": "Causal relationship from this fact to a PREVIOUS fact (embedded in each fact).\n\nUses index-based references but ONLY allows referencing facts that appear\nBEFORE this fact in the list. This prevents hallucination of invalid indices.",
+        "properties": {
+          "target_index": {
+            "description": "Index of the PREVIOUS fact this relates to (0-based). MUST be less than this fact's position in the list. Example: if this is fact #5, target_index can only be 0, 1, 2, 3, or 4.",
+            "title": "Target Index",
+            "type": "integer"
+          },
+          "relation_type": {
+            "const": "caused_by",
+            "description": "How this fact relates to the target fact: 'caused_by' = this fact was caused by the target fact",
+            "title": "Relation Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_index",
+          "relation_type"
+        ],
+        "title": "FactCausalRelation",
+        "type": "object"
+      }
+    },
+    "description": "Response containing all extracted facts (causal relations are embedded in each fact).",
+    "properties": {
+      "facts": {
+        "description": "List of extracted factual statements",
+        "items": {
+          "$ref": "#/$defs/ExtractedFact"
+        },
+        "title": "Facts",
+        "type": "array"
+      }
+    },
+    "required": [
+      "facts"
+    ],
+    "title": "FactExtractionResponse",
+    "type": "object"
+  },
+  "verbose": {
+    "$defs": {
+      "ExtractedFactVerbose": {
+        "description": "A single extracted fact with verbose field descriptions for detailed extraction.",
+        "properties": {
+          "what": {
+            "description": "WHAT happened - COMPLETE, DETAILED description with ALL specifics. NEVER summarize or omit details. Include: exact actions, objects, quantities, specifics. BE VERBOSE - capture every detail that was mentioned. Example: 'Emily got married to Sarah at a rooftop garden ceremony with 50 guests attending and a live jazz band playing' NOT: 'A wedding happened' or 'Emily got married'",
+            "title": "What",
+            "type": "string"
+          },
+          "when": {
+            "description": "WHEN it happened - ALWAYS include temporal information if mentioned. Include: specific dates, times, durations, relative time references. Examples: 'on June 15th, 2024 at 3pm', 'last weekend', 'for the past 3 years', 'every morning at 6am'. Write 'N/A' ONLY if absolutely no temporal context exists. Prefer converting to absolute dates when possible.",
+            "title": "When",
+            "type": "string"
+          },
+          "where": {
+            "description": "WHERE it happened or is about - SPECIFIC locations, places, areas, regions if applicable. Include: cities, neighborhoods, venues, buildings, countries, specific addresses when mentioned. Examples: 'downtown San Francisco at a rooftop garden venue', 'at the user's home in Brooklyn', 'online via Zoom', 'Paris, France'. Write 'N/A' ONLY if absolutely no location context exists or if the fact is completely location-agnostic.",
+            "title": "Where",
+            "type": "string"
+          },
+          "who": {
+            "description": "WHO is involved - ALL people/entities with FULL context and relationships. Include: names, roles, relationships to user, background details. Resolve coreferences (if 'my roommate' is later named 'Emily', write 'Emily, the user's college roommate'). BE DETAILED about relationships and roles. Example: 'Emily (user's college roommate from Stanford, now works at Google), Sarah (Emily's partner of 5 years, software engineer)' NOT: 'my friend' or 'Emily and Sarah'",
+            "title": "Who",
+            "type": "string"
+          },
+          "why": {
+            "description": "WHY it matters - ALL emotional, contextual, and motivational details. Include EVERYTHING: feelings, preferences, motivations, observations, context, background, significance. BE VERBOSE - capture all the nuance and meaning. FOR ASSISTANT FACTS: MUST include what the user asked/requested that led to this interaction! Example (world): 'The user felt thrilled and inspired, has always dreamed of an outdoor ceremony, mentioned wanting a similar garden venue, was particularly moved by the intimate atmosphere and personal vows' Example (assistant): 'User asked how to fix slow API performance with 1000+ concurrent users, expected 70-80% reduction in database load' NOT: 'User liked it' or 'To help user'",
+            "title": "Why",
+            "type": "string"
+          },
+          "fact_kind": {
+            "default": "conversation",
+            "description": "'event' = specific datable occurrence (set occurred dates), 'conversation' = general info (no occurred dates)",
+            "title": "Fact Kind",
+            "type": "string"
+          },
+          "occurred_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "WHEN the event happened (ISO timestamp). Only for fact_kind='event'. Leave null for conversations.",
+            "title": "Occurred Start"
+          },
+          "occurred_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "WHEN the event ended (ISO timestamp). Only for events with duration. Leave null for conversations.",
+            "title": "Occurred End"
+          },
+          "fact_type": {
+            "description": "'world' = objective/external facts about the user, other people, events, general knowledge, preferences, rules, corrections, or constraints. 'assistant' = actions, experiences, or observations the assistant/agent actually performed (e.g., 'I changed X', 'I discovered Y').",
+            "enum": [
+              "world",
+              "assistant"
+            ],
+            "title": "Fact Type",
+            "type": "string"
+          },
+          "entities": {
+            "description": "Named entities, objects, AND abstract concepts from the fact, as plain strings (e.g. [\"Alice\", \"friendship\"]). Include: people names, organizations, places, significant objects (e.g., 'coffee maker', 'car'), AND abstract concepts/themes (e.g., 'friendship', 'career growth', 'loss', 'celebration'). Extract anything that could help link related facts together.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Entities",
+            "type": "array"
+          },
+          "causal_relations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/FactCausalRelation"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Causal links to PREVIOUS facts only. target_index MUST be less than this fact's position. Example: fact #3 can only reference facts 0, 1, or 2. Max 2 relations per fact.",
+            "title": "Causal Relations"
+          },
+          "from_attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Numbers of the attachments this fact's information came from, as listed under ATTACHMENTS. Leave empty for facts drawn from the surrounding text. Only list an attachment when the fact could not be stated without looking at it.",
+            "title": "From Attachments"
+          }
+        },
+        "required": [
+          "what",
+          "when",
+          "where",
+          "who",
+          "why",
+          "fact_type"
+        ],
+        "title": "ExtractedFactVerbose",
+        "type": "object"
+      },
+      "FactCausalRelation": {
+        "description": "Causal relationship from this fact to a PREVIOUS fact (embedded in each fact).\n\nUses index-based references but ONLY allows referencing facts that appear\nBEFORE this fact in the list. This prevents hallucination of invalid indices.",
+        "properties": {
+          "target_index": {
+            "description": "Index of the PREVIOUS fact this relates to (0-based). MUST be less than this fact's position in the list. Example: if this is fact #5, target_index can only be 0, 1, 2, 3, or 4.",
+            "title": "Target Index",
+            "type": "integer"
+          },
+          "relation_type": {
+            "const": "caused_by",
+            "description": "How this fact relates to the target fact: 'caused_by' = this fact was caused by the target fact",
+            "title": "Relation Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_index",
+          "relation_type"
+        ],
+        "title": "FactCausalRelation",
+        "type": "object"
+      }
+    },
+    "description": "Response for verbose fact extraction.",
+    "properties": {
+      "facts": {
+        "description": "List of extracted factual statements",
+        "items": {
+          "$ref": "#/$defs/ExtractedFactVerbose"
+        },
+        "title": "Facts",
+        "type": "array"
+      }
+    },
+    "required": [
+      "facts"
+    ],
+    "title": "FactExtractionResponseVerbose",
+    "type": "object"
+  },
+  "no_causal": {
+    "$defs": {
+      "ExtractedFactNoCausal": {
+        "description": "A single extracted fact WITHOUT causal relations (for when causal extraction is disabled).",
+        "properties": {
+          "what": {
+            "description": "WHAT happened - COMPLETE, DETAILED description with ALL specifics.",
+            "title": "What",
+            "type": "string"
+          },
+          "when": {
+            "description": "WHEN it happened - include temporal information if mentioned.",
+            "title": "When",
+            "type": "string"
+          },
+          "where": {
+            "description": "WHERE it happened - SPECIFIC locations if applicable.",
+            "title": "Where",
+            "type": "string"
+          },
+          "who": {
+            "description": "WHO is involved - ALL people/entities with relationships.",
+            "title": "Who",
+            "type": "string"
+          },
+          "why": {
+            "description": "WHY it matters - emotional, contextual, and motivational details.",
+            "title": "Why",
+            "type": "string"
+          },
+          "fact_kind": {
+            "default": "conversation",
+            "description": "'event' = specific datable occurrence, 'conversation' = general info",
+            "title": "Fact Kind",
+            "type": "string"
+          },
+          "occurred_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "WHEN the event happened (ISO timestamp).",
+            "title": "Occurred Start"
+          },
+          "occurred_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "WHEN the event ended (ISO timestamp).",
+            "title": "Occurred End"
+          },
+          "fact_type": {
+            "description": "'world' = about the user/others, including user preferences, rules, corrections, and constraints. 'assistant' = actions or experiences the assistant/agent actually performed.",
+            "enum": [
+              "world",
+              "assistant"
+            ],
+            "title": "Fact Type",
+            "type": "string"
+          },
+          "entities": {
+            "description": "Named entities, objects, and concepts from the fact, as plain strings (e.g. [\"Alice\", \"Kubernetes\"]).",
+            "items": {
+              "type": "string"
+            },
+            "title": "Entities",
+            "type": "array"
+          },
+          "from_attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Numbers of the attachments this fact's information came from, as listed under ATTACHMENTS. Leave empty for facts drawn from the surrounding text. Only list an attachment when the fact could not be stated without looking at it.",
+            "title": "From Attachments"
+          }
+        },
+        "required": [
+          "what",
+          "when",
+          "where",
+          "who",
+          "why",
+          "fact_type"
+        ],
+        "title": "ExtractedFactNoCausal",
+        "type": "object"
+      }
+    },
+    "description": "Response for fact extraction without causal relations.",
+    "properties": {
+      "facts": {
+        "description": "List of extracted factual statements",
+        "items": {
+          "$ref": "#/$defs/ExtractedFactNoCausal"
+        },
+        "title": "Facts",
+        "type": "array"
+      }
+    },
+    "required": [
+      "facts"
+    ],
+    "title": "FactExtractionResponseNoCausal",
+    "type": "object"
+  },
+  "verbatim": {
+    "$defs": {
+      "VerbatimExtractedFact": {
+        "description": "Schema for verbatim extraction mode.\n\nOmits 'what' entirely — the original chunk text is used as fact_text in code.\nThe LLM only extracts metadata: entities, temporal info, location, people.",
+        "properties": {
+          "when": {
+            "description": "When it happened. 'N/A' if unknown.",
+            "title": "When",
+            "type": "string"
+          },
+          "where": {
+            "description": "Location if relevant. 'N/A' if none.",
+            "title": "Where",
+            "type": "string"
+          },
+          "who": {
+            "description": "People involved with relationships. 'N/A' if general.",
+            "title": "Who",
+            "type": "string"
+          },
+          "fact_kind": {
+            "default": "conversation",
+            "description": "'event' or 'conversation'",
+            "title": "Fact Kind",
+            "type": "string"
+          },
+          "occurred_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "ISO timestamp for events",
+            "title": "Occurred Start"
+          },
+          "occurred_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "ISO timestamp for event end",
+            "title": "Occurred End"
+          },
+          "fact_type": {
+            "description": "'world' = objective/external facts. 'assistant' = first-person actions, experiences, or observations by the speaker.",
+            "enum": [
+              "world",
+              "assistant"
+            ],
+            "title": "Fact Type",
+            "type": "string"
+          },
+          "entities": {
+            "description": "People, places, concepts - plain strings, e.g. [\"Alice\", \"Kubernetes\"]",
+            "items": {
+              "type": "string"
+            },
+            "title": "Entities",
+            "type": "array"
+          }
+        },
+        "required": [
+          "when",
+          "where",
+          "who",
+          "fact_type"
+        ],
+        "title": "VerbatimExtractedFact",
+        "type": "object"
+      }
+    },
+    "description": "Response for verbatim extraction mode (one entry per chunk, no fact text).",
+    "properties": {
+      "facts": {
+        "description": "List of metadata entries (one per chunk)",
+        "items": {
+          "$ref": "#/$defs/VerbatimExtractedFact"
+        },
+        "title": "Facts",
+        "type": "array"
+      }
+    },
+    "required": [
+      "facts"
+    ],
+    "title": "VerbatimFactExtractionResponse",
+    "type": "object"
+  }
+}

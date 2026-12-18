@@ -167,6 +167,12 @@ caller re-plans (bounded retries). This replaces Python's bespoke rechecks
 (`_chunks_moved_since_plan`, `ConcurrentAppendConflict`, `_sources_changed_since_read`,
 `bulk_reassert_entities`) and link lock-ordering. Reads never take the lock.
 
+Retain plans use the document's content hash and update timestamp. Independent
+fact deletions and chunk replacements advance that timestamp under the same
+bank lock so concurrent retain cannot commit stale retained identities
+(D-066). Fact insertion can prepare IDs and shared per-item payload projections
+outside the lock, then bind resolved entity IDs within the write transaction.
+
 Group A1 — banks & config
 ```rust
 trait BankRepo {

@@ -151,11 +151,14 @@ config_fields! {
         bank_info_cache_ttl_seconds: f64 = 5.0, "BANK_INFO_CACHE_TTL_SECONDS", "Seconds to reuse bank configuration for engine reads. Set zero to disable caching (D-040).";
         bank_info_cache_max_entries: i64 = 2048, "BANK_INFO_CACHE_MAX_ENTRIES", "Maximum number of bank config rows cached in this process.";
         bank_stats_cache_ttl_seconds: f64 = 60.0, "BANK_STATS_CACHE_TTL_SECONDS", "Time-to-live (seconds) for the `get_bank_stats` result cache. `0` disables caching, so every call runs the query.";
+        retain_llm_max_retries: i64 = 3, "RETAIN_LLM_MAX_RETRIES", "Retries for fact extraction after an invalid model response.";
+        retain_llm_max_concurrent: i64 = 32, "RETAIN_LLM_MAX_CONCURRENT", "Maximum concurrent retain extraction requests.";
+        retain_batch_tokens: i64 = 10_000, "RETAIN_BATCH_TOKENS", "Target source-token limit for an extraction part. Queued documents remain intact; oversized chunks use extraction retry splitting.";
         retain_max_completion_tokens: i64 = 64_000, "RETAIN_MAX_COMPLETION_TOKENS", "Max completion tokens for fact extraction LLM calls.";
         retain_chunk_context_tokens: i64 = 0, "RETAIN_CHUNK_CONTEXT_TOKENS", "Tokens of the neighbouring chunks — the end of the chunk before and the start of the chunk after — shown to fact extraction as read-only context.";
         retain_extract_causal_links: bool = true, "RETAIN_EXTRACT_CAUSAL_LINKS", "Extract causal relationships between facts.";
         retain_optional_fact_dimensions: bool = false, "RETAIN_OPTIONAL_FACT_DIMENSIONS", "Retain optional fact dimensions.";
-        retain_memory_budget_mb: i64 = 128, "RETAIN_MEMORY_BUDGET_MB", "Megabytes of extracted-but-unwritten state one retain operation may hold. `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` bounds how many chunks are in flight, but not what they weigh — a chunk carries however many facts the extractor found in it — so this is the ceiling to size a worker against: peak per retain is roughly this figure whatever the document.";
+        retain_memory_budget_mb: i64 = 128, "RETAIN_MEMORY_BUDGET_MB", "Estimated megabytes of response parsing, buffered facts, encoded payloads, embedding workspace and graph data allowed per retain part. Shared item fields are charged once per part. Streaming has at most two prepared parts in flight, with bounded provider concurrency.";
         enable_sessions: bool = false, "ENABLE_SESSIONS", "Live sessions on or off (not launched yet).";
         enable_observation_history: bool = true, "ENABLE_OBSERVATION_HISTORY", "Track history of changes to each observation (previous text/tags/dates + timestamp), stored one row per change in the `observation_history` table.";
         observation_history_max_entries: i64 = 50, "OBSERVATION_HISTORY_MAX_ENTRIES", "Max history rows kept per observation.";
@@ -252,7 +255,7 @@ config_fields! {
         retain_strategies: Option<RetainStrategies> = None, "RETAIN_STRATEGIES", "JSON object of named retain configuration overrides.";
         retain_chunk_batch_size: i64 = 100, "RETAIN_CHUNK_BATCH_SIZE", "Max chunks per streaming batch when retain ingests long documents.";
         retain_max_attachments_per_chunk: i64 = 8, "RETAIN_MAX_ATTACHMENTS_PER_CHUNK", "Max attachments in one extraction chunk. `HINDSIGHT_API_RETAIN_CHUNK_SIZE` budgets text only — a placeholder costs the ~22 characters it occupies and nothing more — so this is what bounds attachments, matching a provider's per-request limit.";
-        store_document_text: bool = true, "STORE_DOCUMENT_TEXT", "Persist the raw source text alongside extracted memories.";
+        store_document_text: bool = true, "STORE_DOCUMENT_TEXT", "Persist raw document and chunk text alongside extracted memories. When disabled, retain chunk hashes for delta comparison.";
         default_timezone: String = "UTC".into(), "DEFAULT_TIMEZONE", "IANA zone (e.g. `Europe/Rome`) a retain time with no UTC offset is read in: a `timestamp` sent without one, the current time when none is sent, and a clock time the LLM copies from the content.";
         enable_observations: bool = true, "ENABLE_OBSERVATIONS", "Enable observation consolidation.";
         enable_auto_consolidation: bool = true, "ENABLE_AUTO_CONSOLIDATION", "Automatically trigger consolidation after retain, delete, and update operations.";

@@ -1,3 +1,5 @@
+use std::{borrow::Cow, collections::HashMap};
+
 use hs_core::{
     Error, Result,
     types::{EntityId, FactType, JsonObject, LinkType, MemoryId, MemoryUnit},
@@ -66,6 +68,152 @@ impl NewUnit {
     }
 }
 
+/// Borrowed fact payload for batch insertion. Per-item metadata, context, and
+/// scopes can be shared by every extracted fact without cloning them.
+#[derive(Serialize)]
+pub struct FactWrite<'a> {
+    pub document_id: Option<&'a str>,
+    pub text: &'a str,
+    #[serde(skip)]
+    pub embedding: Option<&'a Vector>,
+    pub context: Option<&'a str>,
+    pub event_date: Option<Timestamp>,
+    pub occurred_start: Option<Timestamp>,
+    pub occurred_end: Option<Timestamp>,
+    pub mentioned_at: Option<Timestamp>,
+    pub fact_type: FactType,
+    pub metadata: &'a JsonObject,
+    pub chunk_id: Option<&'a str>,
+    pub tags: Cow<'a, [String]>,
+    pub text_signals: Option<Cow<'a, str>>,
+    pub source_memory_ids: &'a [MemoryId],
+    pub observation_scopes: Option<&'a Value>,
+    pub attachment_ids: &'a [String],
+    #[serde(skip)]
+    pub entity_ids: &'a [EntityId],
+}
+
+impl<'a> From<&'a NewUnit> for FactWrite<'a> {
+    fn from(unit: &'a NewUnit) -> Self {
+        Self {
+            document_id: unit.document_id.as_deref(),
+            text: &unit.text,
+            embedding: unit.embedding.as_ref(),
+            context: unit.context.as_deref(),
+            event_date: unit.event_date,
+            occurred_start: unit.occurred_start,
+            occurred_end: unit.occurred_end,
+            mentioned_at: unit.mentioned_at,
+            fact_type: unit.fact_type,
+            metadata: &unit.metadata,
+            chunk_id: unit.chunk_id.as_deref(),
+            tags: Cow::Borrowed(&unit.tags),
+            text_signals: unit.text_signals.as_deref().map(Cow::Borrowed),
+            source_memory_ids: &unit.source_memory_ids,
+            observation_scopes: unit.observation_scopes.as_ref(),
+            attachment_ids: &unit.attachment_ids,
+            entity_ids: &unit.entity_ids,
+        }
+    }
+}
+
+// The shared fields are immutable for the lifetime of the batch. Identity
+// keys only deduplicate fields borrowing the same data, avoiding large hashes.
+#[derive(Clone, Copy, Serialize)]
+struct SharedFactFields<'a> {
+    document_id: Option<&'a str>,
+    context: Option<&'a str>,
+    metadata: &'a JsonObject,
+    observation_scopes: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct FactPayload<'a> {
+    shared_index: usize,
+    text: &'a str,
+    event_date: Option<Timestamp>,
+    occurred_start: Option<Timestamp>,
+    occurred_end: Option<Timestamp>,
+    mentioned_at: Option<Timestamp>,
+    fact_type: FactType,
+    chunk_id: Option<&'a str>,
+    tags: &'a [String],
+    text_signals: Option<&'a str>,
+    source_memory_ids: &'a [MemoryId],
+    attachment_ids: &'a [String],
+}
+
+/// Prepared fact identities and wire projections, borrowing their source rows.
+/// Shared item metadata, context and scopes are encoded once per shared identity.
+pub struct FactBatch<'a> {
+    ids: Vec<MemoryId>,
+    embeddings: Vec<Option<&'a Vector>>,
+    shared: Vec<Json<SharedFactFields<'a>>>,
+    payloads: Vec<Json<FactPayload<'a>>>,
+    affected: Vec<FactType>,
+}
+
+impl<'a> FactBatch<'a> {
+    /// Allocate identities and prepare projections before acquiring a bank lock.
+    #[must_use]
+    pub fn new(facts: &'a [FactWrite<'a>]) -> Self {
+        let mut shared = Vec::new();
+        let mut positions = HashMap::new();
+        let mut payloads = Vec::with_capacity(facts.len());
+        for fact in facts {
+            let key = (
+                fact.document_id.map(std::ptr::from_ref),
+                fact.context.map(std::ptr::from_ref),
+                std::ptr::from_ref(fact.metadata),
+                fact.observation_scopes.map(std::ptr::from_ref),
+            );
+            let shared_index = *positions.entry(key).or_insert_with(|| {
+                shared.push(Json(SharedFactFields {
+                    document_id: fact.document_id,
+                    context: fact.context,
+                    metadata: fact.metadata,
+                    observation_scopes: fact.observation_scopes,
+                }));
+                shared.len()
+            });
+            payloads.push(Json(FactPayload {
+                shared_index,
+                text: fact.text,
+                event_date: fact.event_date,
+                occurred_start: fact.occurred_start,
+                occurred_end: fact.occurred_end,
+                mentioned_at: fact.mentioned_at,
+                fact_type: fact.fact_type,
+                chunk_id: fact.chunk_id,
+                tags: &fact.tags,
+                text_signals: fact.text_signals.as_deref(),
+                source_memory_ids: fact.source_memory_ids,
+                attachment_ids: fact.attachment_ids,
+            }));
+        }
+        Self {
+            ids: facts.iter().map(|_| Uuid::new_v4()).collect(),
+            embeddings: facts.iter().map(|fact| fact.embedding).collect(),
+            shared,
+            payloads,
+            affected: FACT_TYPES
+                .into_iter()
+                .filter(|kind| {
+                    facts
+                        .iter()
+                        .any(|fact| fact.fact_type == *kind && fact.embedding.is_some())
+                })
+                .collect(),
+        }
+    }
+
+    /// Fact identities, in insertion order.
+    #[must_use]
+    pub fn ids(&self) -> &[MemoryId] {
+        &self.ids
+    }
+}
+
 /// A graph edge to insert in a bank transaction.
 #[derive(Clone, Debug, Serialize)]
 pub struct NewLink {
@@ -74,6 +222,48 @@ pub struct NewLink {
     pub link_type: LinkType,
     pub entity_id: Option<EntityId>,
     pub weight: f64,
+}
+
+pub(crate) const LINK_ROWS: &str =
+    "unnest($1::uuid[], $2::uuid[], $3::text[], $4::uuid[], $5::float8[])
+    l(from_unit_id,to_unit_id,link_type,entity_id,weight)";
+
+/// Column arrays shared by the strict and retain-specific graph writers.
+pub(crate) struct LinkColumns {
+    pub(crate) from_ids: Vec<MemoryId>,
+    pub(crate) to_ids: Vec<MemoryId>,
+    pub(crate) kinds: Vec<&'static str>,
+    pub(crate) entities: Vec<Option<EntityId>>,
+    pub(crate) weights: Vec<f64>,
+}
+
+impl LinkColumns {
+    pub(crate) fn new(links: &[NewLink]) -> Self {
+        let count = links.len();
+        let mut result = Self {
+            from_ids: Vec::with_capacity(count),
+            to_ids: Vec::with_capacity(count),
+            kinds: Vec::with_capacity(count),
+            entities: Vec::with_capacity(count),
+            weights: Vec::with_capacity(count),
+        };
+        for link in links {
+            result.from_ids.push(link.from_unit_id);
+            result.to_ids.push(link.to_unit_id);
+            result.kinds.push(match link.link_type {
+                LinkType::Temporal => "temporal",
+                LinkType::Semantic => "semantic",
+                LinkType::Entity => "entity",
+                LinkType::Causes => "causes",
+                LinkType::CausedBy => "caused_by",
+                LinkType::Enables => "enables",
+                LinkType::Prevents => "prevents",
+            });
+            result.entities.push(link.entity_id);
+            result.weights.push(link.weight);
+        }
+        result
+    }
 }
 
 /// Memory list filters and pagination.
@@ -129,42 +319,72 @@ impl PgStore {
         bank: &str,
         facts: &[NewUnit],
     ) -> Result<Vec<MemoryId>> {
-        if facts.is_empty() {
-            return Ok(Vec::new());
+        let rows: Vec<_> = facts.iter().map(FactWrite::from).collect();
+        self.insert_fact_rows(tx, s, bank, &rows).await
+    }
+
+    /// Insert borrowed facts through the same validated batch path.
+    ///
+    /// # Errors
+    /// Propagates invalid references and database errors.
+    pub async fn insert_fact_rows(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        facts: &[FactWrite<'_>],
+    ) -> Result<Vec<MemoryId>> {
+        let batch = FactBatch::new(facts);
+        let entity_ids: Vec<_> = facts.iter().map(|fact| fact.entity_ids).collect();
+        self.insert_prepared_fact_batch(tx, s, bank, &batch, &entity_ids)
+            .await?;
+        Ok(batch.ids)
+    }
+
+    /// Insert a prepared batch after entity identities have been resolved.
+    ///
+    /// # Errors
+    /// Rejects misaligned entity lists and invalid references, or propagates database errors.
+    pub async fn insert_prepared_fact_batch(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        batch: &FactBatch<'_>,
+        entities: &[&[EntityId]],
+    ) -> Result<()> {
+        if entities.len() != batch.ids.len() {
+            return Err(Error::BadRequest(
+                "Fact and entity lists must have the same length".into(),
+            ));
         }
-        let ids: Vec<_> = facts.iter().map(|_| Uuid::new_v4()).collect();
-        let embeddings: Vec<_> = facts.iter().map(|unit| unit.embedding.as_ref()).collect();
-        let payloads: Vec<_> = facts.iter().map(Json).collect();
-        let (unit_ids, entity_ids): (Vec<_>, Vec<_>) = ids
+        if batch.ids.is_empty() {
+            return Ok(());
+        }
+        let (unit_ids, entity_ids): (Vec<_>, Vec<_>) = batch
+            .ids
             .iter()
-            .zip(facts)
-            .flat_map(|(&id, fact)| fact.entity_ids.iter().map(move |entity| (id, *entity)))
+            .zip(entities)
+            .flat_map(|(&id, entities)| entities.iter().map(move |entity| (id, *entity)))
             .unzip();
         let problem: Option<String> = sqlx::query_scalar(&insert_facts_sql(s))
             .bind(bank)
-            .bind(&ids)
-            .bind(embeddings)
-            .bind(payloads)
+            .bind(&batch.ids)
+            .bind(&batch.embeddings)
+            .bind(&batch.payloads)
             .bind(&self.text_search_language)
             .bind(unit_ids)
             .bind(entity_ids)
+            .bind(&batch.shared)
             .fetch_one(&mut **tx)
             .await
             .map_err(db)?;
         if let Some(problem) = problem {
             return Err(Error::BadRequest(problem));
         }
-        let affected: Vec<_> = FACT_TYPES
-            .into_iter()
-            .filter(|fact| {
-                facts
-                    .iter()
-                    .any(|unit| unit.fact_type == *fact && unit.embedding.is_some())
-            })
-            .collect();
-        self.enqueue_vector_indexes_in(tx, s, bank, &affected)
+        self.enqueue_vector_indexes_in(tx, s, bank, &batch.affected)
             .await?;
-        Ok(ids)
+        Ok(())
     }
 
     /// Insert graph links whose units and optional entity belong to the same bank.
@@ -189,10 +409,11 @@ impl PgStore {
         let units = s.qualify("memory_units");
         let entities = s.qualify("entities");
         let table = s.qualify("memory_links");
+        let columns = LinkColumns::new(links);
         let valid: bool = sqlx::query_scalar(&format!(
             "WITH candidates AS (
                SELECT l.*, b.bank_id, e.id AS matched_entity
-               FROM jsonb_to_recordset($1) l(from_unit_id uuid, to_unit_id uuid, link_type text, entity_id uuid, weight float8)
+               FROM {LINK_ROWS}
                LEFT JOIN {units} a ON a.id = l.from_unit_id
                LEFT JOIN {units} b ON b.id = l.to_unit_id AND b.bank_id = a.bank_id
                LEFT JOIN {entities} e ON e.id = l.entity_id AND e.bank_id = b.bank_id
@@ -206,7 +427,15 @@ impl PgStore {
                ON CONFLICT DO NOTHING
              )
              SELECT valid FROM validation",
-        )).bind(Json(links)).fetch_one(&mut **tx).await.map_err(db)?;
+        ))
+        .bind(columns.from_ids)
+        .bind(columns.to_ids)
+        .bind(columns.kinds)
+        .bind(columns.entities)
+        .bind(columns.weights)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
         if !valid {
             return Err(Error::BadRequest(
                 "Link endpoints must belong to the same bank".into(),
@@ -323,9 +552,17 @@ impl PgStore {
             return Ok(DeleteOutcome::default());
         }
         self.with_bank_commit(s, bank, async |tx| {
+            // D-066: a fact deletion invalidates concurrent document retain plans.
             let deleted = sqlx::query_scalar(&format!(
-                "DELETE FROM {} WHERE bank_id = $1 AND id = ANY($2) RETURNING id",
-                s.qualify("memory_units")
+                "WITH deleted AS (
+                   DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2) RETURNING id,document_id
+                 ), moved AS (
+                   UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1
+                   AND id IN (SELECT DISTINCT document_id FROM deleted)
+                 )
+                 SELECT id FROM deleted",
+                s.qualify("memory_units"),
+                s.qualify("documents")
             ))
             .bind(bank)
             .bind(ids)
@@ -424,13 +661,18 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
     // Both inserts depend on validation. The application may handle a rejected
     // batch inside a transaction and still commit other, independent writes.
     format!(
-        "WITH records AS MATERIALIZED (
-           SELECT u.id, u.embedding, r.*
+        "WITH shared AS MATERIALIZED (
+           SELECT i.position, f.* FROM unnest($8::jsonb[]) WITH ORDINALITY i(payload,position)
+           CROSS JOIN LATERAL jsonb_to_record(i.payload) f(document_id text, context text,
+             metadata jsonb, observation_scopes jsonb)
+         ), records AS MATERIALIZED (
+           SELECT u.id, u.embedding, r.*, f.document_id, f.context, f.metadata, f.observation_scopes
            FROM unnest($2::uuid[], $3::public.vector[], $4::jsonb[]) u(id, embedding, payload)
-           CROSS JOIN LATERAL jsonb_to_record(u.payload) r(document_id text, text text, context text,
+           CROSS JOIN LATERAL jsonb_to_record(u.payload) r(shared_index bigint, text text,
              event_date timestamptz, occurred_start timestamptz, occurred_end timestamptz, mentioned_at timestamptz,
-             fact_type text, metadata jsonb, chunk_id text, tags varchar[], source_memory_ids uuid[],
-             observation_scopes jsonb, text_signals text, attachment_ids text[])
+             fact_type text, chunk_id text, tags varchar[], source_memory_ids uuid[],
+             text_signals text, attachment_ids text[])
+           JOIN shared f ON f.position=r.shared_index
          ), links AS (
            SELECT * FROM unnest($6::uuid[], $7::uuid[]) AS link(unit_id, entity_id)
          ), validation AS (
@@ -580,4 +822,41 @@ pub(crate) fn decode_unit(row: &PgRow) -> Result<MemoryUnit> {
         consolidation_outage_failures: row.try_get("consolidation_outage_failures").map_err(db)?,
         consolidation_outage_at: optional_moment(row, "consolidation_outage_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fact_batch_serializes_shared_fields_once_and_keeps_distinct_items() {
+        let mut unit = NewUnit::new("fact".into(), FactType::World);
+        unit.metadata
+            .insert("blob".into(), Value::String("x".repeat(24_000)));
+        unit.context = Some("same context".into());
+        let mut rows = (0..1000)
+            .map(|_| FactWrite::from(&unit))
+            .collect::<Vec<_>>();
+        rows[999].context = Some("different context");
+        let batch = FactBatch::new(&rows);
+        assert_eq!(batch.shared.len(), 2);
+        assert_eq!(batch.payloads[0].0.shared_index, 1);
+        assert_eq!(batch.payloads[998].0.shared_index, 1);
+        assert_eq!(batch.payloads[999].0.shared_index, 2);
+        let shared = serde_json::to_vec(&batch.shared).unwrap();
+        let payloads = serde_json::to_vec(&batch.payloads).unwrap();
+        assert!(shared.len() < 49_000);
+        assert!(payloads.len() < 400_000);
+        let payload = serde_json::to_value(&batch.payloads[0]).unwrap();
+        assert!(payload.get("metadata").is_none());
+        assert!(payload.get("context").is_none());
+        assert_eq!(
+            batch
+                .ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            1000
+        );
+    }
 }

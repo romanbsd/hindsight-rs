@@ -1,6 +1,9 @@
 //! Hindsight memory engine.
 
 pub mod prompts;
+pub mod retain;
+
+pub use retain::MemoryEngine;
 
 #[cfg(test)]
 mod tests {

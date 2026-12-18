@@ -2,6 +2,8 @@ use hs_core::{
     Error, Result,
     types::{Chunk, Document, MemoryId},
 };
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, QueryBuilder, Row, postgres::PgRow, types::Json};
 use std::collections::{BTreeMap, HashSet};
 
@@ -16,6 +18,40 @@ use crate::{
 pub struct DocumentListFilter {
     pub tags: TagFilter,
     pub id_prefix: Option<String>,
+}
+
+/// Lightweight version used to guard retain commits and recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentVersion {
+    pub content_hash: Option<String>,
+    pub updated_at: Timestamp,
+}
+
+impl From<&Document> for DocumentVersion {
+    fn from(doc: &Document) -> Self {
+        Self {
+            content_hash: doc.content_hash.clone(),
+            updated_at: doc.updated_at,
+        }
+    }
+}
+
+/// Stored chunk metadata. Source text is fetched only for append's tail.
+#[derive(sqlx::FromRow)]
+pub struct RetainChunk {
+    pub id: String,
+    pub index: i32,
+    pub hash: Option<String>,
+    pub has_text: bool,
+    pub text: Option<String>,
+}
+
+/// Borrowed chunk data to write, scoped by the enclosing document.
+pub struct ChunkWrite<'a> {
+    pub id: &'a str,
+    pub index: i32,
+    pub hash: Option<&'a str>,
+    pub text: &'a str,
 }
 
 impl PgStore {
@@ -68,8 +104,30 @@ impl PgStore {
         s: &Schema<'_>,
         doc: &Document,
     ) -> Result<Document> {
+        decode_document(&Self::write_document_in(tx, s, doc, "*").await?)
+    }
+
+    /// Write only once per retain plan and return its small version.
+    ///
+    /// # Errors
+    /// Propagates PostgreSQL errors.
+    pub async fn upsert_retain_document_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        doc: &Document,
+    ) -> Result<DocumentVersion> {
+        let row = Self::write_document_in(tx, s, doc, "content_hash, updated_at").await?;
+        decode_version(&row)
+    }
+
+    async fn write_document_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        doc: &Document,
+        projection: &str,
+    ) -> Result<PgRow> {
         let table = s.qualify("documents");
-        let row = sqlx::query(&format!(
+        sqlx::query(&format!(
             "INSERT INTO {table}
              (id, bank_id, original_text, content_hash, retain_params, tags,
               file_storage_key, file_original_name, file_content_type)
@@ -79,14 +137,80 @@ impl PgStore {
               retain_params=EXCLUDED.retain_params, tags=EXCLUDED.tags,
               file_storage_key=EXCLUDED.file_storage_key, file_original_name=EXCLUDED.file_original_name,
               file_content_type=EXCLUDED.file_content_type, updated_at=clock_timestamp()
-             RETURNING *", s.qualify("banks"),
+             RETURNING {projection}", s.qualify("banks"),
         ))
         .bind(&doc.id).bind(&doc.bank_id).bind(&doc.original_text).bind(&doc.content_hash)
         .bind(doc.retain_params.as_ref().map(Json)).bind(&doc.tags)
         .bind(&doc.file_storage_key).bind(&doc.file_original_name).bind(&doc.file_content_type)
         .fetch_optional(&mut **tx).await.map_err(db)?
-        .ok_or_else(|| Error::NotFound("Bank does not exist".into()))?;
-        decode_document(&row)
+        .ok_or_else(|| Error::NotFound("Bank does not exist".into()))
+    }
+
+    /// Advance the locked document version without rewriting its body.
+    ///
+    /// # Errors
+    /// Propagates database errors or a missing document.
+    pub async fn touch_retain_document_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+    ) -> Result<DocumentVersion> {
+        let row = sqlx::query(&format!(
+            "UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2 RETURNING content_hash,updated_at",
+            s.qualify("documents")
+        )).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+        decode_version(&row)
+    }
+
+    /// Fetch planning metadata and the source body only when appending.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn get_retain_document(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        load_text: bool,
+    ) -> Result<Option<(Document, bool)>> {
+        let row = sqlx::query(&format!(
+            "SELECT id,bank_id,content_hash,created_at,updated_at,retain_params,tags,
+             file_storage_key,file_original_name,file_content_type,
+             CASE WHEN $3 THEN original_text END AS original_text,
+             original_text IS NOT NULL AS has_text
+             FROM {} WHERE bank_id=$1 AND id=$2",
+            s.qualify("documents")
+        ))
+        .bind(bank)
+        .bind(id)
+        .bind(load_text)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref()
+            .map(|row| Ok((decode_document(row)?, row.try_get("has_text").map_err(db)?)))
+            .transpose()
+    }
+
+    /// Fetch chunk identities and hashes, including at most two tail texts for append.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn get_retain_chunks(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        document: &str,
+        load_tail: bool,
+    ) -> Result<Vec<RetainChunk>> {
+        sqlx::query_as(&format!(
+            "SELECT chunk_id AS id,chunk_index AS index,content_hash AS hash,
+             octet_length(chunk_text)>0 AS has_text,
+             CASE WHEN $3 AND chunk_index >= max(chunk_index) OVER () - 1 THEN chunk_text END AS text
+             FROM {} WHERE bank_id=$1 AND document_id=$2 ORDER BY chunk_index",
+            s.qualify("chunks")
+        )).bind(bank).bind(document).bind(load_tail).fetch_all(&self.pool).await.map_err(db)
     }
 
     /// Read a document in its bank.
@@ -271,13 +395,100 @@ impl PgStore {
         document: &str,
         chunks: &[Chunk],
     ) -> Result<()> {
+        if chunks
+            .iter()
+            .any(|chunk| chunk.bank_id != bank || chunk.document_id != document)
+        {
+            return Err(Error::BadRequest("Invalid document chunk scope".into()));
+        }
+        let writes: Vec<_> = chunks
+            .iter()
+            .map(|chunk| ChunkWrite {
+                id: &chunk.chunk_id,
+                index: chunk.chunk_index,
+                hash: chunk.content_hash.as_deref(),
+                text: &chunk.chunk_text,
+            })
+            .collect();
+        Self::upsert_retain_chunks_in(tx, s, bank, document, &writes).await?;
+        let ids: Vec<_> = writes.iter().map(|chunk| chunk.id).collect();
+        Self::prune_retain_chunks_in(tx, s, bank, document, &ids).await?;
+        // D-066: independent chunk mutations invalidate concurrent retain plans.
+        sqlx::query(&format!(
+            "UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2",
+            s.qualify("documents"),
+        ))
+        .bind(bank)
+        .bind(document)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// Remove obsolete chunks while retaining the planned identities.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn prune_retain_chunks_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        document: &str,
+        ids: &[&str],
+    ) -> Result<()> {
+        let table = s.qualify("chunks");
+        sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1 AND document_id = $2 AND NOT(chunk_id = ANY($3))"))
+            .bind(bank).bind(document).bind(ids).execute(&mut **tx).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Delete only the obsolete chunk identities from a validated retain plan.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn remove_retain_chunks_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        document: &str,
+        ids: &[String],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE bank_id=$1 AND document_id=$2 AND chunk_id=ANY($3)",
+            s.qualify("chunks"),
+        ))
+        .bind(bank)
+        .bind(document)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// Upsert changed chunks without rewriting unchanged source text.
+    ///
+    /// # Errors
+    /// Propagates invalid chunk identities and database errors.
+    pub async fn upsert_retain_chunks_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        document: &str,
+        chunks: &[ChunkWrite<'_>],
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
         let mut indices = HashSet::with_capacity(chunks.len());
         for chunk in chunks {
-            if chunk.bank_id != bank
-                || chunk.document_id != document
-                || chunk.chunk_index < 0
-                || chunk.chunk_id != format!("{bank}_{document}_{}", chunk.chunk_index)
-                || !indices.insert(chunk.chunk_index)
+            if chunk.index < 0
+                || chunk.id != format!("{bank}_{document}_{}", chunk.index)
+                || !indices.insert(chunk.index)
             {
                 return Err(Error::BadRequest(
                     "Invalid or duplicate document chunk".into(),
@@ -285,16 +496,10 @@ impl PgStore {
             }
         }
         let table = s.qualify("chunks");
-        let ids: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_id.as_str()).collect();
-        let positions: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_index).collect();
-        let texts: Vec<_> = chunks
-            .iter()
-            .map(|chunk| chunk.chunk_text.as_str())
-            .collect();
-        let hashes: Vec<_> = chunks
-            .iter()
-            .map(|chunk| chunk.content_hash.as_deref())
-            .collect();
+        let ids: Vec<_> = chunks.iter().map(|chunk| chunk.id).collect();
+        let positions: Vec<_> = chunks.iter().map(|chunk| chunk.index).collect();
+        let texts: Vec<_> = chunks.iter().map(|chunk| chunk.text).collect();
+        let hashes: Vec<_> = chunks.iter().map(|chunk| chunk.hash).collect();
         let updated = sqlx::query(&format!(
             "INSERT INTO {table} AS current (bank_id, document_id, chunk_id, chunk_index, chunk_text, content_hash)
              SELECT $1, $2, id, position, text, hash FROM unnest($3::text[], $4::int[], $5::text[], $6::text[]) u(id,position,text,hash)
@@ -307,8 +512,6 @@ impl PgStore {
                 "Chunk identity collides with a different document".into(),
             ));
         }
-        sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1 AND document_id = $2 AND NOT(chunk_id = ANY($3))"))
-            .bind(bank).bind(document).bind(&ids).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
 
@@ -355,6 +558,13 @@ pub(crate) async fn get_document_in(
     .as_ref()
     .map(decode_document)
     .transpose()
+}
+
+pub(crate) fn decode_version(row: &PgRow) -> Result<DocumentVersion> {
+    Ok(DocumentVersion {
+        content_hash: row.try_get("content_hash").map_err(db)?,
+        updated_at: moment(row, "updated_at")?,
+    })
 }
 
 fn decode_document(row: &PgRow) -> Result<Document> {

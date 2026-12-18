@@ -62,7 +62,7 @@ commit outputs under `crates/*/tests/golden/`:
 
 | Script | Produces | Used by |
 |---|---|---|
-| `chunks.py` | `chunk_text` output for fixture inputs | doc 05 §3 |
+| `retain.py` | Exact Python `chunk_text` output and retained fact JSON Schema variants | doc 05 §3–4 |
 | `schemas.py` | `model_json_schema()` for every LLM response model + schema names | doc 03 §4 |
 | `prompts.py` | rendered prompts for fixed inputs (retain user/system, consolidation, reflect system, delta refresh) | docs 05, 07, 08, 09 |
 | `date_windows.py` | Replay the vendored query × anchor corpus through text2date 0.1.3 | doc 04 §4 |
@@ -86,7 +86,8 @@ open its test files (`tests/test_<module>*.py`), port the **table-driven pure-lo
 Run Rust checks with the workspace-pinned Rust 1.100.1 toolchain.
 
 1. `cargo fmt`, `clippy -D warnings`, and `cargo test --workspace`. The PostgreSQL 18
-   storage job also runs `cargo test -p hs-store --test storage -- --ignored`.
+   storage job also runs `cargo test -p hs-store --test storage -- --ignored` and
+   `cargo test -p hs-engine --test retain -- --ignored`.
 2. OpenAPI diff (doc 11).
 3. Baseline schema diff (doc 02 §8).
 4. System tests (enabled allowlist) against the release binary.

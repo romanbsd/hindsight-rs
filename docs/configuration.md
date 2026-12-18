@@ -158,11 +158,14 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_BANK_INFO_CACHE_TTL_SECONDS` | `bank_info_cache_ttl_seconds` | `f64` | `5.0` | Seconds to reuse bank configuration for engine reads. Set zero to disable caching (D-040). |
 | `HINDSIGHT_API_BANK_INFO_CACHE_MAX_ENTRIES` | `bank_info_cache_max_entries` | `i64` | `2048` | Maximum number of bank config rows cached in this process. |
 | `HINDSIGHT_API_BANK_STATS_CACHE_TTL_SECONDS` | `bank_stats_cache_ttl_seconds` | `f64` | `60.0` | Time-to-live (seconds) for the `get_bank_stats` result cache. `0` disables caching, so every call runs the query. |
+| `HINDSIGHT_API_RETAIN_LLM_MAX_RETRIES` | `retain_llm_max_retries` | `i64` | `3` | Retries for fact extraction after an invalid model response. |
+| `HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT` | `retain_llm_max_concurrent` | `i64` | `32` | Maximum concurrent retain extraction requests. |
+| `HINDSIGHT_API_RETAIN_BATCH_TOKENS` | `retain_batch_tokens` | `i64` | `10000` | Target source-token limit for an extraction part. Queued documents remain intact; oversized chunks use extraction retry splitting. |
 | `HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS` | `retain_max_completion_tokens` | `i64` | `64000` | Max completion tokens for fact extraction LLM calls. |
 | `HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS` | `retain_chunk_context_tokens` | `i64` | `0` | Tokens of the neighbouring chunks — the end of the chunk before and the start of the chunk after — shown to fact extraction as read-only context. |
 | `HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS` | `retain_extract_causal_links` | `bool` | `true` | Extract causal relationships between facts. |
 | `HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS` | `retain_optional_fact_dimensions` | `bool` | `false` | Retain optional fact dimensions. |
-| `HINDSIGHT_API_RETAIN_MEMORY_BUDGET_MB` | `retain_memory_budget_mb` | `i64` | `128` | Megabytes of extracted-but-unwritten state one retain operation may hold. `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` bounds how many chunks are in flight, but not what they weigh — a chunk carries however many facts the extractor found in it — so this is the ceiling to size a worker against: peak per retain is roughly this figure whatever the document. |
+| `HINDSIGHT_API_RETAIN_MEMORY_BUDGET_MB` | `retain_memory_budget_mb` | `i64` | `128` | Estimated megabytes of response parsing, buffered facts, encoded payloads, embedding workspace and graph data allowed per retain part. Shared item fields are charged once per part. Streaming has at most two prepared parts in flight, with bounded provider concurrency. |
 | `HINDSIGHT_API_ENABLE_SESSIONS` | `enable_sessions` | `bool` | `false` | Live sessions on or off (not launched yet). |
 | `HINDSIGHT_API_ENABLE_OBSERVATION_HISTORY` | `enable_observation_history` | `bool` | `true` | Track history of changes to each observation (previous text/tags/dates + timestamp), stored one row per change in the `observation_history` table. |
 | `HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENTRIES` | `observation_history_max_entries` | `i64` | `50` | Max history rows kept per observation. |
@@ -262,7 +265,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RETAIN_STRATEGIES` | `retain_strategies` | `Option<RetainStrategies>` | Unset | JSON object of named retain configuration overrides. |
 | `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` | `retain_chunk_batch_size` | `i64` | `100` | Max chunks per streaming batch when retain ingests long documents. |
 | `HINDSIGHT_API_RETAIN_MAX_ATTACHMENTS_PER_CHUNK` | `retain_max_attachments_per_chunk` | `i64` | `8` | Max attachments in one extraction chunk. `HINDSIGHT_API_RETAIN_CHUNK_SIZE` budgets text only — a placeholder costs the ~22 characters it occupies and nothing more — so this is what bounds attachments, matching a provider's per-request limit. |
-| `HINDSIGHT_API_STORE_DOCUMENT_TEXT` | `store_document_text` | `bool` | `true` | Persist the raw source text alongside extracted memories. |
+| `HINDSIGHT_API_STORE_DOCUMENT_TEXT` | `store_document_text` | `bool` | `true` | Persist raw document and chunk text alongside extracted memories. When disabled, retain chunk hashes for delta comparison. |
 | `HINDSIGHT_API_DEFAULT_TIMEZONE` | `default_timezone` | `String` | `"UTC"` | IANA zone (e.g. `Europe/Rome`) a retain time with no UTC offset is read in: a `timestamp` sent without one, the current time when none is sent, and a clock time the LLM copies from the content. |
 | `HINDSIGHT_API_ENABLE_OBSERVATIONS` | `enable_observations` | `bool` | `true` | Enable observation consolidation. |
 | `HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION` | `enable_auto_consolidation` | `bool` | `true` | Automatically trigger consolidation after retain, delete, and update operations. |

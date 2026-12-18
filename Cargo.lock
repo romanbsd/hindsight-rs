@@ -1654,7 +1654,24 @@ dependencies = [
 name = "hs-engine"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
  "hs-core",
+ "hs-models",
+ "hs-store",
+ "jiff 1.1.1",
+ "ndarray",
+ "rig-core",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

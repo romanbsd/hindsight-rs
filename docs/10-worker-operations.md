@@ -16,7 +16,20 @@ Python references: `worker/poller.py` (`WorkerPoller`, `claim_batch` L623,
 `async_operations` (doc 02) **is** the queue. Enqueue = INSERT with `status='pending'`,
 `operation_type`, `task_payload` jsonb (`{"type": ..., ...}`), optional
 `serialization_key` (ops with the same key run one at a time, FIFO — same document
-retains, per-bank consolidation), `next_retry_at`.
+retains, per-bank consolidation), `next_retry_at`. Enqueue assigns increasing
+`created_at` timestamps within the bank commit lock, including siblings inserted
+in one transaction (D-069).
+
+For retain (D-067), a failed post-commit semantic refresh returns an error from
+`run_queued_retain`. Retry the existing operation, preserving its
+`result_metadata`; the committed document checkpoint includes the saved ANN
+threshold and bypasses extraction preparation. The handler validates that
+the operation still exists in its original bank before processing and returns
+`NotFound` if either was removed. Checkpoint writes are guarded against a
+vanished operation within the fact transaction (D-066, D-069).
+`complete_operation` rejects a retain claim with a nonempty
+`retain_ann_pending` map. A worker receiving that rejection while still owning
+the claim must retry it using the ordinary retry policy.
 
 Operation types and handlers:
 

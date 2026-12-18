@@ -10,4 +10,22 @@ workspace = true
 
 [dependencies]
 hs-core.workspace = true
+hs-models = { path = "../hs-models", default-features = false }
+hs-store.workspace = true
+anyhow.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff.workspace = true
+ndarray = "0.17"
+rig-core.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
+[dev-dependencies]
+async-trait.workspace = true
+sqlx.workspace = true
+wiremock.workspace = true

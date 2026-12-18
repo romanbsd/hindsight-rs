@@ -18,6 +18,16 @@ pub struct EntityCandidate {
     pub similarity: f32,
 }
 
+/// The fields needed to score a retain entity match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainEntityCandidate {
+    pub input: String,
+    pub id: EntityId,
+    pub canonical_name: String,
+    pub last_seen: jiff::Timestamp,
+    pub similarity: f32,
+}
+
 /// Canonical entity data for a retention write.
 #[derive(Clone, Debug)]
 pub struct NewEntity {
@@ -54,6 +64,55 @@ impl PgStore {
         names: &[String],
         minimum: f32,
     ) -> Result<Vec<EntityCandidate>> {
+        self.query_entity_candidates(s, bank, names, minimum, "e.*", |row| {
+            Ok(EntityCandidate {
+                input: row.try_get("input_name").map_err(db)?,
+                similarity: row.try_get("similarity").map_err(db)?,
+                entity: decode_entity(row)?,
+            })
+        })
+        .await
+    }
+
+    /// Find the same trigram candidates with only the retain scoring fields.
+    ///
+    /// # Errors
+    /// Rejects invalid bounds and propagates database errors.
+    pub async fn find_retain_entity_candidates(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        names: &[String],
+        minimum: f32,
+    ) -> Result<Vec<RetainEntityCandidate>> {
+        self.query_entity_candidates(
+            s,
+            bank,
+            names,
+            minimum,
+            "e.id,e.canonical_name,e.last_seen",
+            |row| {
+                Ok(RetainEntityCandidate {
+                    input: row.try_get("input_name").map_err(db)?,
+                    id: row.try_get("id").map_err(db)?,
+                    canonical_name: row.try_get("canonical_name").map_err(db)?,
+                    last_seen: moment(row, "last_seen")?,
+                    similarity: row.try_get("similarity").map_err(db)?,
+                })
+            },
+        )
+        .await
+    }
+
+    async fn query_entity_candidates<T>(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        names: &[String],
+        minimum: f32,
+        projection: &str,
+        decode: impl Fn(&PgRow) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if !(0.0..=1.0).contains(&minimum) {
             return Err(Error::BadRequest(
                 "Trigram similarity must be between 0 and 1".into(),
@@ -74,7 +133,7 @@ impl PgStore {
             let rows = sqlx::query(&format!(
                 "SELECT n.name AS input_name, found.* FROM unnest($1::text[]) WITH ORDINALITY n(name, position)
                  CROSS JOIN LATERAL (
-                   SELECT e.*, public.similarity(lower(e.canonical_name), lower(n.name)) AS similarity
+                   SELECT {projection}, public.similarity(lower(e.canonical_name), lower(n.name)) AS similarity
                    FROM {entities} e WHERE e.bank_id = $2 AND e.entity_kind <> 'label'
                      AND lower(e.canonical_name) OPERATOR(public.%) lower(n.name)
                    ORDER BY similarity DESC, e.id LIMIT $3
@@ -82,11 +141,7 @@ impl PgStore {
             )).bind(batch).bind(bank).bind(self.entity_candidate_limit)
                 .fetch_all(&mut *tx).await.map_err(db)?;
             for row in rows {
-                candidates.push(EntityCandidate {
-                    input: row.try_get("input_name").map_err(db)?,
-                    similarity: row.try_get("similarity").map_err(db)?,
-                    entity: decode_entity(&row)?,
-                });
+                candidates.push(decode(&row)?);
             }
         }
         tx.commit().await.map_err(db)?;
@@ -155,12 +210,31 @@ impl PgStore {
         bank: &str,
         mentions: &[EntityId],
     ) -> Result<u64> {
+        let counts: Vec<_> = mentions.iter().map(|id| (*id, 1)).collect();
+        self.bump_entity_counts(tx, s, bank, &counts).await
+    }
+
+    /// Apply aggregated entity mention counts.
+    ///
+    /// # Errors
+    /// Propagates invalid counts and PostgreSQL errors.
+    pub async fn bump_entity_counts(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        mentions: &[(EntityId, i32)],
+    ) -> Result<u64> {
+        if mentions.iter().any(|(_, count)| *count <= 0) {
+            return Err(Error::BadRequest("Entity counts must be positive".into()));
+        }
+        let (ids, counts): (Vec<_>, Vec<_>) = mentions.iter().copied().unzip();
         let table = s.qualify("entities");
         Ok(sqlx::query(&format!(
-            "UPDATE {table} e SET mention_count = e.mention_count + u.n::int, last_seen = clock_timestamp()
-             FROM (SELECT id, count(*) AS n FROM unnest($2::uuid[]) AS input(id) GROUP BY id) u
-             WHERE e.bank_id=$1 AND e.id=u.id",
-        )).bind(bank).bind(mentions).execute(&mut **tx).await.map_err(db)?.rows_affected())
+            "UPDATE {table} e SET mention_count=e.mention_count+u.n::int,last_seen=clock_timestamp()
+             FROM (SELECT id,sum(count) AS n FROM unnest($2::uuid[],$3::int[]) AS input(id,count) GROUP BY id) u
+             WHERE e.bank_id=$1 AND e.id=u.id"
+        )).bind(bank).bind(ids).bind(counts).execute(&mut **tx).await.map_err(db)?.rows_affected())
     }
 
     /// Record entity co-occurrences, canonicalizing the pair order and combining duplicate pairs.
@@ -175,13 +249,34 @@ impl PgStore {
         bank: &str,
         pairs: &[(EntityId, EntityId)],
     ) -> Result<()> {
-        let (left, right): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+        let counts: Vec<_> = pairs.iter().map(|pair| (*pair, 1)).collect();
+        self.upsert_cooccurrence_counts(tx, s, bank, &counts).await
+    }
+
+    /// Apply aggregated co-occurrence pair counts.
+    ///
+    /// # Errors
+    /// Propagates invalid counts and PostgreSQL errors.
+    pub async fn upsert_cooccurrence_counts(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        pairs: &[((EntityId, EntityId), i32)],
+    ) -> Result<()> {
+        if pairs.iter().any(|(_, count)| *count <= 0) {
+            return Err(Error::BadRequest(
+                "Co-occurrence counts must be positive".into(),
+            ));
+        }
+        let (keys, counts): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+        let (left, right): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
         let table = s.qualify("entity_cooccurrences");
         let entities = s.qualify("entities");
         sqlx::query(&format!(
             "INSERT INTO {table} AS current (entity_id_1, entity_id_2, cooccurrence_count)
-             SELECT least(u.a,u.b), greatest(u.a,u.b), count(*)::int
-             FROM unnest($2::uuid[], $3::uuid[]) u(a,b)
+             SELECT least(u.a,u.b), greatest(u.a,u.b), sum(u.count)::int
+             FROM unnest($2::uuid[], $3::uuid[], $4::int[]) u(a,b,count)
              JOIN {entities} e1 ON e1.id=u.a AND e1.bank_id=$1
              JOIN {entities} e2 ON e2.id=u.b AND e2.bank_id=$1
              WHERE u.a <> u.b GROUP BY least(u.a,u.b), greatest(u.a,u.b)
@@ -192,6 +287,7 @@ impl PgStore {
         .bind(bank)
         .bind(left)
         .bind(right)
+        .bind(counts)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
