@@ -45,7 +45,7 @@ async fn openai_embedding_detects_width_and_splits_batches_in_input_order() {
                 .collect();
             ResponseTemplate::new(200).set_body_json(json!({"data":data}))
         })
-        .expect(5).mount(&server).await;
+        .expect(7).mount(&server).await;
     let embedder = embed::from_config(&config(json!({
         "embeddings_provider": "openai",
         "embeddings_openai_base_url": url,
@@ -75,6 +75,28 @@ async fn openai_embedding_detects_width_and_splits_batches_in_input_order() {
     let query: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
     assert_eq!(query["model"], "query-model");
     assert_eq!(query["input"], json!(["q: query"]));
+    assert_eq!(
+        embedder
+            .embed_queries(&["a".into(), "bb".into(), "ccc".into()])
+            .await
+            .unwrap(),
+        [[4.0, 1.0], [5.0, 1.0], [6.0, 1.0]]
+    );
+    let requests = server.received_requests().await.unwrap();
+    let mut inputs = Vec::new();
+    for request in &requests[5..] {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "query-model");
+        inputs.extend(
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|input| input.as_str().unwrap().to_owned()),
+        );
+    }
+    inputs.sort_unstable();
+    assert_eq!(inputs, ["q: a", "q: bb", "q: ccc"]);
 }
 
 #[tokio::test]
@@ -774,5 +796,101 @@ async fn shared_embedding_failures_keep_the_backend_error_types() {
             assert_eq!(error.to_string(), expected.to_string());
         }
         assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "release query-role batching benchmark"]
+async fn benchmark_query_role_batching() {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    use std::time::Instant;
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let measuring = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with({
+            let calls = calls.clone();
+            let measuring = measuring.clone();
+            move |request: &Request| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                if measuring.load(Ordering::Relaxed) {
+                    assert_eq!(body["model"], "query-role");
+                }
+                let data: Vec<_> = body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(index, input)| {
+                        let input = input.as_str().unwrap();
+                        if measuring.load(Ordering::Relaxed) {
+                            assert!(input.starts_with("q: "));
+                        }
+                        json!({"index":index,"embedding":[input.len(),1]})
+                    })
+                    .collect();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data":data}))
+                    .set_delay(Duration::from_millis(12))
+            }
+        })
+        .mount(&server)
+        .await;
+    let embedder = embed::from_config(&config(json!({
+        "embeddings_provider":"openai",
+        "embeddings_openai_base_url":format!("{}/v1",server.uri()),
+        "embeddings_openai_api_key":"fixture",
+        "embeddings_openai_dimensions":2,
+        "embeddings_openai_batch_size":32,
+        "query_embeddings_openai_model":"query-role",
+        "embeddings_openai_model":"document-role",
+        "embeddings_query_prefix":"q: ",
+         "embeddings_passage_prefix":"d: ",
+    })))
+    .await
+    .unwrap();
+    measuring.store(true, Ordering::Relaxed);
+    for count in [1, 8, 32] {
+        let input: Vec<_> = (0..count).map(|n| "x".repeat(n + 1)).collect();
+        let mut single = Vec::new();
+        let mut batch = Vec::new();
+        let mut expected = None;
+        for trial in 0..7 {
+            for batched in [trial % 2 == 0, trial % 2 != 0] {
+                let start = Instant::now();
+                let before = calls.load(Ordering::Relaxed);
+                let result: Vec<Vec<f32>> = if batched {
+                    embedder.embed_queries(&input).await.unwrap()
+                } else {
+                    stream::iter(&input)
+                        .map(|text| embedder.embed_query(text))
+                        .buffered(4)
+                        .try_collect()
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(&result, expected.get_or_insert_with(|| result.clone()));
+                assert_eq!(
+                    calls.load(Ordering::Relaxed) - before,
+                    if batched { 1 } else { count }
+                );
+                if trial > 0 {
+                    if batched {
+                        batch.push(start.elapsed());
+                    } else {
+                        single.push(start.elapsed());
+                    }
+                }
+            }
+        }
+        single.sort_unstable();
+        batch.sort_unstable();
+        eprintln!(
+            "query batch n={count}: single {:?}, batch {:?}",
+            single[3], batch[3]
+        );
     }
 }

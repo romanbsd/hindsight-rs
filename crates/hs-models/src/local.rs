@@ -382,6 +382,10 @@ impl Embedder for LocalEmbedder {
         single_vector(self.embed(Cow::Owned(vec![text.into()]), true).await?)
     }
 
+    async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(Cow::Borrowed(texts), true).await
+    }
+
     fn describe(&self) -> ProviderInfo {
         self.info.clone()
     }

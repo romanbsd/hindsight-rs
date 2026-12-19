@@ -1,9 +1,7 @@
 //! Chunk boundaries and JSON formatting shared with the Python retain pipeline.
 
-use std::io::{self, Write};
-
-use serde::Serialize;
-use serde_json::{Serializer, Value, ser::Formatter};
+pub(super) use hs_core::prompt::python_json as dumps;
+use serde_json::Value;
 
 const SEPARATORS: &[&str] = &["\n\n", "\n", ". ", "! ", "? ", "; ", ", ", " ", ""];
 const STRING_CUTS: &[&str] = &["\n\n", "\n", ". ", "! ", "? ", "; ", ", ", " "];
@@ -499,45 +497,6 @@ fn split_string(mut text: &str, budget: usize) -> Option<Vec<Value>> {
         text = &text[end..];
     }
     Some(result)
-}
-
-// Python's json.dumps(..., ensure_ascii=False) uses spaces between fields and
-// preserves key order. Both details affect persisted chunk hashes.
-pub(super) fn dumps<T: Serialize + ?Sized>(value: &T) -> String {
-    let mut bytes = Vec::new();
-    // A JSON Value is serializable, and writing to a Vec cannot fail.
-    value
-        .serialize(&mut Serializer::with_formatter(&mut bytes, PythonSpacing))
-        .expect("JSON value serializes into memory");
-    String::from_utf8(bytes).expect("JSON serialization emits valid UTF-8")
-}
-
-struct PythonSpacing;
-
-impl Formatter for PythonSpacing {
-    fn begin_array_value<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.begin_array_value(writer, first)
-    }
-
-    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
 }
 
 const fn escaped_width(ch: char) -> usize {

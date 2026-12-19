@@ -356,23 +356,9 @@ pub(super) fn prefer_observations(items: &mut Vec<Ranked>) {
 
 /// Pack complete facts, skipping oversized ones and returning the first whole if none fit.
 pub(super) fn pack(items: &[Ranked], encoding: Encoding, budget: usize) -> Vec<bool> {
-    let mut selected = vec![false; items.len()];
-    if budget == 0 {
-        return selected;
-    }
-    let mut remaining = budget;
-    let mut any_fit = false;
-    for (item, keep) in items.iter().zip(&mut selected) {
-        if let Some(count) = encoding.count_at_most(&item.unit.text, remaining) {
-            *keep = true;
-            any_fit = true;
-            remaining -= count;
-        }
-    }
-    if !any_fit && let Some(first) = selected.first_mut() {
-        *first = true;
-    }
-    selected
+    hs_core::tokens::pack_complete(items.len(), budget, |index, remaining| {
+        encoding.count_at_most(&items[index].unit.text, remaining)
+    })
 }
 
 /// Keep large fact-token scans off the async executor. Move the ranking pool

@@ -1,5 +1,6 @@
 //! Hindsight memory engine.
 
+pub mod consolidation;
 mod engine;
 pub mod prompts;
 pub mod recall;

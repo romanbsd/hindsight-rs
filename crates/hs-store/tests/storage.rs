@@ -1225,11 +1225,7 @@ async fn cross_schema_maintenance() {
         })
         .await
         .unwrap();
-    let work = store.banks_needing_consolidation().await.unwrap();
-    assert!(
-        work.iter()
-            .any(|row| row.schema_name == name && row.bank_id == bank_id)
-    );
+    check_tenant_discovery(&store, &schema, &name, bank_id).await;
     let mut model = mental_model(bank_id);
     model.trigger = json!({"refresh_cron":"0 * * * *"});
     store.upsert_mental_model(&schema, &model).await.unwrap();
@@ -1251,6 +1247,120 @@ async fn cross_schema_maintenance() {
     );
     exercise_retention(&store, &schema, bank_id).await;
     clean(&store, &schema).await;
+}
+
+async fn check_tenant_discovery(store: &PgStore, schema: &Schema<'_>, name: &str, bank_id: &str) {
+    let other_name = format!("{name}_other");
+    let unrelated = Schema::new(&other_name).unwrap();
+    store.migrate(&unrelated).await.unwrap();
+    store
+        .ensure_embedding_dimension(&unrelated, 3)
+        .await
+        .unwrap();
+    bank(store, &unrelated, bank_id).await;
+    store
+        .with_bank_commit(&unrelated, bank_id, async |tx| {
+            store
+                .insert_facts_batch(
+                    tx,
+                    &unrelated,
+                    bank_id,
+                    &[fact("Other tenant", FactType::World)],
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut lock = store.pool().begin().await.unwrap();
+    sqlx::query(&format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        unrelated.qualify("memory_units")
+    ))
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    let scoped = store.banks_needing_consolidation_in(schema).await.unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(
+        (scoped[0].schema_name.as_str(), scoped[0].bank_id.as_str()),
+        (name, bank_id)
+    );
+    let work = store.banks_needing_consolidation().await.unwrap();
+    assert!(
+        work.iter()
+            .any(|row| row.schema_name == name && row.bank_id == bank_id)
+    );
+    assert!(!work.iter().any(|row| row.schema_name == other_name));
+    lock.rollback().await.unwrap();
+    let work = store.banks_needing_consolidation().await.unwrap();
+    assert!(
+        work.iter()
+            .any(|row| row.schema_name == other_name && row.bank_id == bank_id)
+    );
+    let legacy: Vec<(String, String)> =
+        sqlx::query_as("SELECT * FROM public.banks_needing_consolidation()")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let sort_selected = |rows: Vec<(String, String)>| {
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(schema, _)| schema == name || schema == &other_name)
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(
+        sort_selected(
+            work.into_iter()
+                .map(|row| (row.schema_name, row.bank_id))
+                .collect()
+        ),
+        sort_selected(legacy)
+    );
+    Box::pin(check_single_connection_discovery(
+        name,
+        &other_name,
+        bank_id,
+    ))
+    .await;
+    clean(store, &unrelated).await;
+    assert!(
+        store
+            .banks_needing_consolidation_in(&unrelated)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn check_single_connection_discovery(name: &str, other_name: &str, bank_id: &str) {
+    let single_connection = PgStore::connect(&HindsightConfig {
+        database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+        db_pool_min_size: 0,
+        db_pool_max_size: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let discovered = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        single_connection.banks_needing_consolidation(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        discovered
+            .iter()
+            .any(|row| row.schema_name == name && row.bank_id == bank_id)
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|row| row.schema_name == other_name && row.bank_id == bank_id)
+    );
 }
 
 async fn exercise_retention(store: &PgStore, s: &Schema<'_>, bank: &str) {
@@ -2357,4 +2467,394 @@ async fn decision_vector_fetch_survivors_match_full_fetch() {
         }
     }
     clean(&store, &s).await;
+}
+
+async fn assert_invalid_observation_rewrites(
+    store: &PgStore,
+    tx: &mut hs_store::PgTx,
+    schema: &Schema<'_>,
+    id: Uuid,
+    first: &NewUnit,
+    second: &NewUnit,
+) {
+    use hs_store::ObservationRewrite;
+    let missing = [
+        ObservationRewrite { id, unit: second },
+        ObservationRewrite {
+            id: Uuid::new_v4(),
+            unit: first,
+        },
+    ];
+    assert!(matches!(
+        store
+            .update_observations_with_history(tx, schema, "bank", &missing, Some(1))
+            .await,
+        Err(Error::NotFound(_))
+    ));
+    let duplicate = [
+        ObservationRewrite { id, unit: first },
+        ObservationRewrite { id, unit: second },
+    ];
+    assert!(matches!(
+        store
+            .update_observations_with_history(tx, schema, "bank", &duplicate, Some(1))
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+}
+
+async fn assert_invalid_encoded_observation_writes(
+    store: &PgStore,
+    tx: &mut hs_store::PgTx,
+    schema: &Schema<'_>,
+    id: Uuid,
+    replacement: &NewUnit,
+) {
+    use hs_store::{FactBatch, FactWrite, ObservationRewrite};
+    let rewrites = [ObservationRewrite {
+        id,
+        unit: replacement,
+    }];
+    let rows = [FactWrite::from(replacement)];
+    let facts = FactBatch::observations(&rows).unwrap();
+    let generic = FactBatch::new(&rows);
+    let entities = [rows[0].entity_ids];
+    let source = fact("Not an observation", FactType::World);
+    assert!(matches!(
+        FactBatch::observations(&[FactWrite::from(&source)]),
+        Err(Error::BadRequest(_))
+    ));
+    let encoded = store
+        .encode_fact_batch("bank", &facts)
+        .unwrap()
+        .into_owned();
+    assert!(matches!(
+        store
+            .insert_encoded_fact_batch(tx, schema, encoded, &[])
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+    for (rewrite_bank, create_bank, batch, linked) in [
+        ("other", "bank", &facts, entities.as_slice()),
+        ("bank", "other", &facts, entities.as_slice()),
+        ("bank", "bank", &generic, entities.as_slice()),
+        ("bank", "bank", &facts, &[][..]),
+    ] {
+        let updates = store
+            .encode_observation_rewrites(rewrite_bank, &rewrites, Some(1))
+            .unwrap();
+        let creates = store.encode_fact_batch(create_bank, batch).unwrap();
+        assert!(matches!(
+            store
+                .commit_observation_writes(tx, schema, "bank", updates, creates, linked)
+                .await,
+            Err(Error::BadRequest(_))
+        ));
+    }
+}
+
+async fn observation_history_content(
+    store: &PgStore,
+    schema: &Schema<'_>,
+    id: Uuid,
+) -> Vec<serde_json::Value> {
+    let table = schema.qualify("observation_history");
+    sqlx::query_scalar(&format!(
+        "SELECT content FROM {table} WHERE observation_id=$1 ORDER BY id"
+    ))
+    .bind(id)
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn batched_observations_preserve_history_caps_and_reject_missing_targets_atomically() {
+    use hs_store::ObservationRewrite;
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "bank").await;
+    let (source_ids, obs_ids) = store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            let sources = store
+                .insert_facts_batch(
+                    tx,
+                    &schema,
+                    "bank",
+                    &[
+                        fact("First", FactType::World),
+                        fact("Second", FactType::World),
+                    ],
+                )
+                .await?;
+            let mut first = fact("First observation", FactType::Observation);
+            first.source_memory_ids = vec![sources[0], sources[0]];
+            let mut second = fact("Second observation", FactType::Observation);
+            second.source_memory_ids = vec![sources[1]];
+            let ids = store
+                .insert_observations(tx, &schema, "bank", &[first, second])
+                .await?;
+            Ok((sources, ids))
+        })
+        .await
+        .unwrap();
+    let original = store.get_units(&schema, "bank", &obs_ids).await.unwrap();
+    assert!(original.iter().all(|row| row.proof_count == Some(1)));
+    let mut first = fact("Updated first", FactType::Observation);
+    first.source_memory_ids = source_ids.clone();
+    let mut second = fact("Updated second", FactType::Observation);
+    second.source_memory_ids = vec![source_ids[1], source_ids[0], source_ids[0]];
+    store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            let existing = [
+                ObservationRewrite {
+                    id: obs_ids[0],
+                    unit: &first,
+                },
+                ObservationRewrite {
+                    id: obs_ids[1],
+                    unit: &second,
+                },
+            ];
+            store
+                .update_observations_with_history(tx, &schema, "bank", &existing, Some(1))
+                .await?;
+            assert_invalid_observation_rewrites(&store, tx, &schema, obs_ids[0], &first, &second)
+                .await;
+            assert_invalid_encoded_observation_writes(&store, tx, &schema, obs_ids[0], &second)
+                .await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let updated = store.get_units(&schema, "bank", &obs_ids).await.unwrap();
+    assert_eq!(updated[0].text, "Updated first");
+    assert_eq!(updated[1].text, "Updated second");
+    assert!(updated.iter().all(|row| row.proof_count == Some(2)));
+    assert_eq!(updated[0].event_date, original[0].event_date);
+    assert_eq!(
+        updated[1].source_memory_ids.as_deref(),
+        Some(&[source_ids[1], source_ids[0], source_ids[0]][..])
+    );
+    let content = observation_history_content(&store, &schema, obs_ids[0]).await;
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["previous_text"], "First observation");
+    assert_eq!(content[0]["new_source_memory_ids"], json!([source_ids[1]]));
+    first.text = "Final first".into();
+    store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            let encoded = store.encode_observation_rewrites(
+                "bank",
+                &[ObservationRewrite {
+                    id: obs_ids[0],
+                    unit: &first,
+                }],
+                Some(1),
+            )?;
+            let empty = FactBatch::observations(&[])?;
+            let creates = store.encode_fact_batch("bank", &empty)?;
+            store
+                .commit_observation_writes(tx, &schema, "bank", encoded, creates, &[])
+                .await
+        })
+        .await
+        .unwrap();
+    let content = observation_history_content(&store, &schema, obs_ids[0]).await;
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["previous_text"], "Updated first");
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn consolidation_job_guard_preserves_bank_and_operation_errors() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "bank").await;
+    let identity = store
+        .get_bank_identity(&schema, "bank")
+        .await
+        .unwrap()
+        .unwrap();
+    let operation = store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            PgStore::enqueue_consolidation_in(
+                tx,
+                &schema,
+                "bank",
+                &hs_store::ConsolidationTask::default(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let mut tx = store.pool().begin().await.unwrap();
+    PgStore::require_consolidation_job(&mut tx, &schema, "bank", identity, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        PgStore::require_consolidation_job(&mut tx, &schema, "bank", identity, Some(operation))
+            .await,
+        Err(Error::Cancelled)
+    ));
+    tx.rollback().await.unwrap();
+    store
+        .claim_batch(&schema, "worker", &["consolidation".into()], 1)
+        .await
+        .unwrap();
+    let mut tx = store.pool().begin().await.unwrap();
+    for (bank, identity) in [("bank", Uuid::new_v4()), ("missing", identity)] {
+        assert!(matches!(
+            PgStore::require_consolidation_job(&mut tx, &schema, bank, identity, Some(operation))
+                .await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            PgStore::require_consolidation_job_with_tags(
+                &mut tx,
+                &schema,
+                bank,
+                identity,
+                operation,
+                &[]
+            )
+            .await,
+            Err(Error::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        PgStore::require_consolidation_job(
+            &mut tx,
+            &schema,
+            "bank",
+            identity,
+            Some(Uuid::new_v4())
+        )
+        .await,
+        Err(Error::Cancelled)
+    ));
+    PgStore::require_consolidation_job(&mut tx, &schema, "bank", identity, Some(operation))
+        .await
+        .unwrap();
+    let tags = ["scope".into()];
+    let check_tags = async |tx: &mut hs_store::PgTx| {
+        PgStore::require_consolidation_job_with_tags(
+            tx, &schema, "bank", identity, operation, &tags,
+        )
+        .await
+    };
+    assert!(!check_tags(&mut tx).await.unwrap());
+    PgStore::save_consolidation_refresh_tags(&mut tx, &schema, "bank", operation, &tags)
+        .await
+        .unwrap();
+    assert!(check_tags(&mut tx).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(
+        store
+            .finish_operation(
+                &schema,
+                "bank",
+                operation,
+                "worker",
+                &hs_store::OperationOutcome::Completed(serde_json::Map::new())
+            )
+            .await
+            .unwrap()
+    );
+    let mut tx = store.pool().begin().await.unwrap();
+    assert!(matches!(check_tags(&mut tx).await, Err(Error::Cancelled)));
+    tx.rollback().await.unwrap();
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn consolidation_rewrites_require_a_live_locked_target_and_disjoint_deletes() {
+    use hs_store::{ConsolidationCommit, ObservationRewrite};
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "bank").await;
+    let first = fact("Prior observation", FactType::Observation);
+    let id = store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            store.insert_observation(tx, &schema, "bank", &first).await
+        })
+        .await
+        .unwrap();
+    let snapshot: Vec<_> = store
+        .consolidation_units(&schema, "bank", &[id])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let replacement = fact("Rewritten observation", FactType::Observation);
+    let rewrites = [ObservationRewrite {
+        id,
+        unit: &replacement,
+    }];
+    let empty = FactBatch::observations(&[]).unwrap();
+    let deleted = [id];
+    let unknown = [Uuid::new_v4()];
+    let commit = async |observations: &[Arc<hs_store::ConsolidationUnit>], removed: &[Uuid]| {
+        store
+            .with_bank_commit(&schema, "bank", async |tx| {
+                let updates = store.encode_observation_rewrites("bank", &rewrites, Some(2))?;
+                let creates = store.encode_fact_batch("bank", &empty)?;
+                store
+                    .commit_consolidation_observation_writes(
+                        tx,
+                        &schema,
+                        "bank",
+                        updates,
+                        creates,
+                        ConsolidationCommit {
+                            facts: &[],
+                            observations,
+                            deleted: removed,
+                            capacity: None,
+                            entities: &[],
+                        },
+                    )
+                    .await
+            })
+            .await
+    };
+    for (observations, removed) in [
+        (&[][..], &[][..]),
+        (snapshot.as_slice(), deleted.as_slice()),
+        (snapshot.as_slice(), unknown.as_slice()),
+    ] {
+        let result = commit(observations, removed).await;
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert_eq!(
+            store.get_units(&schema, "bank", &[id]).await.unwrap()[0].text,
+            first.text
+        );
+        assert_eq!(
+            observation_history_content(&store, &schema, id).await,
+            [] as [serde_json::Value; 0]
+        );
+    }
+    store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            store
+                .update_observation(tx, &schema, "bank", id, &replacement)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = commit(&snapshot, &[]).await;
+    assert!(matches!(result, Err(Error::Replan)));
+    assert_eq!(
+        store.get_units(&schema, "bank", &[id]).await.unwrap()[0].text,
+        replacement.text
+    );
+    assert_eq!(
+        observation_history_content(&store, &schema, id).await.len(),
+        1
+    );
+    clean(&store, &schema).await;
 }

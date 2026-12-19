@@ -380,6 +380,32 @@ struct DecisionOptions {
     dedup: bool,
 }
 
+/// Share Recall's configured candidate budget with the consolidation batch search.
+pub(crate) fn consolidation_budget(config: &HindsightConfig) -> Result<i64> {
+    let budget = match config.consolidation_recall_budget.as_str() {
+        "low" => Budget::Low,
+        "mid" => Budget::Mid,
+        "high" => Budget::High,
+        _ => {
+            return Err(Error::BadRequest(
+                "Invalid consolidation recall budget".into(),
+            ));
+        }
+    };
+    Ok(Parameters::new(
+        &RecallRequest {
+            query: "consolidation".into(),
+            types: Some(vec!["observation".into()]),
+            budget,
+            max_tokens: config.consolidation_max_tokens,
+            reranking: Reranking::Interleave,
+            ..RecallRequest::default()
+        },
+        config,
+    )?
+    .budget)
+}
+
 impl Parameters {
     fn is_empty(&self) -> bool {
         self.types.is_empty()

@@ -2,13 +2,113 @@ use hs_core::{
     Error, Result,
     types::{FactType, MemoryId, MemoryUnit},
 };
-use sqlx::{QueryBuilder, Row, types::Json};
+use sqlx::{
+    Arguments, QueryBuilder, Row,
+    postgres::{PgArguments, PgRow},
+    types::Json,
+};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use crate::{
     NewUnit, Page, Paged, PgStore, PgTx, Schema, db,
     tags::TagFilter,
     units::{decode_unit, search_vector},
 };
+
+/// An observation and its replacement state, borrowing the prepared batch.
+pub struct ObservationRewrite<'a> {
+    pub id: MemoryId,
+    pub unit: &'a NewUnit,
+}
+
+#[derive(serde::Serialize)]
+struct ObservationPayload<'a> {
+    text: &'a str,
+    tags: &'a [String],
+    source_memory_ids: &'a [MemoryId],
+    metadata: &'a hs_core::types::JsonObject,
+    observation_scopes: Option<&'a serde_json::Value>,
+    proof_count: i32,
+}
+impl<'a> TryFrom<&'a NewUnit> for ObservationPayload<'a> {
+    type Error = Error;
+    fn try_from(unit: &'a NewUnit) -> Result<Self> {
+        Ok(Self {
+            text: &unit.text,
+            tags: &unit.tags,
+            source_memory_ids: &unit.source_memory_ids,
+            metadata: &unit.metadata,
+            observation_scopes: unit.observation_scopes.as_ref(),
+            proof_count: crate::units::distinct_proof_count(&unit.source_memory_ids)?,
+        })
+    }
+}
+
+/// Observation rewrite arguments encoded before acquiring the commit lock.
+pub struct EncodedObservationRewrites<'a> {
+    bank: Cow<'a, str>,
+    ids: Vec<MemoryId>,
+    history_limit: Option<i64>,
+    history: Option<PgArguments>,
+    replacements: PgArguments,
+}
+
+impl EncodedObservationRewrites<'_> {
+    /// Detach the encoded batch from the borrowed bank identifier.
+    #[must_use]
+    pub fn into_owned(self) -> EncodedObservationRewrites<'static> {
+        EncodedObservationRewrites {
+            bank: Cow::Owned(self.bank.into_owned()),
+            ids: self.ids,
+            history_limit: self.history_limit,
+            history: self.history,
+            replacements: self.replacements,
+        }
+    }
+}
+
+/// Inputs validated within the same transaction as consolidation writes.
+pub struct ConsolidationCommit<'a> {
+    pub facts: &'a [Arc<crate::ConsolidationUnit>],
+    pub observations: &'a [Arc<crate::ConsolidationUnit>],
+    pub deleted: &'a [MemoryId],
+    pub capacity: Option<(&'a [String], i64)>,
+    pub entities: &'a [&'a [hs_core::types::EntityId]],
+}
+
+struct ObservationWrites<'a> {
+    updates: EncodedObservationRewrites<'a>,
+    creates: crate::EncodedFactBatch<'a>,
+    entities: &'a [&'a [hs_core::types::EntityId]],
+}
+
+#[derive(Clone, Copy)]
+enum RewriteMode {
+    ReturnRows,
+    Count,
+    LockedSnapshot,
+}
+
+impl ObservationWrites<'_> {
+    fn validate(&self, bank: &str) -> Result<()> {
+        if self.updates.bank != bank
+            || !self.creates.matches_observations(bank, self.entities.len())
+        {
+            return Err(Error::BadRequest(
+                "Observation writes must belong to the same bank and have aligned entities".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn encode_arg<'q, T>(args: &mut PgArguments, value: T) -> Result<()>
+where
+    T: sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + 'q,
+{
+    args.add(value)
+        .map_err(|error| db(sqlx::Error::Encode(error)))
+}
 
 impl PgStore {
     /// Fetch eligible source facts for consolidation, oldest first.
@@ -23,23 +123,95 @@ impl PgStore {
         filter: &TagFilter,
         limit: i64,
     ) -> Result<Vec<MemoryUnit>> {
+        let rows = self
+            .pending_consolidation_rows(
+                s,
+                bank,
+                filter,
+                limit,
+                "m.*,m.search_vector::text AS search_vector_text",
+            )
+            .await?;
+        rows.iter().map(decode_unit).collect()
+    }
+
+    /// Fetch pending facts without embeddings or unused attributes.
+    /// # Errors
+    /// Rejects invalid limits and propagates database errors.
+    pub async fn consolidation_facts(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        filter: &TagFilter,
+        limit: i64,
+    ) -> Result<Vec<crate::ConsolidationUnit>> {
+        let rows = self
+            .pending_consolidation_rows(
+                s,
+                bank,
+                filter,
+                limit,
+                crate::consolidation::CONSOLIDATION_COLUMNS,
+            )
+            .await?;
+        rows.iter()
+            .map(crate::consolidation::decode_consolidation_unit)
+            .collect()
+    }
+
+    /// Fetch only scheduling metadata for candidates before a fair round.
+    /// # Errors
+    /// Rejects invalid limits and propagates database errors.
+    pub async fn consolidation_headers(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        filter: &TagFilter,
+        limit: i64,
+    ) -> Result<Vec<crate::ConsolidationHeader>> {
+        let rows = self
+            .pending_consolidation_rows(
+                s,
+                bank,
+                filter,
+                limit,
+                "m.id,m.updated_at,m.tags,m.observation_scopes",
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::ConsolidationHeader {
+                    id: row.try_get("id").map_err(db)?,
+                    updated_at: crate::types::moment(row, "updated_at")?,
+                    tags: row.try_get("tags").map_err(db)?,
+                    observation_scopes: crate::types::optional_json(row, "observation_scopes")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn pending_consolidation_rows(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        filter: &TagFilter,
+        limit: i64,
+        columns: &str,
+    ) -> Result<Vec<sqlx::postgres::PgRow>> {
         if !(1..=10_000).contains(&limit) {
             return Err(Error::BadRequest("Invalid consolidation limit".into()));
         }
         let mut sql = QueryBuilder::new(format!(
-            "SELECT m.*,m.search_vector::text AS search_vector_text FROM {} m WHERE m.bank_id=",
+            "SELECT {columns} FROM {} m WHERE m.bank_id=",
             s.qualify("memory_units"),
         ));
-        sql.push_bind(bank).push(
-            " AND m.fact_type IN ('world','experience')
-            AND m.consolidated_at IS NULL AND m.consolidation_failed_at IS NULL",
-        );
+        sql.push_bind(bank)
+            .push(crate::consolidation::PENDING_CONSOLIDATION);
         filter.push_sql(&mut sql, "m.tags")?;
         sql.push(" ORDER BY m.created_at,m.id LIMIT ")
             .push_bind(limit);
         let mut conn = self.acquire().await?;
-        let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
-        rows.iter().map(decode_unit).collect()
+        sql.build().fetch_all(&mut *conn).await.map_err(db)
     }
 
     /// List observations with the exact requested scope.
@@ -83,21 +255,269 @@ impl PgStore {
         bank: &str,
         observation: &NewUnit,
     ) -> Result<MemoryId> {
-        if observation.fact_type != FactType::Observation {
-            return Err(Error::BadRequest("Expected an observation".into()));
-        }
-        let ids = self
-            .insert_facts_batch(tx, s, bank, std::slice::from_ref(observation))
-            .await?;
-        let id = ids
+        self.insert_observations(tx, s, bank, std::slice::from_ref(observation))
+            .await?
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow::anyhow!("Observation insert returned no ID"))?;
-        let table = s.qualify("memory_units");
-        sqlx::query(&format!("UPDATE {table} SET proof_count=(SELECT count(DISTINCT source)::int FROM unnest(source_memory_ids) source)
-            WHERE bank_id=$1 AND id=$2"))
-            .bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
-        Ok(id)
+            .ok_or_else(|| anyhow::anyhow!("Observation insert returned no ID").into())
+    }
+
+    /// Insert a batch of observations and set their distinct proof counts.
+    /// # Errors
+    /// Rejects non-observations and propagates database errors.
+    pub async fn insert_observations(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        observations: &[NewUnit],
+    ) -> Result<Vec<MemoryId>> {
+        let rows: Vec<_> = observations.iter().map(crate::FactWrite::from).collect();
+        let batch = crate::FactBatch::observations(&rows)?;
+        let entities: Vec<_> = rows.iter().map(|row| row.entity_ids).collect();
+        self.insert_prepared_fact_batch(tx, s, bank, &batch, &entities)
+            .await?;
+        Ok(batch.ids().to_vec())
+    }
+
+    /// Prepare borrowed observation replacements as PostgreSQL arguments.
+    /// # Errors
+    /// Rejects invalid target sets or timestamps and propagates encoding failures.
+    pub fn encode_observation_rewrites<'a>(
+        &self,
+        bank: &'a str,
+        updates: &[ObservationRewrite<'_>],
+        history_limit: Option<i64>,
+    ) -> Result<EncodedObservationRewrites<'a>> {
+        let ids: Vec<_> = updates.iter().map(|update| update.id).collect();
+        if updates
+            .iter()
+            .any(|update| update.unit.fact_type != FactType::Observation)
+            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        {
+            return Err(Error::BadRequest("Expected distinct observations".into()));
+        }
+        let mut replacements = PgArguments::default();
+        let mut history = None;
+        if !updates.is_empty() {
+            let payloads: Vec<_> = updates
+                .iter()
+                .map(|update| ObservationPayload::try_from(update.unit).map(Json))
+                .collect::<Result<Vec<_>>>()?;
+            let vectors: Vec<_> = updates
+                .iter()
+                .map(|update| update.unit.embedding.as_ref())
+                .collect();
+            let times = |field: fn(&NewUnit) -> Option<jiff::Timestamp>| {
+                updates
+                    .iter()
+                    .map(|update| field(update.unit).map(crate::to_pg_time).transpose())
+                    .collect::<Result<Vec<_>>>()
+            };
+            encode_arg(&mut replacements, bank)?;
+            encode_arg(&mut replacements, &ids)?;
+            encode_arg(&mut replacements, &payloads)?;
+            encode_arg(&mut replacements, &vectors)?;
+            encode_arg(&mut replacements, &self.text_search_language)?;
+            encode_arg(&mut replacements, times(|unit| unit.occurred_start)?)?;
+            encode_arg(&mut replacements, times(|unit| unit.occurred_end)?)?;
+            encode_arg(&mut replacements, times(|unit| unit.mentioned_at)?)?;
+            encode_arg(&mut replacements, times(|unit| unit.event_date)?)?;
+            if history_limit.is_some() {
+                let mut args = PgArguments::default();
+                let sources: Vec<_> = updates
+                    .iter()
+                    .map(|update| Json(update.unit.source_memory_ids.as_slice()))
+                    .collect();
+                encode_arg(&mut args, bank)?;
+                encode_arg(&mut args, &ids)?;
+                encode_arg(&mut args, &sources)?;
+                history = Some(args);
+            }
+        }
+        Ok(EncodedObservationRewrites {
+            bank: Cow::Borrowed(bank),
+            ids,
+            history_limit,
+            history,
+            replacements,
+        })
+    }
+
+    /// Execute a prepared create and rewrite batch and check index maintenance once.
+    /// The surrounding transaction must roll back on any error.
+    /// # Errors
+    /// Propagates validation and database errors.
+    pub async fn commit_observation_writes(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        updates: EncodedObservationRewrites<'_>,
+        creates: crate::EncodedFactBatch<'_>,
+        entities: &[&[hs_core::types::EntityId]],
+    ) -> Result<()> {
+        let writes = ObservationWrites {
+            updates,
+            creates,
+            entities,
+        };
+        writes.validate(bank)?;
+        self.apply_observation_writes(tx, s, bank, writes, RewriteMode::Count)
+            .await
+    }
+
+    /// Check the planned source and observation versions, enforce capacity, and
+    /// apply the prepared changes with the observation rows already locked.
+    /// The caller must hold the bank commit lock and roll back on any error.
+    /// # Errors
+    /// Returns `Replan` for stale snapshots or capacity and propagates storage errors.
+    pub async fn commit_consolidation_observation_writes(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        updates: EncodedObservationRewrites<'_>,
+        creates: crate::EncodedFactBatch<'_>,
+        commit: ConsolidationCommit<'_>,
+    ) -> Result<u64> {
+        let writes = ObservationWrites {
+            updates,
+            creates,
+            entities: commit.entities,
+        };
+        writes.validate(bank)?;
+        Self::require_consolidation_snapshot(tx, s, bank, commit.facts, commit.observations)
+            .await?;
+        // D-085: the model ran outside the bank lock. Replan if another
+        // writer filled the scope before this response could be applied.
+        if !writes.creates.is_empty()
+            && let Some((tags, cap)) = commit.capacity
+        {
+            let count = Self::consolidation_scope_count_in(tx, s, bank, tags, cap).await?;
+            if i64::try_from(writes.creates.len()).map_err(anyhow::Error::from)? > cap - count {
+                return Err(Error::Replan);
+            }
+        }
+        if !writes.updates.ids.is_empty() || !commit.deleted.is_empty() {
+            let locked: HashSet<_> = commit
+                .observations
+                .iter()
+                .filter(|unit| unit.fact_type == FactType::Observation)
+                .map(|unit| unit.id)
+                .collect();
+            let deleted: HashSet<_> = commit.deleted.iter().copied().collect();
+            if commit.deleted.iter().any(|id| !locked.contains(id))
+                || writes
+                    .updates
+                    .ids
+                    .iter()
+                    .any(|id| !locked.contains(id) || deleted.contains(id))
+            {
+                return Err(Error::NotFound(
+                    "Observation does not exist in the locked snapshot".into(),
+                ));
+            }
+        }
+        let deleted = self
+            .delete_observations(tx, s, bank, commit.deleted)
+            .await?;
+        self.apply_observation_writes(tx, s, bank, writes, RewriteMode::LockedSnapshot)
+            .await?;
+        Ok(deleted)
+    }
+
+    async fn apply_observation_writes(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        writes: ObservationWrites<'_>,
+        mode: RewriteMode,
+    ) -> Result<()> {
+        let ObservationWrites {
+            updates,
+            creates,
+            entities,
+        } = writes;
+        let rewritten = !updates.ids.is_empty();
+        let indexed_creates = creates.has_embeddings();
+        self.update_encoded_observation_rows(tx, s, bank, updates, mode)
+            .await?;
+        self.insert_encoded_fact_rows(tx, s, creates, entities)
+            .await?;
+        if rewritten || indexed_creates {
+            self.enqueue_vector_indexes_in(tx, s, bank, &[FactType::Observation])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn update_encoded_observation_rows(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        updates: EncodedObservationRewrites<'_>,
+        mode: RewriteMode,
+    ) -> Result<Vec<PgRow>> {
+        let EncodedObservationRewrites {
+            bank: _,
+            ids,
+            history_limit,
+            history,
+            replacements,
+        } = updates;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let units = s.qualify("memory_units");
+        if !matches!(mode, RewriteMode::LockedSnapshot) {
+            let count:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM (SELECT id FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation' ORDER BY id FOR UPDATE) matched"))
+            .bind(bank).bind(&ids).fetch_one(&mut **tx).await.map_err(db)?;
+            if usize::try_from(count).ok() != Some(ids.len()) {
+                return Err(Error::NotFound(
+                    "Observation does not exist in the bank".into(),
+                ));
+            }
+        }
+        let history_table = s.qualify("observation_history");
+        if let Some(args) = history {
+            sqlx::query_with(&observation_history_sql(&units, &history_table), args)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            if let Some(limit) = history_limit.filter(|limit| *limit > 0) {
+                trim_observation_history(tx, &history_table, bank, &ids, limit).await?;
+            }
+        }
+        let sv = search_vector("$5", "m.fact_type", "r.text", "m.context", "m.text_signals");
+        let full = matches!(mode, RewriteMode::ReturnRows);
+        let sql = observation_update_sql(&units, &sv, full);
+        if full {
+            let rows = sqlx::query_with(&sql, replacements)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+            if rows.len() != ids.len() {
+                return Err(Error::NotFound(
+                    "Observation does not exist in the bank".into(),
+                ));
+            }
+            Ok(rows)
+        } else {
+            let count = sqlx::query_with(&sql, replacements)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?
+                .rows_affected();
+            if usize::try_from(count).ok() != Some(ids.len()) {
+                return Err(Error::NotFound(
+                    "Observation does not exist in the bank".into(),
+                ));
+            }
+            Ok(Vec::new())
+        }
     }
 
     /// Rewrite a live observation and save its prior state in the same transaction.
@@ -113,46 +533,91 @@ impl PgStore {
         id: MemoryId,
         observation: &NewUnit,
     ) -> Result<MemoryUnit> {
-        if observation.fact_type != FactType::Observation {
-            return Err(Error::BadRequest("Expected an observation".into()));
+        self.update_observation_with_history(
+            tx,
+            s,
+            bank,
+            id,
+            observation,
+            self.observation_history
+                .then_some(self.observation_history_limit),
+        )
+        .await
+    }
+
+    /// Update using the resolved bank's observation-history policy.
+    /// # Errors
+    /// Rejects invalid observation data and propagates database errors.
+    pub async fn update_observation_with_history(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        id: MemoryId,
+        observation: &NewUnit,
+        history_limit: Option<i64>,
+    ) -> Result<MemoryUnit> {
+        let rows = self
+            .update_observation_rows(
+                tx,
+                s,
+                bank,
+                &[ObservationRewrite {
+                    id,
+                    unit: observation,
+                }],
+                history_limit,
+                true,
+            )
+            .await?;
+        decode_unit(
+            rows.first()
+                .ok_or_else(|| Error::NotFound("Observation does not exist in the bank".into()))?,
+        )
+    }
+
+    /// Rewrite distinct observations with one history insert, trim and update.
+    /// # Errors
+    /// Rejects invalid or missing observations and propagates database errors.
+    pub async fn update_observations_with_history(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        updates: &[ObservationRewrite<'_>],
+        history_limit: Option<i64>,
+    ) -> Result<()> {
+        self.update_observation_rows(tx, s, bank, updates, history_limit, false)
+            .await?;
+        Ok(())
+    }
+
+    // Both the public single-row adapter and consolidation use the same
+    // validated payload, typed timestamps and history transaction.
+    async fn update_observation_rows(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        updates: &[ObservationRewrite<'_>],
+        history_limit: Option<i64>,
+        full: bool,
+    ) -> Result<Vec<PgRow>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
         }
-        let units = s.qualify("memory_units");
-        let history = s.qualify("observation_history");
-        if self.observation_history {
-            sqlx::query(&format!(
-                "INSERT INTO {history} (observation_id,bank_id,content)
-                 SELECT id,bank_id,to_jsonb(m)-'embedding'-'search_vector' FROM {units} m
-                 WHERE bank_id=$1 AND id=$2 AND fact_type='observation'",
-            ))
-            .bind(bank)
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
-            sqlx::query(&format!(
-                "DELETE FROM {history} WHERE bank_id=$1 AND observation_id=$2 AND id IN (
-                 SELECT id FROM {history} WHERE bank_id=$1 AND observation_id=$2 ORDER BY changed_at DESC,id DESC OFFSET $3)",
-            )).bind(bank).bind(id).bind(self.observation_history_limit)
-                .execute(&mut **tx).await.map_err(db)?;
-        }
-        let sv = search_vector("$9", "m.fact_type", "$3", "m.context", "m.text_signals");
-        let row = sqlx::query(&format!(
-            "UPDATE {units} m SET text=$3,embedding=$4,tags=$5,source_memory_ids=$6,metadata=$7,
-              observation_scopes=$8, search_vector={sv}, updated_at=clock_timestamp(),
-              proof_count=(SELECT count(DISTINCT source)::int FROM unnest($6::uuid[]) source),
-              occurred_start=$10,occurred_end=$11,mentioned_at=$12
-             WHERE bank_id=$1 AND id=$2 AND fact_type='observation' RETURNING *,search_vector::text AS search_vector_text",
-        ))
-        .bind(bank).bind(id).bind(&observation.text).bind(&observation.embedding).bind(&observation.tags)
-        .bind(&observation.source_memory_ids).bind(Json(&observation.metadata))
-        .bind(observation.observation_scopes.as_ref().map(Json)).bind(&self.text_search_language)
-        .bind(observation.occurred_start.map(crate::to_pg_time).transpose()?)
-        .bind(observation.occurred_end.map(crate::to_pg_time).transpose()?)
-        .bind(observation.mentioned_at.map(crate::to_pg_time).transpose()?)
-        .fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(|| Error::NotFound("Observation does not exist in the bank".into()))?;
+        let encoded = self.encode_observation_rewrites(bank, updates, history_limit)?;
+        let mode = if full {
+            RewriteMode::ReturnRows
+        } else {
+            RewriteMode::Count
+        };
+        let rows = self
+            .update_encoded_observation_rows(tx, s, bank, encoded, mode)
+            .await?;
         self.enqueue_vector_indexes_in(tx, s, bank, &[FactType::Observation])
             .await?;
-        decode_unit(&row)
+        Ok(rows)
     }
 
     /// Delete the specified observations within a consolidation transaction.
@@ -167,18 +632,14 @@ impl PgStore {
         bank: &str,
         ids: &[MemoryId],
     ) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let units = s.qualify("memory_units");
         let history = s.qualify("observation_history");
-        sqlx::query(&format!(
-            "DELETE FROM {history} WHERE bank_id=$1 AND observation_id=ANY($2)"
-        ))
-        .bind(bank)
-        .bind(ids)
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
         Ok(sqlx::query(&format!(
-            "DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation'"
+            "WITH deleted_history AS (DELETE FROM {history} WHERE bank_id=$1 AND observation_id=ANY($2))
+             DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation'"
         ))
         .bind(bank)
         .bind(ids)
@@ -220,6 +681,18 @@ impl PgStore {
         .await
     }
 
+    /// Reset evidence that lost its merge target in the batch transaction.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn reset_consolidation_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[MemoryId],
+    ) -> Result<u64> {
+        consolidation_state(tx, s, bank, ids, false).await
+    }
+
     /// Enumerate unique observation tag sets, with an empty set for global observations.
     ///
     /// # Errors
@@ -244,6 +717,45 @@ impl PgStore {
                 .collect::<Result<_>>()?,
         ))
     }
+}
+
+fn observation_history_sql(units: &str, history: &str) -> String {
+    format!("INSERT INTO {history} (observation_id,bank_id,content)
+      SELECT m.id,m.bank_id,jsonb_build_object('previous_text',m.text,'previous_tags',m.tags,
+        'previous_occurred_start',m.occurred_start,'previous_occurred_end',m.occurred_end,
+        'previous_mentioned_at',m.mentioned_at,'new_source_memory_ids',
+        ARRAY(SELECT src::uuid FROM jsonb_array_elements_text(i.sources) src WHERE NOT(src::uuid=ANY(coalesce(m.source_memory_ids,'{{}}'::uuid[])))))
+      FROM unnest($2::uuid[], $3::jsonb[]) i(id,sources)
+      JOIN {units} m ON m.id=i.id WHERE m.bank_id=$1 AND m.fact_type='observation'")
+}
+async fn trim_observation_history(
+    tx: &mut PgTx,
+    history: &str,
+    bank: &str,
+    ids: &[MemoryId],
+    limit: i64,
+) -> Result<()> {
+    sqlx::query(&format!("DELETE FROM {history} WHERE bank_id=$1 AND id IN (
+      SELECT old.id FROM unnest($2::uuid[]) i(observation_id)
+      CROSS JOIN LATERAL (SELECT id FROM {history} h WHERE h.bank_id=$1 AND h.observation_id=i.observation_id
+        ORDER BY changed_at DESC,id DESC OFFSET $3) old)"))
+        .bind(bank).bind(ids).bind(limit).execute(&mut **tx).await.map_err(db)?;
+    Ok(())
+}
+fn observation_update_sql(units: &str, sv: &str, full: bool) -> String {
+    let projection = if full {
+        " RETURNING m.*,m.search_vector::text AS search_vector_text"
+    } else {
+        ""
+    };
+    format!("UPDATE {units} m SET text=r.text,embedding=i.embedding,tags=r.tags,source_memory_ids=r.source_memory_ids,metadata=r.metadata,
+      observation_scopes=r.observation_scopes,search_vector={sv},updated_at=clock_timestamp(),
+      proof_count=r.proof_count,
+      occurred_start=i.occurred_start,occurred_end=i.occurred_end,mentioned_at=i.mentioned_at,event_date=least(m.event_date,i.event_date)
+      FROM unnest($2::uuid[],$3::jsonb[],$4::public.vector[],$6::timestamptz[],$7::timestamptz[],$8::timestamptz[],$9::timestamptz[])
+         i(id,payload,embedding,occurred_start,occurred_end,mentioned_at,event_date)
+      CROSS JOIN LATERAL jsonb_to_record(i.payload) r(text text,tags varchar[],source_memory_ids uuid[],metadata jsonb,observation_scopes jsonb,proof_count integer)
+      WHERE m.bank_id=$1 AND m.id=i.id AND m.fact_type='observation'{projection}")
 }
 
 async fn consolidation_state(

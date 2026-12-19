@@ -80,6 +80,13 @@ impl Encoding {
         truncate_encoded(tokenizer, text, max_tokens, &tokenizer.encode(text))
     }
 
+    /// Establish that an incomplete prefix alone makes a whole source too
+    /// large to include. With full look-ahead the cut is stable in the source.
+    #[must_use]
+    pub fn prefix_exceeds_budget(self, prefix: &str, max_tokens: usize) -> bool {
+        max_tokens == 0 || prefix_covers_budget(self.tokenizer(), prefix, max_tokens)
+    }
+
     /// Whether an incomplete source can begin token-safe progressive probing.
     /// A longer probe may still fail to cover the budget.
     #[must_use]
@@ -107,25 +114,70 @@ impl Encoding {
     }
 }
 
+/// Pack whole rows in order, skipping oversized rows. If none fit, keep the
+/// first whole row when the budget is positive.
+pub fn pack_complete(
+    count: usize,
+    budget: usize,
+    mut cost: impl FnMut(usize, usize) -> Option<usize>,
+) -> Vec<bool> {
+    let mut selected = vec![false; count];
+    if budget == 0 {
+        return selected;
+    }
+    let mut remaining = budget;
+    let mut any = false;
+    for (index, keep) in selected.iter_mut().enumerate() {
+        if let Some(tokens) = cost(index, remaining).filter(|tokens| *tokens <= remaining) {
+            remaining -= tokens;
+            *keep = true;
+            any = true;
+        }
+    }
+    if !any && let Some(first) = selected.first_mut() {
+        *first = true;
+    }
+    selected
+}
+
 fn truncate_at_cut<'a>(
     tokenizer: &CoreBpe,
     text: &'a str,
     max_tokens: usize,
     complete: bool,
 ) -> Option<(&'a str, usize)> {
-    let mut probe = max_tokens.saturating_mul(4).max(256);
     let mut tokens = Vec::new();
+    probe_prefixes(tokenizer, text, max_tokens, complete, |prefix| {
+        tokens.clear();
+        tokenizer.encode_into(prefix, &mut tokens);
+        (tokens.len() >= max_tokens)
+            .then(|| truncate_encoded(tokenizer, prefix, max_tokens, &tokens))
+    })
+}
+
+fn prefix_covers_budget(tokenizer: &CoreBpe, text: &str, max_tokens: usize) -> bool {
+    probe_prefixes(tokenizer, text, max_tokens, false, |prefix| {
+        (tokenizer.count(prefix) >= max_tokens).then_some(())
+    })
+    .is_some()
+}
+
+// A cut in this prefix is also a cut of the entire text. Bound the search
+// so a long unbroken input can fall back to a single encoding.
+fn probe_prefixes<'a, T>(
+    tokenizer: &CoreBpe,
+    text: &'a str,
+    max_tokens: usize,
+    complete: bool,
+    mut inspect: impl FnMut(&'a str) -> Option<T>,
+) -> Option<T> {
+    let mut probe = max_tokens.saturating_mul(4).max(256);
     while probe < text.len()
         && (complete || probe.saturating_add(MAX_CUT_LOOKAHEAD_BYTES) < text.len())
     {
-        // A cut in this prefix is also a cut of the entire text. Bound the
-        // search so a long unbroken input can fall back to a single encoding.
         let cut = probe_cut(tokenizer, text, probe)?;
-        let prefix = &text[..cut];
-        tokens.clear();
-        tokenizer.encode_into(prefix, &mut tokens);
-        if tokens.len() >= max_tokens {
-            return Some(truncate_encoded(tokenizer, prefix, max_tokens, &tokens));
+        if let Some(result) = inspect(&text[..cut]) {
+            return Some(result);
         }
         let next = cut.saturating_mul(2);
         if next <= probe {
@@ -199,6 +251,88 @@ fn encoding() -> Encoding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_only_prefix_probe_matches_truncation() {
+        for encoding in [Encoding::O200kBase, Encoding::Cl100kBase] {
+            for text in [
+                "A source document records evidence. ".repeat(900),
+                "証拠の記録 🐱 café ".repeat(900),
+                "a".repeat(30_000),
+            ] {
+                for budget in [0, 16, 256, 1024, 4096] {
+                    for end in [1024, 4096, 16000, text.len()] {
+                        let prefix = &text[..text.floor_char_boundary(end.min(text.len()))];
+                        let baseline = budget == 0
+                            || truncate_at_cut(encoding.tokenizer(), prefix, budget, false)
+                                .is_some();
+                        assert_eq!(baseline, encoding.prefix_exceeds_budget(prefix, budget));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release count-only evidence prefix benchmark"]
+    fn benchmark_count_only_prefix() {
+        use std::{hint::black_box, time::Instant};
+        let encoding = Encoding::O200kBase;
+        for budget in [32, 256, 1024] {
+            let text = "A source document records evidence and includes café 🐱. ".repeat(900);
+            let prefix = &text[..text.floor_char_boundary(8192)];
+            let mut baseline = Vec::new();
+            let mut candidate = Vec::new();
+            for trial in 0..9 {
+                for count in [trial % 2 == 0, trial % 2 != 0] {
+                    let start = Instant::now();
+                    for _ in 0..1000 {
+                        black_box(if count {
+                            encoding.prefix_exceeds_budget(prefix, budget)
+                        } else {
+                            truncate_at_cut(encoding.tokenizer(), prefix, budget, false).is_some()
+                        });
+                    }
+                    if trial > 0 {
+                        if count {
+                            candidate.push(start.elapsed() / 1000);
+                        } else {
+                            baseline.push(start.elapsed() / 1000);
+                        }
+                    }
+                }
+            }
+            baseline.sort_unstable();
+            candidate.sort_unstable();
+            eprintln!(
+                "count-only prefix budget={budget}: baseline {:?}, candidate {:?}",
+                baseline[4], candidate[4]
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_prefix_can_only_reject_when_complete_source_exceeds_budget() {
+        for encoding in [Encoding::O200kBase, Encoding::Cl100kBase] {
+            for text in [
+                "A source document records evidence. ".repeat(900),
+                "証拠の記録 🐱 café ".repeat(900),
+                "a".repeat(30_000),
+            ] {
+                for budget in [0, 16, 256, 4096] {
+                    let prefix = &text[..text.floor_char_boundary(4096)];
+                    if encoding.prefix_exceeds_budget(prefix, budget) {
+                        assert!(encoding.count_at_most(&text, budget).is_none());
+                    }
+                    if encoding.count_at_most(&text, budget).is_some() {
+                        assert!(!encoding.prefix_exceeds_budget(prefix, budget));
+                    }
+                }
+            }
+            assert!(encoding.prefix_exceeds_budget(&"Evidence appears here. ".repeat(220), 256));
+            assert!(!encoding.prefix_exceeds_budget("short prefix", 256));
+        }
+    }
 
     #[test]
     fn safe_prefix_proves_exact_truncation_for_smaller_budgets() {

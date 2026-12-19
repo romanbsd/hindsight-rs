@@ -52,12 +52,7 @@ impl Content {
     }
 }
 
-pub(super) fn clean(mut text: String) -> String {
-    text.retain(
-        |ch| !matches!(ch, '\u{0}'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'),
-    );
-    text
-}
+pub(super) use hs_core::prompt::sanitize_text as clean;
 
 /// How to timestamp newly retained facts.
 #[derive(Clone, Debug, Default)]

@@ -34,6 +34,27 @@ pub trait Embedder: Send + Sync {
     }
 
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
+
+    /// Embed a batch using the query role, preserving input order.
+    /// # Errors
+    /// Propagates provider and vector validation failures.
+    async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        use futures_util::{StreamExt, stream::FuturesOrdered};
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut texts = texts.iter();
+        let mut pending = FuturesOrdered::new();
+        for text in texts.by_ref().take(4) {
+            pending.push_back(self.embed_query(text));
+        }
+        while let Some(vector) = pending.next().await {
+            vectors.push(vector?);
+            if let Some(text) = texts.next() {
+                pending.push_back(self.embed_query(text));
+            }
+        }
+        Ok(vectors)
+    }
+
     fn describe(&self) -> ProviderInfo;
 }
 

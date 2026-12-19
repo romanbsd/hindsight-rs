@@ -1,6 +1,11 @@
 //! Shared helpers for assembling LLM prompts.
 
-use std::borrow::Cow;
+use serde::Serialize;
+use serde_json::{Serializer, ser::Formatter};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
 
 use crate::{Error, Result};
 
@@ -24,6 +29,26 @@ impl PromptTemplate {
     /// Returns an error if a field value is missing or the field offsets do not match the text.
     pub fn render(&self, values: &[(&str, &str)]) -> Result<String> {
         let mut rendered = String::with_capacity(self.text.len());
+        self.render_fields_into(&mut rendered, |name, output| {
+            let (_, value) = values
+                .iter()
+                .find(|(field, _)| *field == name)
+                .ok_or_else(|| Error::BadRequest(format!("Missing prompt field: {name}")))?;
+            output.push_str(value);
+            Ok(())
+        })?;
+        Ok(rendered)
+    }
+
+    /// Append the template directly to an output buffer, rendering each field in place.
+    ///
+    /// # Errors
+    /// Propagates invalid template offsets and errors from the field writer.
+    pub fn render_fields_into(
+        &self,
+        output: &mut String,
+        mut field: impl FnMut(&str, &mut String) -> Result<()>,
+    ) -> Result<()> {
         let mut end = 0;
         for &(start, name) in self.fields {
             let literal = self.text.get(end..start).ok_or_else(invalid_template)?;
@@ -34,16 +59,12 @@ impl PromptTemplate {
                 .and_then(|text| text.strip_prefix(name))
                 .and_then(|text| text.strip_prefix('}'))
                 .ok_or_else(invalid_template)?;
-            let (_, value) = values
-                .iter()
-                .find(|(field, _)| *field == name)
-                .ok_or_else(|| Error::BadRequest(format!("Missing prompt field: {name}")))?;
-            rendered.push_str(literal);
-            rendered.push_str(value);
+            output.push_str(literal);
+            field(name, output)?;
             end = self.text.len() - remaining.len();
         }
-        rendered.push_str(&self.text[end..]);
-        Ok(rendered)
+        output.push_str(&self.text[end..]);
+        Ok(())
     }
 }
 
@@ -99,6 +120,57 @@ pub fn truncate_context_for_prompt(context: Option<&str>) -> Option<Cow<'_, str>
                 Cow::Owned(format!("{}...", &text[..end]))
             })
     })
+}
+
+/// Serialize an in-memory JSON value using Python's non-ASCII-escaped spacing.
+///
+/// # Panics
+/// Panics if the supplied value fails to serialize.
+#[must_use]
+pub fn python_json<T: Serialize + ?Sized>(value: &T) -> String {
+    let mut bytes = Vec::new();
+    // A JSON Value is serializable, and writing to a Vec cannot fail.
+    value
+        .serialize(&mut Serializer::with_formatter(&mut bytes, PythonSpacing))
+        .expect("JSON value serializes into memory");
+    String::from_utf8(bytes).expect("JSON serialization emits valid UTF-8")
+}
+
+struct PythonSpacing;
+
+impl Formatter for PythonSpacing {
+    fn begin_array_value<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.begin_array_value(writer, first)
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// Remove control characters that cannot appear in persisted memory text.
+#[must_use]
+pub fn sanitize_text(mut text: String) -> String {
+    text.retain(
+        |ch| !matches!(ch, '\u{0}'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'),
+    );
+    text
 }
 
 #[cfg(test)]

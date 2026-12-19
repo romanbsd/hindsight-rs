@@ -46,6 +46,23 @@ pub struct BankStats {
     pub pending_operations: i64,
 }
 
+pub(crate) async fn bank_identity_in(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    bank: &str,
+    locked: bool,
+) -> Result<Option<Uuid>> {
+    let lock = if locked { " FOR KEY SHARE" } else { "" };
+    sqlx::query_scalar(&format!(
+        "SELECT internal_id FROM {} WHERE bank_id=$1{lock}",
+        s.qualify("banks")
+    ))
+    .bind(bank)
+    .fetch_optional(conn)
+    .await
+    .map_err(db)
+}
+
 impl PgStore {
     /// Read one bank by canonical ID.
     ///
@@ -55,6 +72,14 @@ impl PgStore {
     pub async fn get_bank(&self, s: &Schema<'_>, bank: &str) -> Result<Option<Bank>> {
         let mut conn = self.acquire().await?;
         get_bank_in(&mut conn, s, bank).await
+    }
+
+    /// Read the bank incarnation without fetching its configuration or profile.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn get_bank_identity(&self, s: &Schema<'_>, bank: &str) -> Result<Option<Uuid>> {
+        let mut conn = self.acquire().await?;
+        bank_identity_in(&mut conn, s, bank, false).await
     }
 
     /// Read the bank profile consumed by prompts without decoding configuration
@@ -258,6 +283,26 @@ impl PgStore {
     ) -> Result<u64> {
         self.with_bank_commit(s, bank, async |tx| {
             let table = s.qualify("memory_units");
+            if let Some(kind) = fact.filter(|kind| *kind != FactType::Observation) {
+                let ids: Vec<hs_core::types::MemoryId> = sqlx::query_scalar(&format!(
+                    "SELECT id FROM {table} WHERE bank_id=$1 AND fact_type=$2"
+                ))
+                .bind(bank)
+                .bind(PgFactType(kind))
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+                crate::retain::invalidate_retain_observations(tx, s, bank, &ids).await?;
+            } else {
+                sqlx::query(&format!(
+                    "DELETE FROM {} WHERE bank_id=$1",
+                    s.qualify("observation_history")
+                ))
+                .bind(bank)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            }
             Ok(sqlx::query(&format!(
                 "DELETE FROM {table} WHERE bank_id = $1 AND ($2::text IS NULL OR fact_type = $2)"
             ))

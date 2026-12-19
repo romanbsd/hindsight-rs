@@ -302,6 +302,7 @@ impl PgStore {
             .fetch_all(&mut **tx)
             .await
             .map_err(db)?;
+            crate::retain::invalidate_retain_observations(tx, s, bank, &affected).await?;
             sqlx::query(&format!(
                 "DELETE FROM {docs} WHERE bank_id = $1 AND id = ANY($2)"
             ))

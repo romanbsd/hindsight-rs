@@ -1,6 +1,7 @@
 //! PostgreSQL storage for Hindsight.
 
 mod banks;
+mod consolidation;
 mod discovery;
 mod documents;
 mod entities;
@@ -22,11 +23,17 @@ mod vectors;
 mod webhooks;
 
 pub use banks::{BankDefaults, BankListFilter, BankPatch, BankStats};
+pub use consolidation::{
+    ConsolidationEvidence, ConsolidationEvidencePrefix, ConsolidationHeader, ConsolidationHit,
+    ConsolidationProbe, ConsolidationSearch, ConsolidationTask, ConsolidationTwinProbe,
+    ConsolidationUnit,
+};
 pub use discovery::{BankWork, CronModel};
 pub use documents::{ChunkWrite, DocumentListFilter, DocumentVersion, RetainChunk};
 pub use entities::{Cooccurrence, EntityCandidate, EntityGraph, NewEntity, RetainEntityCandidate};
 pub use migrations::run_migrations;
 pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
+pub use observations::{ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite};
 pub use operations::{NewOperation, OperationOutcome};
 pub use pages::{
     KnowledgePage, KnowledgePageKind, ReflectPage, ReflectPageQuery, ReflectPageRead,

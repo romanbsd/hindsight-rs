@@ -107,8 +107,10 @@ impl PgStore {
                WHERE a.status='pending' AND a.task_payload IS NOT NULL
                  AND (a.next_retry_at IS NULL OR a.next_retry_at <= now())
                  AND (cardinality($2::text[])=0 OR a.operation_type=ANY($2))
-                 AND (a.serialization_key IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM {table} p WHERE p.bank_id=a.bank_id AND p.serialization_key=a.serialization_key
+                 AND ((a.serialization_key IS NULL AND a.operation_type<>'consolidation') OR NOT EXISTS (
+                    SELECT 1 FROM {table} p WHERE p.bank_id=a.bank_id AND
+                    coalesce(p.serialization_key,CASE WHEN p.operation_type='consolidation' THEN 'consolidation' END)=
+                    coalesce(a.serialization_key,CASE WHEN a.operation_type='consolidation' THEN 'consolidation' END)
                     AND (p.status='processing' OR (p.status='pending' AND p.task_payload IS NOT NULL
                      AND (p.created_at,p.operation_id)<(a.created_at,a.operation_id)))
                  ))

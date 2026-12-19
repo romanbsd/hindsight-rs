@@ -122,6 +122,7 @@ type DateCell = Arc<OnceCell<Option<hs_models::dates::TemporalWindow>>>;
 #[derive(Default)]
 pub(crate) struct QueryEntry {
     embedding: OnceCell<Arc<Vec<f32>>>,
+    embedding_gate: Mutex<()>,
     dates: Mutex<HashMap<jiff::civil::Date, DateCell>>,
 }
 
@@ -136,12 +137,148 @@ impl QueryAnalysis {
     }
 }
 
+// Each role has a separate, bounded cache for consolidation rounds.
+// Queries and documents can use different model prefixes.
+#[derive(Default)]
+pub(crate) struct RoundEmbeddingCache {
+    cache: Mutex<RoundEmbeddingEntries>,
+    query_role: bool,
+}
+
+#[derive(Default)]
+struct RoundEmbeddingEntries {
+    vectors: HashMap<String, Arc<QueryEntry>>,
+    reserved_bytes: usize,
+}
+
+impl RoundEmbeddingCache {
+    pub(crate) fn queries() -> Self {
+        Self {
+            query_role: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn embeddings(
+        &self,
+        embedder: &dyn Embedder,
+        texts: &[&str],
+    ) -> Result<Vec<Arc<Vec<f32>>>> {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let (entries, ordered) = {
+            let mut cache = self.cache.lock().await;
+            collect_embedding_entries(texts, |text| {
+                if let Some(entry) = cache.vectors.get(text) {
+                    return entry.clone();
+                }
+                let entry = Arc::new(QueryEntry::default());
+                let bytes = text
+                    .len()
+                    .saturating_add(
+                        embedder
+                            .dimension()
+                            .saturating_mul(std::mem::size_of::<f32>()),
+                    )
+                    .saturating_add(
+                        std::mem::size_of::<QueryEntry>() + std::mem::size_of::<String>(),
+                    );
+                if cache.reserved_bytes.saturating_add(bytes) <= MAX_BYTES {
+                    cache.reserved_bytes += bytes;
+                    cache.vectors.insert(text.to_owned(), entry.clone());
+                }
+                entry
+            })
+        };
+        embed_entries(embedder, entries, ordered, !self.query_role).await
+    }
+}
+
+type LexicalEntries<'a> = std::collections::BTreeMap<&'a str, Arc<QueryEntry>>;
+fn collect_embedding_entries<'a>(
+    texts: &[&'a str],
+    mut entry: impl FnMut(&str) -> Arc<QueryEntry>,
+) -> (LexicalEntries<'a>, Vec<Arc<QueryEntry>>) {
+    let mut entries = LexicalEntries::new();
+    let mut ordered = Vec::with_capacity(texts.len());
+    for &text in texts {
+        let entry = entries.entry(text).or_insert_with(|| entry(text));
+        ordered.push(entry.clone());
+    }
+    (entries, ordered)
+}
+
+async fn embed_entries(
+    embedder: &dyn Embedder,
+    entries: LexicalEntries<'_>,
+    ordered: Vec<Arc<QueryEntry>>,
+    document: bool,
+) -> Result<Vec<Arc<Vec<f32>>>> {
+    let mut guards = Vec::new();
+    let mut missing = Vec::new();
+    for (&query, entry) in &entries {
+        if entry.embedding.get().is_none() {
+            let guard = entry.embedding_gate.lock().await;
+            if entry.embedding.get().is_none() {
+                guards.push(guard);
+                missing.push((query, entry));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let texts: Vec<_> = missing
+            .iter()
+            .map(|(query, _)| (*query).to_owned())
+            .collect();
+        let vectors = if document {
+            embedder.embed_documents_owned(texts).await?
+        } else {
+            embedder.embed_queries(&texts).await?
+        };
+        if vectors.len() != missing.len()
+            || vectors.iter().any(|vector| {
+                vector.len() != embedder.dimension()
+                    || vector.iter().any(|value| !value.is_finite())
+            })
+        {
+            return Err(Error::Upstream(
+                if document {
+                    "Invalid consolidation embeddings"
+                } else {
+                    "Invalid batch query embeddings"
+                }
+                .into(),
+            ));
+        }
+        for ((_, entry), vector) in missing.into_iter().zip(vectors) {
+            entry
+                .embedding
+                .get_or_init(|| async { Arc::new(vector) })
+                .await;
+        }
+    }
+    drop(guards);
+    ordered
+        .into_iter()
+        .map(|entry| {
+            entry
+                .embedding
+                .get()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Missing embedding after batch analysis").into())
+        })
+        .collect()
+}
+
 impl QueryEntry {
     pub(crate) async fn embedding(
         &self,
         embedder: &dyn Embedder,
         query: &str,
     ) -> Result<Arc<Vec<f32>>> {
+        if let Some(vector) = self.embedding.get() {
+            return Ok(vector.clone());
+        }
+        let _guard = self.embedding_gate.lock().await;
         self.embedding
             .get_or_try_init(async || embedder.embed_query(query).await.map(Arc::new))
             .await
@@ -164,6 +301,82 @@ impl QueryEntry {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct QueryFixture {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        fail: std::sync::atomic::AtomicBool,
+        malformed: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Embedder for QueryFixture {
+        fn dimension(&self) -> usize {
+            1
+        }
+        async fn embed_documents(&self, _: &[String]) -> Result<Vec<Vec<f32>>> {
+            panic!("Expected query-role embeddings")
+        }
+        async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+            Ok(self.embed_queries(&[text.to_owned()]).await?.remove(0))
+        }
+        async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.calls.lock().unwrap().push(texts.to_vec());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if self.fail.swap(false, Ordering::Relaxed) {
+                return Err(Error::Upstream("fixture".into()));
+            }
+            if self.malformed.swap(false, Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            #[allow(clippy::cast_precision_loss)]
+            Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+        }
+        fn describe(&self) -> hs_models::embed::ProviderInfo {
+            hs_models::embed::ProviderInfo {
+                provider: "fixture",
+                model: "query".into(),
+                dimension: 1,
+            }
+        }
+    }
+    #[tokio::test]
+    async fn batch_query_analysis_shares_overlapping_queries_and_retries_failures() {
+        let cache = RoundEmbeddingCache::queries();
+        let embedder = QueryFixture::default();
+        let (left, right) = tokio::join!(
+            cache.embeddings(&embedder, &["bb", "a", "bb"]),
+            cache.embeddings(&embedder, &["ccc", "a"])
+        );
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(
+            (left[0].as_slice(), left[1].as_slice(), right[0].as_slice()),
+            (&[2.0][..], &[1.0][..], &[3.0][..])
+        );
+        assert!(Arc::ptr_eq(&left[0], &left[2]));
+        assert!(Arc::ptr_eq(&left[1], &right[1]));
+        assert!(Arc::ptr_eq(
+            &left[0],
+            &cache.embeddings(&embedder, &["bb"]).await.unwrap()[0]
+        ));
+        let calls = embedder.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().flatten().count(), 3);
+        embedder.fail.store(true, Ordering::Relaxed);
+        assert!(cache.embeddings(&embedder, &["new", "a"]).await.is_err());
+        let retry = cache.embeddings(&embedder, &["new", "a"]).await.unwrap();
+        assert_eq!(retry[0].as_slice(), &[3.0]);
+        assert!(Arc::ptr_eq(&retry[1], &left[1]));
+        assert_eq!(
+            &embedder.calls.lock().unwrap()[2..],
+            &[vec!["new"], vec!["new"]]
+        );
+        embedder.malformed.store(true, Ordering::Relaxed);
+        assert!(cache.embeddings(&embedder, &["invalid"]).await.is_err());
+        assert_eq!(
+            cache.embeddings(&embedder, &["invalid"]).await.unwrap()[0].as_slice(),
+            &[7.0]
+        );
+    }
 
     #[tokio::test]
     async fn temporal_analysis_shares_successes_by_query_and_day_but_retries_errors() {
@@ -236,5 +449,204 @@ mod tests {
                 .unwrap(),
             Some(window)
         );
+    }
+}
+
+#[cfg(test)]
+mod document_benchmark {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Instant,
+    };
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    #[derive(Default)]
+    struct RoleEmbedder {
+        documents: AtomicUsize,
+        queries: AtomicUsize,
+        invalid: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Embedder for RoleEmbedder {
+        fn dimension(&self) -> usize {
+            2
+        }
+        async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.documents.fetch_add(texts.len(), Ordering::Relaxed);
+            if self.invalid.load(Ordering::Relaxed) {
+                return Ok(vec![vec![f32::NAN, 0.0]; texts.len()]);
+            }
+            Ok(texts
+                .iter()
+                .map(|text| vec![if text == "alpha" { 1.0 } else { 2.0 }, 0.0])
+                .collect())
+        }
+        async fn embed_query(&self, _: &str) -> Result<Vec<f32>> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![0.0, 1.0])
+        }
+        fn describe(&self) -> hs_models::embed::ProviderInfo {
+            hs_models::embed::ProviderInfo {
+                provider: "fixture",
+                model: "roles".into(),
+                dimension: 2,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn document_cache_reuses_successful_vectors_within_its_role_and_budget() {
+        let documents = RoundEmbeddingCache::default();
+        let queries = RoundEmbeddingCache::queries();
+        let embedder = RoleEmbedder::default();
+        let vectors = documents
+            .embeddings(&embedder, &["beta", "alpha", "beta"])
+            .await
+            .unwrap();
+        assert_eq!(vectors[0].as_slice(), &[2.0, 0.0]);
+        assert_eq!(vectors[1].as_slice(), &[1.0, 0.0]);
+        assert!(Arc::ptr_eq(&vectors[0], &vectors[2]));
+        assert_eq!(
+            queries.embeddings(&embedder, &["alpha"]).await.unwrap()[0].as_slice(),
+            &[0.0, 1.0]
+        );
+        assert!(Arc::ptr_eq(
+            &vectors[1],
+            &documents.embeddings(&embedder, &["alpha"]).await.unwrap()[0]
+        ));
+        assert_eq!(embedder.documents.load(Ordering::Relaxed), 2);
+        assert_eq!(embedder.queries.load(Ordering::Relaxed), 1);
+        embedder.invalid.store(true, Ordering::Relaxed);
+        assert!(documents.embeddings(&embedder, &["retry"]).await.is_err());
+        embedder.invalid.store(false, Ordering::Relaxed);
+        assert!(documents.embeddings(&embedder, &["retry"]).await.is_ok());
+        documents.cache.lock().await.reserved_bytes = 16 * 1024 * 1024;
+        let first = documents
+            .embeddings(&embedder, &["over budget", "over budget"])
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first[0], &first[1]));
+        let second = documents
+            .embeddings(&embedder, &["over budget"])
+            .await
+            .unwrap();
+        assert_eq!(first[0], second[0]);
+        assert!(!Arc::ptr_eq(&first[0], &second[0]));
+        assert_eq!(embedder.documents.load(Ordering::Relaxed), 6);
+        queries.cache.lock().await.reserved_bytes = 16 * 1024 * 1024;
+        let one = queries.embeddings(&embedder, &["uncached"]).await.unwrap();
+        let two = queries.embeddings(&embedder, &["uncached"]).await.unwrap();
+        assert_eq!(one[0], two[0]);
+        assert!(!Arc::ptr_eq(&one[0], &two[0]));
+        assert_eq!(embedder.queries.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "release document-role embedding cache benchmark"]
+    async fn benchmark_document_embedding_reuse() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let measuring = Arc::new(AtomicBool::new(false));
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with({
+                let calls = calls.clone();
+                let measuring = measuring.clone();
+                move |request: &Request| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    if measuring.load(Ordering::Relaxed) {
+                        assert_eq!(body["model"], "document-role");
+                    }
+                    let data: Vec<_> = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(index, input)| {
+                            let text = input.as_str().unwrap();
+                            if measuring.load(Ordering::Relaxed) {
+                                assert!(text.starts_with("d: "));
+                            }
+                            json!({"index":index,"embedding":[text.len(),1]})
+                        })
+                        .collect();
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data":data}))
+                        .set_delay(Duration::from_millis(12))
+                }
+            })
+            .mount(&server)
+            .await;
+        let cfg:HindsightConfig=serde_json::from_value(json!({"embeddings_provider":"openai","embeddings_openai_base_url":format!("{}/v1",server.uri()),
+            "embeddings_openai_api_key":"fixture","embeddings_openai_dimensions":2,"embeddings_openai_batch_size":32,
+            "embeddings_openai_model":"document-role","query_embeddings_openai_model":"query-role","embeddings_passage_prefix":"d: ","embeddings_query_prefix":"q: "})).unwrap();
+        let embedder = hs_models::embed::from_config(&cfg).await.unwrap();
+        measuring.store(true, Ordering::Relaxed);
+        for repeated in [false, true] {
+            let input: Vec<Vec<_>> = (0..4)
+                .map(|pass| {
+                    (0..8)
+                        .map(|n| {
+                            format!(
+                                "document {} revision {}",
+                                "x".repeat(n + 1),
+                                "r".repeat(if repeated { 1 } else { pass + 1 })
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            let mut expected = None;
+            for trial in 0..7 {
+                for cached in [trial % 2 == 0, trial % 2 != 0] {
+                    let analysis = RoundEmbeddingCache::default();
+                    let before = calls.load(Ordering::Relaxed);
+                    let start = Instant::now();
+                    let mut vectors = Vec::new();
+                    for batch in &input {
+                        if cached {
+                            let texts: Vec<_> = batch.iter().map(String::as_str).collect();
+                            vectors.extend(
+                                analysis
+                                    .embeddings(embedder.as_ref(), &texts)
+                                    .await
+                                    .unwrap()
+                                    .into_iter()
+                                    .map(|vector| vector.as_ref().clone()),
+                            );
+                        } else {
+                            vectors.extend(embedder.embed_documents(batch).await.unwrap());
+                        }
+                    }
+                    assert_eq!(&vectors, expected.get_or_insert_with(|| vectors.clone()));
+                    assert_eq!(
+                        calls.load(Ordering::Relaxed) - before,
+                        if repeated && cached { 1 } else { 4 }
+                    );
+                    if trial > 0 {
+                        if cached {
+                            new.push(start.elapsed());
+                        } else {
+                            old.push(start.elapsed());
+                        }
+                    }
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            eprintln!(
+                "document cache repeated={repeated}: {:?} -> {:?}",
+                old[3], new[3]
+            );
+        }
     }
 }

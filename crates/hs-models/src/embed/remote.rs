@@ -476,6 +476,10 @@ impl Embedder for RemoteEmbedder {
         single_vector(self.embed(&[text.to_owned()], InputRole::Query).await?)
     }
 
+    async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(texts, InputRole::Query).await
+    }
+
     fn describe(&self) -> ProviderInfo {
         self.info.clone()
     }

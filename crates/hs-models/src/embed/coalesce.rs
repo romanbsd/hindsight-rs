@@ -74,6 +74,10 @@ impl Embedder for CoalescingEmbedder {
         self.inner.embed_query(text).await
     }
 
+    async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.inner.embed_queries(texts).await
+    }
+
     fn describe(&self) -> ProviderInfo {
         self.inner.describe()
     }

@@ -83,6 +83,25 @@ async fn local_models_match_python_reference() {
         .unwrap();
     let query = onnx.embed_query(&golden.query).await.unwrap();
     assert!(cosine(&query, &expected) >= 0.999);
+    let queries = [
+        golden.query.clone(),
+        golden.texts[0].clone(),
+        golden.texts[1].clone(),
+    ];
+    let mut batch_cosine = 1.0_f64;
+    for backend in [onnx.as_ref(), &coalescer as &dyn Embedder] {
+        let vectors = backend.embed_queries(&queries).await.unwrap();
+        assert_eq!(vectors.len(), queries.len());
+        for (text, vector) in queries.iter().zip(vectors) {
+            let direct = backend.embed_query(text).await.unwrap();
+            batch_cosine = batch_cosine.min(cosine(&vector, &direct));
+        }
+    }
+    assert!(
+        batch_cosine >= 0.999,
+        "query batch minimum cosine {batch_cosine}"
+    );
+    println!("Local and ONNX query batch minimum cosine {batch_cosine:.6}");
     let reranker = rerank::from_config(&config).await.unwrap();
     let scores = reranker
         .rerank(&golden.query, &golden.texts)

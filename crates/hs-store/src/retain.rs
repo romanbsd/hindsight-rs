@@ -11,7 +11,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::{
-    DocumentVersion, NewLink, NewOperation, PgStore, PgTx, Schema, db, from_pg_time, to_pg_time,
+    DocumentVersion, NewLink, PgStore, PgTx, Schema, db, from_pg_time, to_pg_time,
     units::{LINK_ROWS, LinkColumns, archive_units},
 };
 
@@ -156,14 +156,7 @@ impl PgStore {
         document: &str,
         prior: Option<&DocumentVersion>,
     ) -> Result<()> {
-        let identity: Option<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT internal_id FROM {} WHERE bank_id=$1 FOR KEY SHARE",
-            s.qualify("banks")
-        ))
-        .bind(bank)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
+        let identity = crate::banks::bank_identity_in(tx, s, bank, true).await?;
         if identity != Some(bank_identity) {
             return Err(Error::NotFound("Retain bank no longer exists".into()));
         }
@@ -705,24 +698,7 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
     ) -> Result<()> {
-        let pending: bool = sqlx::query_scalar(&format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE bank_id=$1 AND operation_type='consolidation' AND status='pending')",
-            s.qualify("async_operations")
-        )).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
-        if !pending {
-            Self::insert_operation_in(
-                tx,
-                s,
-                bank,
-                &NewOperation {
-                    id: Uuid::new_v4(),
-                    operation_type: "consolidation".into(),
-                    payload: json!({"type":"consolidation","bank_id":bank}),
-                    serialization_key: None,
-                },
-            )
-            .await?;
-        }
+        Self::enqueue_consolidation_in(tx, s, bank, &crate::ConsolidationTask::default()).await?;
         Ok(())
     }
 }
@@ -816,7 +792,7 @@ fn append_neighbors(
     Ok(())
 }
 
-async fn invalidate_retain_observations(
+pub(crate) async fn invalidate_retain_observations(
     tx: &mut PgTx,
     s: &Schema<'_>,
     bank: &str,
@@ -831,6 +807,15 @@ async fn invalidate_retain_observations(
         )).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?;
     if !stale.is_empty() {
         archive_units(tx, s, bank, &stale, Some("source_updated")).await?;
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
+            s.qualify("observation_history")
+        ))
+        .bind(bank)
+        .bind(&stale)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
         sqlx::query(&format!(
             "WITH removed AS (
                     DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2) RETURNING source_memory_ids

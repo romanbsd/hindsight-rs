@@ -4,6 +4,7 @@ pub mod config;
 pub mod cpu;
 pub mod error;
 pub mod prompt;
+pub mod scopes;
 pub mod time;
 pub mod tokens;
 pub mod types;

@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use hs_core::{
     Error, Result,
@@ -145,6 +148,8 @@ struct FactPayload<'a> {
     text_signals: Option<&'a str>,
     source_memory_ids: &'a [MemoryId],
     attachment_ids: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_count: Option<i32>,
 }
 
 /// Prepared fact identities and wire projections, borrowing their source rows.
@@ -155,15 +160,57 @@ pub struct FactBatch<'a> {
     shared: Vec<Json<SharedFactFields<'a>>>,
     payloads: Vec<Json<FactPayload<'a>>>,
     affected: Vec<FactType>,
+    observation_proofs: bool,
 }
 
-/// Fact arguments encoded before entering the document commit transaction.
+/// Fact arguments encoded before entering the bank commit transaction.
 /// Entity IDs are appended after PostgreSQL resolves their canonical identities.
 pub struct EncodedFactBatch<'a> {
-    bank: &'a str,
-    ids: &'a [MemoryId],
-    affected: &'a [FactType],
+    bank: Cow<'a, str>,
+    ids: Cow<'a, [MemoryId]>,
+    affected: Cow<'a, [FactType]>,
+    observation_proofs: bool,
     arguments: PgArguments,
+}
+
+impl EncodedFactBatch<'_> {
+    /// Detach the encoded arguments from their planning rows, retaining only
+    /// the small identity and index metadata needed for insertion.
+    #[must_use]
+    pub fn into_owned(self) -> EncodedFactBatch<'static> {
+        EncodedFactBatch {
+            bank: Cow::Owned(self.bank.into_owned()),
+            ids: Cow::Owned(self.ids.into_owned()),
+            affected: Cow::Owned(self.affected.into_owned()),
+            observation_proofs: self.observation_proofs,
+            arguments: self.arguments,
+        }
+    }
+
+    /// Number of rows in this encoded batch.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether this batch contains no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(crate) fn matches_observations(&self, bank: &str, entity_count: usize) -> bool {
+        self.bank == bank && self.observation_proofs && self.ids.len() == entity_count
+    }
+
+    pub(crate) fn has_embeddings(&self) -> bool {
+        !self.affected.is_empty()
+    }
+}
+
+pub(crate) fn distinct_proof_count(sources: &[MemoryId]) -> Result<i32> {
+    let distinct = sources.iter().collect::<HashSet<_>>().len();
+    i32::try_from(distinct).map_err(|error| anyhow::Error::from(error).into())
 }
 
 impl<'a> FactBatch<'a> {
@@ -202,6 +249,7 @@ impl<'a> FactBatch<'a> {
                 text_signals: fact.text_signals.as_deref(),
                 source_memory_ids: fact.source_memory_ids,
                 attachment_ids: fact.attachment_ids,
+                proof_count: None,
             }));
         }
         Self {
@@ -209,6 +257,7 @@ impl<'a> FactBatch<'a> {
             embeddings: facts.iter().map(|fact| fact.embedding).collect(),
             shared,
             payloads,
+            observation_proofs: false,
             affected: FACT_TYPES
                 .into_iter()
                 .filter(|kind| {
@@ -218,6 +267,24 @@ impl<'a> FactBatch<'a> {
                 })
                 .collect(),
         }
+    }
+
+    /// Prepare observation inserts with their distinct source proof count.
+    /// # Errors
+    /// Rejects non-observations and unrepresentable proof counts.
+    pub fn observations(facts: &'a [FactWrite<'a>]) -> Result<Self> {
+        if facts
+            .iter()
+            .any(|fact| fact.fact_type != FactType::Observation)
+        {
+            return Err(Error::BadRequest("Expected an observation".into()));
+        }
+        let mut batch = Self::new(facts);
+        batch.observation_proofs = true;
+        for (payload, fact) in batch.payloads.iter_mut().zip(facts) {
+            payload.0.proof_count = Some(distinct_proof_count(fact.source_memory_ids)?);
+        }
+        Ok(batch)
     }
 
     /// Fact identities, in insertion order.
@@ -390,7 +457,7 @@ impl PgStore {
                 .add(bank)
                 .map_err(|error| db(sqlx::Error::Encode(error)))?;
             arguments
-                .add(&batch.ids)
+                .add(batch.ids.as_slice())
                 .map_err(|error| db(sqlx::Error::Encode(error)))?;
             arguments
                 .add(&batch.embeddings)
@@ -406,9 +473,10 @@ impl PgStore {
                 .map_err(|error| db(sqlx::Error::Encode(error)))?;
         }
         Ok(EncodedFactBatch {
-            bank,
-            ids: &batch.ids,
-            affected: &batch.affected,
+            bank: Cow::Borrowed(bank),
+            ids: Cow::Borrowed(&batch.ids),
+            affected: Cow::Borrowed(&batch.affected),
+            observation_proofs: batch.observation_proofs,
             arguments,
         })
     }
@@ -423,13 +491,28 @@ impl PgStore {
         batch: EncodedFactBatch<'_>,
         entities: &[&[EntityId]],
     ) -> Result<()> {
+        let (bank, affected) = self
+            .insert_encoded_fact_rows(tx, s, batch, entities)
+            .await?;
+        self.enqueue_vector_indexes_in(tx, s, &bank, &affected)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn insert_encoded_fact_rows<'a>(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        batch: EncodedFactBatch<'a>,
+        entities: &[&[EntityId]],
+    ) -> Result<(Cow<'a, str>, Cow<'a, [FactType]>)> {
         if entities.len() != batch.ids.len() {
             return Err(Error::BadRequest(
                 "Fact and entity lists must have the same length".into(),
             ));
         }
         if batch.ids.is_empty() {
-            return Ok(());
+            return Ok((batch.bank, batch.affected));
         }
         let (unit_ids, entity_ids): (Vec<_>, Vec<_>) = batch
             .ids
@@ -451,9 +534,7 @@ impl PgStore {
         if let Some(problem) = problem {
             return Err(Error::BadRequest(problem));
         }
-        self.enqueue_vector_indexes_in(tx, s, batch.bank, batch.affected)
-            .await?;
-        Ok(())
+        Ok((batch.bank, batch.affected))
     }
 
     /// Insert graph links whose units and optional entity belong to the same bank.
@@ -578,12 +659,25 @@ impl PgStore {
     ) -> Result<MemoryUnit> {
         self.with_bank_commit(s, bank, async |tx| {
             let ids = [id];
+            let prior = get_units_in(tx, s, bank, &ids).await?.into_iter().next()
+                .ok_or_else(|| Error::NotFound("Memory does not exist in the bank".into()))?;
+            let invalidate = prior.fact_type != FactType::Observation && (prior.text != edit.text
+                || prior.context != edit.context
+                || hs_core::scopes::write_scopes(&prior.tags, prior.observation_scopes.as_ref())?
+                    != hs_core::scopes::write_scopes(&edit.tags, prior.observation_scopes.as_ref())?);
+            if invalidate {
+                crate::retain::invalidate_retain_observations(tx, s, bank, &ids).await?;
+            }
             archive_units(tx, s, bank, &ids, edit.reason.as_deref()).await?;
             let table = s.qualify("memory_units");
             let sv = search_vector("$8", "fact_type", "$3", "$4", "$5");
             let row = sqlx::query(&format!(
                 "UPDATE {table} SET text=$3, context=$4, text_signals=$5, embedding=$6, tags=$7,
-                 search_vector={sv}, edited_at=clock_timestamp(), updated_at=clock_timestamp()
+                 search_vector={sv}, edited_at=clock_timestamp(), updated_at=clock_timestamp(),
+                 consolidated_at=CASE WHEN $9 THEN NULL ELSE consolidated_at END,
+                 consolidation_failed_at=CASE WHEN $9 THEN NULL ELSE consolidation_failed_at END,
+                 consolidation_outage_failures=CASE WHEN $9 THEN NULL ELSE consolidation_outage_failures END,
+                 consolidation_outage_at=CASE WHEN $9 THEN NULL ELSE consolidation_outage_at END
                  WHERE bank_id=$1 AND id=$2 RETURNING *, search_vector::text AS search_vector_text",
             ))
             .bind(bank)
@@ -594,6 +688,7 @@ impl PgStore {
             .bind(&edit.embedding)
             .bind(&edit.tags)
             .bind(&self.text_search_language)
+            .bind(invalidate)
             .fetch_optional(&mut **tx)
             .await
             .map_err(db)?
@@ -622,6 +717,16 @@ impl PgStore {
         }
         self.with_bank_commit(s, bank, async |tx| {
             // D-066: a fact deletion invalidates concurrent document retain plans.
+            crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
+            sqlx::query(&format!(
+                "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
+                s.qualify("observation_history")
+            ))
+            .bind(bank)
+            .bind(ids)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
             let deleted = sqlx::query_scalar(&format!(
                 "WITH deleted AS (
                    DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2) RETURNING id,document_id
@@ -740,7 +845,7 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
            CROSS JOIN LATERAL jsonb_to_record(u.payload) r(shared_index bigint, text text,
              event_date timestamptz, occurred_start timestamptz, occurred_end timestamptz, mentioned_at timestamptz,
              fact_type text, chunk_id text, tags varchar[], source_memory_ids uuid[],
-             text_signals text, attachment_ids text[])
+             text_signals text, attachment_ids text[], proof_count integer)
            JOIN shared f ON f.position=r.shared_index
          ), links AS (
            SELECT * FROM unnest($7::uuid[], $8::uuid[]) AS link(unit_id, entity_id)
@@ -762,10 +867,10 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
          ), inserted AS (
            INSERT INTO {units} (id, bank_id, document_id, text, embedding, context, event_date,
              occurred_start, occurred_end, mentioned_at, fact_type, metadata, chunk_id, tags,
-             source_memory_ids, observation_scopes, text_signals, attachment_ids, search_vector)
+             source_memory_ids, observation_scopes, text_signals, attachment_ids, search_vector, proof_count)
            SELECT r.id, $1, r.document_id, r.text, r.embedding, r.context, r.event_date,
              r.occurred_start, r.occurred_end, r.mentioned_at, r.fact_type, r.metadata, r.chunk_id, r.tags,
-             r.source_memory_ids, r.observation_scopes, r.text_signals, r.attachment_ids, {vector}
+             r.source_memory_ids, r.observation_scopes, r.text_signals, r.attachment_ids, {vector}, coalesce(r.proof_count,1)
            FROM records r CROSS JOIN validation WHERE validation.problem IS NULL
            RETURNING id
          ), postings AS (
