@@ -1,7 +1,8 @@
 use std::{
     borrow::Cow,
     fmt::Write,
-    sync::{Arc, LazyLock},
+    ops::Range,
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 use hs_core::{
@@ -34,6 +35,9 @@ const NEIGHBOUR_REMINDER: &str = "\n\nExtract facts ONLY from what the Content s
 static SCHEMAS: LazyLock<std::result::Result<Value, serde_json::Error>> =
     LazyLock::new(|| serde_json::from_str(include_str!("schemas.json")));
 
+// Only finite, uncustomized combinations use a process-wide cache.
+static STATIC_PROMPTS: [OnceLock<Arc<ExtractionPrompt>>; 24] = [const { OnceLock::new() }; 24];
+
 pub(super) struct ExtractionPrompt {
     pub(super) system: String,
     pub(super) schema: Schema,
@@ -42,6 +46,35 @@ pub(super) struct ExtractionPrompt {
 }
 
 impl ExtractionPrompt {
+    pub(super) fn shared(
+        config: &HindsightConfig,
+        labels: &normalize::LabelRules,
+    ) -> Result<Option<Arc<Self>>> {
+        let mode = match config.retain_extraction_mode.as_str() {
+            "chunks" => return Ok(None),
+            "concise" => Some(0),
+            "verbose" => Some(1),
+            "verbatim" => Some(2),
+            _ => None,
+        };
+        let slot = mode
+            .filter(|_| config.llm_output_language.is_none() && config.entity_labels.is_none())
+            .map(|mode| {
+                &STATIC_PROMPTS[mode * 8
+                    + usize::from(config.retain_extract_causal_links)
+                    + usize::from(config.entities_allow_free_form) * 2
+                    + usize::from(config.retain_optional_fact_dimensions) * 4]
+            });
+        if let Some(prompt) = slot.and_then(OnceLock::get) {
+            return Ok(Some(Arc::clone(prompt)));
+        }
+        let prompt = Self::build(config, labels)?.map(Arc::new);
+        Ok(match (slot, prompt) {
+            (Some(slot), Some(prompt)) => Some(Arc::clone(slot.get_or_init(|| prompt))),
+            (_, prompt) => prompt,
+        })
+    }
+
     pub(super) fn build(
         config: &HindsightConfig,
         labels: &normalize::LabelRules,
@@ -155,6 +188,27 @@ pub struct ChunkPrompt<'a> {
     pub after: &'a str,
 }
 
+/// A rendered chunk prompt with the exact byte range of its own content.
+struct ChunkMessage {
+    message: String,
+    content: Range<usize>,
+}
+
+impl ChunkMessage {
+    fn with_content(&self, text: &str) -> Cow<'_, str> {
+        if text == &self.message[self.content.clone()] {
+            Cow::Borrowed(&self.message)
+        } else {
+            let mut message =
+                String::with_capacity(self.message.len() - self.content.len() + text.len());
+            message.push_str(&self.message[..self.content.start]);
+            message.push_str(text);
+            message.push_str(&self.message[self.content.end..]);
+            Cow::Owned(message)
+        }
+    }
+}
+
 impl ChunkPrompt<'_> {
     pub(super) fn user_message(
         &self,
@@ -164,6 +218,17 @@ impl ChunkPrompt<'_> {
         at: Option<Timestamp>,
         custom: bool,
     ) -> String {
+        self.chunk_message(config, input, zone, at, custom).message
+    }
+
+    fn chunk_message(
+        &self,
+        config: &HindsightConfig,
+        input: &RetainItem,
+        zone: &TimeZone,
+        at: Option<Timestamp>,
+        custom: bool,
+    ) -> ChunkMessage {
         let mut message = String::new();
         if let Some(mission) = config
             .retain_mission
@@ -217,7 +282,10 @@ impl ChunkPrompt<'_> {
                 "\n\nBEFORE THIS CHUNK (the end of the previous chunk of the same document). {NEIGHBOUR_RULE}\n<<<\n{before}\n>>>"
             );
         }
-        let _ = write!(message, "\n\nContent:\n{}", self.text);
+        message.push_str("\n\nContent:\n");
+        let start = message.len();
+        message.push_str(self.text);
+        let content_range = start..message.len();
         if limit > 0 && !self.after.is_empty() {
             let after = encoding.truncate(self.after, limit);
             let _ = write!(
@@ -244,7 +312,10 @@ impl ChunkPrompt<'_> {
                 let _ = write!(message, "\n\n{reminder}");
             }
         }
-        message
+        ChunkMessage {
+            message,
+            content: content_range,
+        }
     }
 }
 
@@ -252,33 +323,38 @@ pub(super) struct Extractor<'a> {
     pub(super) model: &'a ModelSlot,
     pub(super) permits: &'a Semaphore,
     pub(super) ctx: &'a RequestContext,
-    pub(super) budget: &'a MemoryBudget,
+    pub(super) budget: &'a Arc<MemoryBudget>,
+    pub(super) cpu_slots: &'a Arc<Semaphore>,
 }
 
-impl<'a> Extractor<'a> {
+impl Extractor<'_> {
     pub(super) async fn extract(
         &self,
         chunk: &ChunkPrompt<'_>,
-        item: &Item,
+        items: &Arc<[Item]>,
+        item_index: usize,
         at: Option<Timestamp>,
-        prompt: Option<&ExtractionPrompt>,
-    ) -> Result<(Vec<Fact>, TokenUsage, BudgetReservation<'a>)> {
+    ) -> Result<(Vec<Fact>, TokenUsage, BudgetReservation)> {
         let mut reservation = self.budget.reserve(0)?;
-        let Some(prompt) = prompt else {
+        let item = &items[item_index];
+        let Some(prompt) = item.profile.prompt.as_deref() else {
             let fact = Fact::chunk(chunk.text);
             reservation.add(fact.owned_bytes())?;
             return Ok((vec![fact], TokenUsage::default(), reservation));
         };
+        let frame = chunk.chunk_message(
+            &item.profile.config,
+            &item.input,
+            &item.zone,
+            at,
+            prompt.custom,
+        );
         let mut todo = vec![Cow::Borrowed(chunk.text)];
         let mut facts = Vec::new();
         let mut usage = TokenUsage::default();
         while let Some(part) = todo.pop() {
-            let piece = ChunkPrompt {
-                text: &part,
-                ..*chunk
-            };
             if let Some((mut entries, charge)) = self
-                .extract_once(&piece, item, at, prompt, &mut usage)
+                .extract_once(&part, &frame, items, item_index, at, &mut usage)
                 .await?
             {
                 reservation.merge(charge);
@@ -315,12 +391,19 @@ impl<'a> Extractor<'a> {
 
     async fn extract_once(
         &self,
-        chunk: &ChunkPrompt<'_>,
-        item: &Item,
+        text: &str,
+        frame: &ChunkMessage,
+        items: &Arc<[Item]>,
+        item_index: usize,
         at: Option<Timestamp>,
-        prompt: &ExtractionPrompt,
         usage: &mut TokenUsage,
-    ) -> Result<Option<(Vec<Fact>, BudgetReservation<'a>)>> {
+    ) -> Result<Option<(Vec<Fact>, BudgetReservation)>> {
+        let item = &items[item_index];
+        let prompt = item
+            .profile
+            .prompt
+            .as_ref()
+            .ok_or_else(|| Error::BadRequest("Missing retain extraction prompt".into()))?;
         // D-042/D-043: call Rig directly; repair only at the retain boundary.
         let model = self.model.model().ok_or_else(|| {
             Error::BadRequest("Retain extraction requires a configured LLM".into())
@@ -336,18 +419,12 @@ impl<'a> Extractor<'a> {
             "RETAIN_MAX_COMPLETION_TOKENS",
         )?)
         .map_err(|_| Error::BadRequest("Invalid retain completion budget".into()))?;
-        let user = chunk.user_message(
-            &item.profile.config,
-            &item.input,
-            &item.zone,
-            at,
-            prompt.custom,
-        );
+        let user = frame.with_content(text);
         let mut correction = String::new();
         for attempt in 0..=retries {
             let mut request = self
                 .model
-                .request(user.clone())
+                .request(user.as_ref())
                 .preamble(&prompt.system)
                 .max_tokens(max_tokens)
                 .output_schema(prompt.schema.clone());
@@ -372,17 +449,29 @@ impl<'a> Extractor<'a> {
             }
             let body = response.text();
             // Bound local parsing and buffering immediately after Rig decodes the response.
-            let _response = self.budget.reserve(body.len().saturating_mul(2))?;
-            if let Some(raw) = parse_envelope(&body) {
-                let mut reservation = self.budget.reserve(0)?;
-                let parsed = normalize::parse(
-                    &raw,
-                    chunk.text,
-                    item,
-                    at,
-                    &prompt.expected,
-                    &mut reservation,
-                )?;
+            let response_charge = self.budget.reserve(body.len().saturating_mul(2))?;
+            let parsed = if body.len() >= hs_core::cpu::CPU_WORK_BYTES {
+                let items = Arc::clone(items);
+                let text = text.to_owned();
+                let prompt = Arc::clone(prompt);
+                let budget = Arc::clone(self.budget);
+                hs_core::cpu::bounded_cpu(self.cpu_slots, move || {
+                    let _response = response_charge;
+                    parse_response(
+                        &body,
+                        &text,
+                        &items[item_index],
+                        at,
+                        &prompt.expected,
+                        &budget,
+                    )
+                })
+                .await??
+            } else {
+                let _response = response_charge;
+                parse_response(&body, text, item, at, &prompt.expected, self.budget)?
+            };
+            if let Some((parsed, reservation)) = parsed {
                 if parsed.malformed == 0 {
                     return Ok(Some((parsed.facts, reservation)));
                 }
@@ -410,6 +499,22 @@ impl<'a> Extractor<'a> {
             "Retain LLM did not return a facts array".into(),
         ))
     }
+}
+
+fn parse_response(
+    body: &str,
+    text: &str,
+    item: &Item,
+    at: Option<Timestamp>,
+    expected: &[String],
+    budget: &Arc<MemoryBudget>,
+) -> Result<Option<(normalize::Parsed, BudgetReservation)>> {
+    let Some(raw) = parse_envelope(body) else {
+        return Ok(None);
+    };
+    let mut reservation = budget.reserve(0)?;
+    let parsed = normalize::parse(&raw, text, item, at, expected, &mut reservation)?;
+    Ok(Some((parsed, reservation)))
 }
 
 fn parse_envelope(content: &str) -> Option<Vec<Value>> {
@@ -499,6 +604,358 @@ fn token_usage(usage: &Usage) -> TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalization_fixture() -> Arc<[Item]> {
+        let item: RetainItem =
+            serde_json::from_value(json!({"content":"Compiler source","context":"Context"}))
+                .unwrap();
+        let config = Arc::new(HindsightConfig::default());
+        super::super::prepare_items(
+            vec![("doc".into(), vec![(0, item)])],
+            &config,
+            Timestamp::UNIX_EPOCH,
+            &[],
+            false,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+    }
+
+    fn borrowed_row_response(
+        body: &str,
+        item: &Item,
+        budget: &Arc<MemoryBudget>,
+    ) -> Result<Option<(normalize::Parsed, BudgetReservation)>> {
+        #[derive(serde::Deserialize)]
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            facts: Vec<&'a serde_json::value::RawValue>,
+        }
+        let Ok(envelope) = serde_json::from_str::<Envelope<'_>>(body) else {
+            return Ok(None);
+        };
+        let expected = &item.profile.prompt.as_ref().unwrap().expected;
+        let mut reservation = budget.reserve(0)?;
+        let parsed = normalize::parse_rows(
+            envelope.facts.into_iter().map(|value| {
+                Cow::Owned(serde_json::from_str(value.get()).expect("valid benchmark row"))
+            }),
+            item.text(),
+            item,
+            None,
+            expected,
+            &mut reservation,
+        )?;
+        Ok(Some((parsed, reservation)))
+    }
+
+    fn normalization_signature(
+        parsed: &normalize::Parsed,
+    ) -> (String, usize, usize, std::collections::BTreeSet<String>) {
+        (
+            format!("{:?}", parsed.facts),
+            parsed.malformed,
+            parsed.total,
+            parsed.foreign_keys.clone(),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "release-mode retain response worker and borrowed-row normalization benchmark"]
+    async fn benchmark_normalization_worker_and_borrowed_rows() {
+        use std::time::Instant;
+        let items = normalization_fixture();
+        let slots = Arc::new(Semaphore::new(4));
+        for count in [8, 2000, 8000] {
+            let fact = json!({"what":"Compiler works with types and evidence.","when":"N/A","where":"N/A","who":"N/A","why":"N/A","entities":["Compiler","Rust"]});
+            let body: Arc<str> = serde_json::to_string(&json!({"facts":vec![fact;count]}))
+                .unwrap()
+                .into();
+            let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            let mut delays = [Vec::new(), Vec::new(), Vec::new()];
+            let reference = parse_response(
+                &body,
+                items[0].text(),
+                &items[0],
+                None,
+                &items[0].profile.prompt.as_ref().unwrap().expected,
+                &MemoryBudget::new(200 * 1024 * 1024),
+            )
+            .unwrap()
+            .unwrap();
+            let signature = normalization_signature(&reference.0);
+            for trial in 0..7 {
+                for which in [trial % 3, (trial + 1) % 3, (trial + 2) % 3] {
+                    let budget = MemoryBudget::new(200 * 1024 * 1024);
+                    let start = Instant::now();
+                    let pulse = tokio::spawn(async move { start.elapsed() });
+                    let output = match which {
+                        0 => parse_response(
+                            &body,
+                            items[0].text(),
+                            &items[0],
+                            None,
+                            &items[0].profile.prompt.as_ref().unwrap().expected,
+                            &budget,
+                        )
+                        .unwrap()
+                        .unwrap(),
+                        1 => {
+                            let items = items.clone();
+                            let body = body.clone();
+                            hs_core::cpu::bounded_cpu_if_large(&slots, body.len(), move || {
+                                parse_response(
+                                    &body,
+                                    items[0].text(),
+                                    &items[0],
+                                    None,
+                                    &items[0].profile.prompt.as_ref().unwrap().expected,
+                                    &budget,
+                                )
+                            })
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap()
+                        }
+                        _ => borrowed_row_response(&body, &items[0], &budget)
+                            .unwrap()
+                            .unwrap(),
+                    };
+                    times[which].push(start.elapsed());
+                    delays[which].push(pulse.await.unwrap());
+                    assert_eq!(normalization_signature(&output.0), signature);
+                }
+            }
+            for sample in times.iter_mut().chain(&mut delays) {
+                sample.sort_unstable();
+            }
+            println!(
+                "normalize n={count} bytes={}: eager {:?}, bounded {:?}, borrowed rows {:?}; scheduler {:?} -> {:?}",
+                body.len(),
+                times[0][3],
+                times[1][3],
+                times[2][3],
+                delays[0][3],
+                delays[1][3]
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "release-mode loopback ordered document extraction benchmark"]
+    async fn benchmark_document_extraction_overlap() {
+        use futures_util::{StreamExt, TryStreamExt, stream};
+        use std::time::{Duration, Instant};
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let provider = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions"))
+            .respond_with(|request: &Request| {
+                let source = String::from_utf8_lossy(&request.body);
+                let doc = (0..12).find(|id| source.contains(&format!("Compiler document {id}."))).unwrap();
+                let content = json!({"facts":[{"what":format!("Fact from document {doc}."),"fact_type":"world"}]}).to_string();
+                ResponseTemplate::new(200).set_delay(Duration::from_millis(10 + u64::try_from(doc%3).unwrap()*5))
+                    .set_body_json(json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture",
+                        "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}))
+            }).mount(&provider).await;
+        let config: HindsightConfig = serde_json::from_value(json!({
+            "llm":{"provider":"none"},
+            "retain_llm":{"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"}
+        })).unwrap();
+        let models = hs_models::llm::LlmModels::from_config(&config).unwrap();
+        let config = Arc::new(config);
+        let groups = (0..12)
+            .map(|id| {
+                let item =
+                    serde_json::from_value(json!({"content":format!("Compiler document {id}.")}))
+                        .unwrap();
+                (id.to_string(), vec![(id, item)])
+            })
+            .collect();
+        let documents =
+            super::super::prepare_items(groups, &config, Timestamp::UNIX_EPOCH, &[], false)
+                .unwrap();
+        let permits = Semaphore::new(4);
+        let slots = Arc::new(Semaphore::new(4));
+        let context = RequestContext::default();
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..5 {
+            let mut results = Vec::new();
+            for which in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                let extracted: Vec<_> = stream::iter(&documents)
+                    .map(|(id, items)| {
+                        let (models, permits, slots, context) =
+                            (&models, &permits, &slots, &context);
+                        async move {
+                            let budget = MemoryBudget::new(4 * 1024 * 1024);
+                            let extractor = Extractor {
+                                model: &models.retain,
+                                permits,
+                                cpu_slots: slots,
+                                ctx: context,
+                                budget: &budget,
+                            };
+                            let message = ChunkPrompt {
+                                text: items[0].text(),
+                                index: 0,
+                                total: 1,
+                                before: "",
+                                after: "",
+                            };
+                            let (facts, usage, _reservation) =
+                                extractor.extract(&message, items, 0, None).await?;
+                            Ok::<_, Error>((
+                                id.clone(),
+                                facts.into_iter().map(|fact| fact.text).collect::<Vec<_>>(),
+                                usage.total_tokens,
+                            ))
+                        }
+                    })
+                    .buffered(if which == 0 { 1 } else { 4 })
+                    .try_collect()
+                    .await
+                    .unwrap();
+                times[which].push(start.elapsed());
+                results.push(extracted);
+            }
+            assert_eq!(results[0], results[1]);
+            assert_eq!(
+                results[0]
+                    .iter()
+                    .map(|(id, _, _)| id.clone())
+                    .collect::<Vec<_>>(),
+                (0..12).map(|id| id.to_string()).collect::<Vec<_>>()
+            );
+        }
+        for sample in &mut times {
+            sample.sort_unstable();
+        }
+        println!(
+            "12 independent document extractions with ordered consumption: serial {:?}, bounded overlap {:?}",
+            times[0][2], times[1][2]
+        );
+    }
+
+    #[test]
+    fn cached_extraction_prompts_match_uncached_and_respect_customization() {
+        for mode in ["concise", "verbose", "verbatim"] {
+            for flags in 0..8 {
+                let config = HindsightConfig {
+                    retain_extraction_mode: mode.into(),
+                    retain_extract_causal_links: flags & 1 != 0,
+                    entities_allow_free_form: flags & 2 != 0,
+                    retain_optional_fact_dimensions: flags & 4 != 0,
+                    ..Default::default()
+                };
+                let labels = normalize::LabelRules::compile(None);
+                let expected = ExtractionPrompt::build(&config, &labels).unwrap().unwrap();
+                let shared = ExtractionPrompt::shared(&config, &labels).unwrap().unwrap();
+                assert_eq!(shared.system, expected.system);
+                assert_eq!(shared.schema, expected.schema);
+                assert_eq!(shared.expected, expected.expected);
+                assert!(Arc::ptr_eq(
+                    &shared,
+                    &ExtractionPrompt::shared(&config, &labels).unwrap().unwrap()
+                ));
+            }
+        }
+        let labels = normalize::LabelRules::compile(None);
+        for config in [
+            HindsightConfig {
+                llm_output_language: Some("French".into()),
+                ..Default::default()
+            },
+            HindsightConfig {
+                retain_extraction_mode: "custom".into(),
+                retain_custom_instructions: Some("Keep names verbatim.".into()),
+                ..Default::default()
+            },
+        ] {
+            let expected = ExtractionPrompt::build(&config, &labels).unwrap().unwrap();
+            let shared = ExtractionPrompt::shared(&config, &labels).unwrap().unwrap();
+            assert_eq!(shared.system, expected.system);
+            assert_eq!(shared.schema, expected.schema);
+            assert!(!Arc::ptr_eq(
+                &shared,
+                &ExtractionPrompt::shared(&config, &labels).unwrap().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode retain profile prompt cache benchmark"]
+    fn benchmark_extraction_prompt_cache() {
+        use std::{hint::black_box, time::Instant};
+        for mode in ["concise", "verbose", "verbatim"] {
+            let config = HindsightConfig {
+                retain_extraction_mode: mode.into(),
+                ..Default::default()
+            };
+            let labels = normalize::LabelRules::compile(None);
+            let warm = ExtractionPrompt::shared(&config, &labels).unwrap().unwrap();
+            let baseline = ExtractionPrompt::build(&config, &labels).unwrap().unwrap();
+            assert_eq!(warm.system, baseline.system);
+            assert_eq!(warm.schema, baseline.schema);
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                for which in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..2000 {
+                        if which == 0 {
+                            black_box(
+                                ExtractionPrompt::build(black_box(&config), &labels).unwrap(),
+                            );
+                        } else {
+                            black_box(
+                                ExtractionPrompt::shared(black_box(&config), &labels).unwrap(),
+                            );
+                        }
+                    }
+                    times[which].push(start.elapsed());
+                }
+            }
+            for samples in &mut times {
+                samples.sort_unstable();
+            }
+            println!(
+                "retain {mode}, 2000 profiles: build {:?}, shared {:?}",
+                times[0][3], times[1][3]
+            );
+        }
+    }
+
+    #[test]
+    fn retained_prompt_framing_matches_recursively_shortened_content() {
+        let config = HindsightConfig {
+            retain_chunk_context_tokens: 3,
+            ..Default::default()
+        };
+        let input: RetainItem = serde_json::from_value(
+            json!({"content":"full source","context":"caller","metadata":{"a":"value"}}),
+        )
+        .unwrap();
+        let zone = TimeZone::UTC;
+        let chunk = ChunkPrompt {
+            text: "Full source.",
+            index: 2,
+            total: 8,
+            before: "Old preceding material here.",
+            after: "Following material here.",
+        };
+        let frame = chunk.chunk_message(&config, &input, &zone, None, false);
+        for text in [chunk.text, "shorter", "", "Unicode 中華"] {
+            let expected =
+                ChunkPrompt { text, ..chunk }.user_message(&config, &input, &zone, None, false);
+            assert_eq!(frame.with_content(text), expected);
+        }
+    }
 
     #[test]
     fn extraction_modes_use_the_corresponding_schema() {

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use hs_core::{
@@ -249,6 +249,7 @@ pub(super) struct Item {
     pub(super) scopes: Option<Value>,
     pub(super) shared_storage_bytes: usize,
     pub(super) tag_bytes: usize,
+    pub(super) recovery_params: OnceLock<Value>,
 }
 
 impl Item {
@@ -297,6 +298,7 @@ impl Item {
             scopes,
             shared_storage_bytes,
             tag_bytes,
+            recovery_params: OnceLock::new(),
         })
     }
 

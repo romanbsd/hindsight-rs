@@ -45,7 +45,10 @@ pub use retain::{
 pub use schema::{Schema, quote_ident};
 pub use text_search::TextSearchBackend;
 pub use types::{Page, Paged, PgFactType, from_pg_time, to_pg_time};
-pub use units::{DeleteOutcome, FactBatch, FactWrite, NewLink, NewUnit, UnitEdit, UnitListQuery};
+pub use units::{
+    DeleteOutcome, EncodedFactBatch, FactBatch, FactWrite, NewLink, NewUnit, UnitEdit,
+    UnitListQuery,
+};
 pub use vectors::bank_index_name;
 
 fn db(error: sqlx::Error) -> hs_core::Error {

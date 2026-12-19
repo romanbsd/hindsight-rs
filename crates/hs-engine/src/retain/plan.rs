@@ -1,6 +1,8 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     ops::Range,
+    sync::Arc,
 };
 
 use hs_core::{
@@ -76,7 +78,7 @@ impl PlannedChunk {
 pub(super) struct DocumentInput<'a> {
     pub(super) bank: &'a str,
     pub(super) id: &'a str,
-    pub(super) items: &'a [Item],
+    pub(super) items: &'a Arc<[Item]>,
     pub(super) document_tags: &'a [String],
     pub(super) embedding: &'a hs_models::embed::ProviderInfo,
     pub(super) reprocess: Option<Timestamp>,
@@ -88,8 +90,9 @@ impl Plan {
         store: &PgStore,
         s: &Schema<'_>,
         input: &DocumentInput<'_>,
-        checkpoint: Option<&RetainPartCheckpoint>,
+        checkpoint: Option<RetainPartCheckpoint>,
         bank_identity: Uuid,
+        slots: &Arc<tokio::sync::Semaphore>,
     ) -> Result<Self> {
         let append = input.items[0].input.update_mode == Some(UpdateMode::Append);
         let prior = store
@@ -105,14 +108,72 @@ impl Plan {
         } else {
             (Vec::new(), Vec::new())
         };
-        Self::build(
+        Self::build_bounded(
             input,
             prior,
             has_text,
-            &old,
+            old,
             retained,
             checkpoint.filter(|part| part.bank_identity == bank_identity),
+            slots,
         )
+        .await
+    }
+
+    async fn build_bounded(
+        input: &DocumentInput<'_>,
+        prior: Option<Document>,
+        has_text: bool,
+        old: Vec<RetainChunk>,
+        retained: Vec<RetainedChunkUnits>,
+        checkpoint: Option<RetainPartCheckpoint>,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) -> Result<Self> {
+        let work =
+            input
+                .items
+                .iter()
+                .map(|item| {
+                    item.text()
+                        .len()
+                        .saturating_add(item.input.context.as_ref().map_or(0, String::len))
+                })
+                .chain(
+                    prior
+                        .as_ref()
+                        .and_then(|doc| doc.original_text.as_ref())
+                        .map(String::len),
+                )
+                .chain(old.iter().map(|chunk| {
+                    96usize.saturating_add(chunk.text.as_ref().map_or(0, String::len))
+                }))
+                .chain(retained.iter().map(|row| row.ids.len().saturating_mul(16)))
+                .fold(0usize, usize::saturating_add);
+        if work < hs_core::cpu::CPU_WORK_BYTES {
+            return Self::build(input, prior, has_text, &old, retained, checkpoint.as_ref());
+        }
+        let (bank, id, items, tags, embedding, reprocess, now) = (
+            input.bank.to_owned(),
+            input.id.to_owned(),
+            Arc::clone(input.items),
+            input.document_tags.to_vec(),
+            input.embedding.clone(),
+            input.reprocess,
+            input.now,
+        );
+        hs_core::cpu::bounded_cpu(slots, move || {
+            let input = DocumentInput {
+                bank: &bank,
+                id: &id,
+                items: &items,
+                document_tags: &tags,
+                embedding: &embedding,
+                reprocess,
+                now,
+            };
+            Self::build(&input, prior, has_text, &old, retained, checkpoint.as_ref())
+        })
+        .await?
     }
 
     fn build(
@@ -130,7 +191,7 @@ impl Plan {
         let append = first.input.update_mode == Some(UpdateMode::Append);
         let (body, pieces, frozen_append) =
             document_pieces(input, first, prior.as_ref(), old, append)?;
-        let mut params = retain_params(first);
+        let mut params = retain_params(first).into_owned();
         if let Some(old) = prior
             .as_ref()
             .and_then(|doc| doc.retain_params.as_ref())
@@ -171,7 +232,7 @@ impl Plan {
             .unwrap_or_default();
         let same_body =
             prior.as_ref().and_then(|doc| doc.content_hash.as_ref()) == Some(&body_hash);
-        let (planned, remove) =
+        let (mut planned, remove) =
             plan_chunks(input, pieces, old, retained, delta, resume, same_body)?;
         let chunk_batch = positive(
             first.profile.config.retain_chunk_batch_size,
@@ -186,8 +247,14 @@ impl Plan {
         // except for a validated frozen append or a resumed operation.
         let accounted = valid_checkpoint.is_some()
             || (delta && (frozen_append || planned.iter().any(PlannedChunk::kept)));
-        let context_tokens =
-            accounted.then(|| input.items.iter().map(Item::context_tokens).collect());
+        let context_tokens = accounted.then(|| {
+            let mut tokens = vec![None; input.items.len()];
+            for chunk in planned.iter().filter(|chunk| !chunk.kept()) {
+                tokens[chunk.item].get_or_insert_with(|| input.items[chunk.item].context_tokens());
+            }
+            tokens.into_iter().map(Option::unwrap_or_default).collect()
+        });
+        prune_unused_texts(&mut planned, input.items);
         let document = document_row(input, prior.as_ref(), body, body_hash, params, append);
         let document_changed = prior.as_ref().is_none_or(|old| {
             old.content_hash != document.content_hash
@@ -251,6 +318,33 @@ impl Plan {
 
 // Reused chunks travel with a contiguous write window for stable output order
 // and checkpoints, but consume neither extraction slots nor source tokens.
+/// Keep source text only when a write or a dirty chunk's prompt needs it.
+fn prune_unused_texts(chunks: &mut [PlannedChunk], items: &[Item]) {
+    for index in 0..chunks.len() {
+        if !chunks[index].kept() {
+            continue;
+        }
+        let needs_neighbor = |neighbor: &PlannedChunk| {
+            !neighbor.kept()
+                && items[neighbor.item]
+                    .profile
+                    .config
+                    .retain_chunk_context_tokens
+                    > 0
+        };
+        let needed = chunks[index].write_text
+            && items[chunks[index].item].profile.config.store_document_text
+            || index
+                .checked_sub(1)
+                .and_then(|previous| chunks.get(previous))
+                .is_some_and(needs_neighbor)
+            || chunks.get(index + 1).is_some_and(needs_neighbor);
+        if !needed {
+            chunks[index].text = None;
+        }
+    }
+}
+
 fn obsolete_chunks(old: &[RetainChunk], planned: &[PlannedChunk]) -> Vec<String> {
     let ids: std::collections::HashSet<_> = planned.iter().map(|chunk| chunk.id.as_str()).collect();
     old.iter()
@@ -564,7 +658,7 @@ fn plan_fingerprint(
         ))
         .map_err(anyhow::Error::from)?,
     );
-    for item in input.items {
+    for item in input.items.iter() {
         digest.update(
             serde_json::to_vec(&(retain_params(item), &item.profile.fingerprint))
                 .map_err(anyhow::Error::from)?,
@@ -662,8 +756,18 @@ fn ends_body(body: &str, tail: &str, parsed: Option<&[Value]>) -> bool {
     }
 }
 
-fn retain_params(first: &Item) -> Value {
-    let input = &first.input;
+fn retain_params(item: &Item) -> Cow<'_, Value> {
+    if item.profile.fingerprint.is_some() {
+        Cow::Borrowed(
+            item.recovery_params
+                .get_or_init(|| build_retain_params(&item.input)),
+        )
+    } else {
+        Cow::Owned(build_retain_params(&item.input))
+    }
+}
+
+fn build_retain_params(input: &super::RetainItem) -> Value {
     let mut params = json!({});
     if let Some(context) = &input.context {
         params["context"] = json!(context);
@@ -709,6 +813,185 @@ fn same_extraction(old: &Value, new: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_items(text: &str, config: hs_core::config::HindsightConfig) -> Arc<[Item]> {
+        let item =
+            serde_json::from_value(json!({"content":text,"context":"Compiler project"})).unwrap();
+        super::super::prepare_items(
+            vec![("doc".into(), vec![(0, item)])],
+            &Arc::new(config),
+            Timestamp::UNIX_EPOCH,
+            &[],
+            true,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+    }
+
+    fn fixture_embedding() -> hs_models::embed::ProviderInfo {
+        hs_models::embed::ProviderInfo {
+            provider: "fixture",
+            model: "fixture".into(),
+            dimension: 3,
+        }
+    }
+
+    #[test]
+    fn retained_text_keeps_only_writes_and_neighbor_context() {
+        let items = fixture_items(
+            "source",
+            hs_core::config::HindsightConfig {
+                retain_chunk_context_tokens: 5,
+                retain_extraction_mode: "chunks".into(),
+                ..Default::default()
+            },
+        );
+        let mut chunks = (0..7)
+            .map(|index| PlannedChunk {
+                id: index.to_string(),
+                index,
+                hash: String::new(),
+                text: Some(index.to_string()),
+                write_text: index == 6,
+                text_policy_changed: false,
+                item: 0,
+                tokens: 0,
+                facts: if index == 3 {
+                    ChunkFacts::Extract(None)
+                } else {
+                    ChunkFacts::Reuse(Vec::new())
+                },
+                remove_end: 0,
+            })
+            .collect::<Vec<_>>();
+        prune_unused_texts(&mut chunks, &items);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.text.as_deref())
+                .collect::<Vec<_>>(),
+            [None, None, Some("2"), Some("3"), Some("4"), None, Some("6")]
+        );
+        let (first, second) = (retain_params(&items[0]), retain_params(&items[0]));
+        assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+        assert!(items[0].recovery_params.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn bounded_planning_uses_workers_only_for_large_inputs() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(0));
+        slots.close();
+        let embedding = fixture_embedding();
+        for (text, large) in [
+            ("compiler".into(), false),
+            ("long source ".repeat(32_000), true),
+        ] {
+            let items = fixture_items(
+                &text,
+                hs_core::config::HindsightConfig {
+                    retain_extraction_mode: "chunks".into(),
+                    ..Default::default()
+                },
+            );
+            let input = DocumentInput {
+                bank: "bank",
+                id: "doc",
+                items: &items,
+                document_tags: &[],
+                embedding: &embedding,
+                now: Timestamp::UNIX_EPOCH,
+                reprocess: None,
+            };
+            let result =
+                Plan::build_bounded(&input, None, false, Vec::new(), Vec::new(), None, &slots)
+                    .await;
+            if large {
+                assert!(matches!(result, Err(Error::Cancelled)));
+            } else {
+                assert_eq!(result.unwrap().chunks[0].hash, hash("compiler"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "release-mode retain planning scheduler benchmark"]
+    async fn benchmark_plan_worker() {
+        use std::time::Instant;
+        let slots = Arc::new(tokio::sync::Semaphore::new(4));
+        for repeats in [30, 10_000, 60_000] {
+            let items = fixture_items(
+                &"Compiler evidence and context. 中華.\n".repeat(repeats),
+                hs_core::config::HindsightConfig {
+                    retain_extraction_mode: "chunks".into(),
+                    ..Default::default()
+                },
+            );
+            let embedding = fixture_embedding();
+            let input = DocumentInput {
+                bank: "bank",
+                id: "doc",
+                items: &items,
+                document_tags: &[],
+                embedding: &embedding,
+                reprocess: None,
+                now: Timestamp::UNIX_EPOCH,
+            };
+            let reference = Plan::build(&input, None, false, &[], Vec::new(), None).unwrap();
+            let mut times = [Vec::new(), Vec::new()];
+            let mut delays = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                for which in [round % 2, 1 - round % 2] {
+                    let now = Instant::now();
+                    let pulse = tokio::spawn(async move { now.elapsed() });
+                    let plan = if which == 0 {
+                        Plan::build(&input, None, false, &[], Vec::new(), None).unwrap()
+                    } else {
+                        Plan::build_bounded(
+                            &input,
+                            None,
+                            false,
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                            &slots,
+                        )
+                        .await
+                        .unwrap()
+                    };
+                    times[which].push(now.elapsed());
+                    delays[which].push(pulse.await.unwrap());
+                    assert_eq!(plan.document.content_hash, reference.document.content_hash);
+                    assert_eq!(plan.fingerprint, reference.fingerprint);
+                    assert_eq!(
+                        plan.chunks
+                            .iter()
+                            .map(|c| (&c.id, &c.hash, &c.text, c.tokens))
+                            .collect::<Vec<_>>(),
+                        reference
+                            .chunks
+                            .iter()
+                            .map(|c| (&c.id, &c.hash, &c.text, c.tokens))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(plan.windows, reference.windows);
+                }
+            }
+            for sample in times.iter_mut().chain(&mut delays) {
+                sample.sort_unstable();
+            }
+            println!(
+                "plan bytes={} chunks={}: inline {:?}, bounded {:?}, scheduler {:?}->{:?}",
+                items[0].text().len(),
+                reference.chunks.len(),
+                times[0][3],
+                times[1][3],
+                delays[0][3],
+                delays[1][3]
+            );
+        }
+    }
 
     #[test]
     fn windows_bound_dirty_count_and_tokens_with_reused_prefixes_and_tails() {

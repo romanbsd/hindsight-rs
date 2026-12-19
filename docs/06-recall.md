@@ -218,7 +218,7 @@ provenance budgets cache exact counts up to the full per-observation budget and
 cache an over-budget outcome for a fact that cannot fit any observation. Charge
 shared facts independently for each observation. When ranked fact text exceeds
 256 KiB, move the owned ranking pool to a blocking worker sharing the bounded
-recall CPU semaphore with decision deduplication. The worker returns the pool
+engine CPU semaphore with decision deduplication, Retain and Reflect. The worker returns the pool
 and the same selection mask. Short requests and zero-budget packing run inline.
 Chunk packing obtains the retained UTF-8 prefix and its token count in one operation;
 the final truncated chunk consumes the remaining chunk budget.

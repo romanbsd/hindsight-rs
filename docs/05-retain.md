@@ -392,3 +392,82 @@ the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict
   `cargo test --locked -p hs-engine --test retain -- --ignored`.
 - System stories: `test_01_retain_and_recall`, `test_05_fact_types`, `test_06_tag_filtering`,
   `test_07_temporal`, and every `*retain*`/`*document*` story (doc 17).
+
+## 9. Measurements after the Recall and Reflect slices
+
+Retain shares the engine's bounded CPU worker pool with Recall and Reflect.
+Large document plans move their existing input and database projections to that
+pool, and large decoded model responses retain their memory-budget reservations
+while parsing and normalizing on a worker. Entity resolution and within-batch
+cosine scoring also use the shared pool. The short-input paths remain inline.
+
+Entity planning interns unique exact spellings before the bank lock, associates
+each fact with canonical-name indices, and lets PostgreSQL resolve the final
+identity using its own case folding. Fuzzy scoring prepares fact context lazily
+and skips overlap work for candidates with an unconditional perfect lexical
+score. Delta planning frees retained chunk text unless it is needed for a
+pending storage write or a dirty neighbor's extraction prompt. Context tokens
+are counted only for extracted items. Recovery parameters retain their exact
+checkpoint representation and are reused within replans.
+
+The extraction prompt records its content interval so recursive length retries
+reuse the same metadata, date, and neighbor sections. The finite uncustomized
+extraction schemas and system prompts share a process-wide cache. Customized
+profiles retain request-local preparation. Prose chunking collects contiguous
+byte intervals, with the existing trimming, Unicode width and recursive
+separators, and materializes owned chunk text only at emission. The prepared
+fact parameters are encoded before the bank lock, with PostgreSQL-resolved
+entity arrays appended inside the transaction. Final semantic refreshes use
+the exact descriptor persisted by the commit and avoid collecting document IDs
+for atomic refreshes.
+
+| Release experiment | Baseline | Candidate | Decision |
+|---|---:|---:|---|
+| Plan 390 kB, 118 chunks | 4.16 ms | 5.09 ms | Bounded worker |
+| Same plan, current-thread scheduler delay | 4.17 ms | 12.2 µs | Bounded worker |
+| Plan 2.34 MB, 706 chunks | 27.46 ms | 29.44 ms | Bounded worker |
+| Same plan, scheduler delay | 27.46 ms | 12.6 µs | Bounded worker |
+| Normalize 266 kB, 2,000 facts | 4.69 ms | 4.71 ms | Bounded worker |
+| Same normalization, scheduler delay | 4.69 ms | 10 µs | Bounded worker |
+| Normalize 1.06 MB, 8,000 facts | 16.93 ms | 16.32 ms | Bounded worker |
+| Same normalization, borrowed raw JSON row projection | 16.93 ms | 19.46 ms | Keep eager envelope parsing |
+| 2,000 concise uncustomized prompt preparations | 21.77 ms | 9.79 µs | Shared immutable prompts |
+| 2,000 verbose uncustomized prompt preparations | 21.03 ms | 12.50 µs | Shared immutable prompts |
+| 5.5 MB prose, 7,693 chunks | 4.19 ms | 3.27 ms | Emit owned text from intervals |
+| Same prose, borrowed slices only | 4.19 ms | 2.96 ms | Avoid extending borrowed lifetimes through all of planning |
+| PostgreSQL 18.7, 100 chunks, replace projection | 1.10 ms | 1.68 ms | Keep existing separate typed reads |
+| PostgreSQL 18.7, 1,000 chunks, append projection | 6.40 ms | 12.72 ms | Keep existing separate typed reads |
+| PostgreSQL 18.7, 1,000 facts, time inside bank lock | 79.71 ms / 101.83 ms | 68.68 ms / 61.57 ms | Preencode invariant arguments |
+| PostgreSQL 18.7, 3,000 facts, time inside bank lock | 257.46 ms / 296.00 ms | 361.65 ms / 278.30 ms | Large database timings varied between trials |
+| 12 independent document extractions, delayed loopback model | 282.64 ms | 80.62 ms | Keep ordered document processing |
+
+The snapshot experiment uses one statement with separate JSON aggregates for
+the chunks and grouped retained units. It preserves document contents, source
+text projection, orphaned unit IDs and ordered per-chunk fact IDs, but is
+slower on medium and large documents. The existing commit-time version
+guard is retained. Borrowed raw response rows matched normalized facts on
+the fixture but took longer than full envelope parsing. The owned prose
+interval path avoids copying into a temporary accumulation buffer; retaining
+borrowed slices beyond that point would save about 0.32 ms on the large
+fixture while complicating chunk ownership.
+
+The fact-write experiment runs actual inserts with 384-dimensional embeddings,
+checks persisted text and vectors, and rolls the transaction back between
+trials. The two independent runs both reduced the lock duration for 1,000
+facts. Small and 3,000-fact runs varied with database execution time. Preparing
+invariant arguments before the lock removes their encoding from the serialized
+transaction; actual end-to-end gains depend on contention and database cost.
+
+A bounded extraction-only prototype consumed twelve independently completed
+document responses in order and matched the sequential facts and usage.
+It does not establish end-to-end retain parity: later document dates and graph
+construction depend on preceding committed fact counts and state, and
+speculative model calls could consume usage after an earlier document fails.
+The production document coordinator retains its ordered behavior.
+
+These are medians of alternating release trials. The worker experiments assert
+identical chunk identities, hashes, fingerprints, fact normalization, and
+source order. The prompt cache compares the exact rendered prompts and
+schemas. The prose experiment compares each returned chunk to the eager
+implementation. No extraction schema, checkpoint fingerprint format,
+chunk boundary, provider contract, or persisted identity changes were required.

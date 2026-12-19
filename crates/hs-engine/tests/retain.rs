@@ -1519,6 +1519,60 @@ async fn extraction_budget_rejects_large_raw_response_before_embedding() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback for the mock provider"]
+async fn large_response_normalization_preserves_facts_and_causal_order() {
+    let provider = MockServer::start().await;
+    let response = json!({
+        "facts": [
+            {"what":"Compiler builds the program.","fact_type":"world","entities":["Compiler"],"unused":"x".repeat(300_000)},
+            {"what":"Program runs.","fact_type":"world","entities":["Program"],"causal_relations":[{"target_index":0,"relation_type":"caused_by"}]}
+        ]
+    }).to_string();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(completion(&response, "stop"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let (engine, store, embedder, ctx) = fixture(json!({
+        "retain_llm":{"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"},
+        "retain_memory_budget_mb":8,
+    })).await;
+    let result = engine
+        .retain_batch(
+            "bank",
+            vec![item(json!({
+                "document_id":"worker","content":"Compiler builds the program, which runs."
+            }))],
+            RetainOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.unit_ids[0].len(), 2);
+    assert_eq!(embedder.count.load(Ordering::Relaxed), 2);
+    let schema = Schema::from_context(&ctx).unwrap();
+    let facts = store
+        .get_units(&schema, "bank", &result.unit_ids[0])
+        .await
+        .unwrap();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|fact| fact.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Compiler builds the program.", "Program runs."]
+    );
+    assert_eq!(
+        facts.iter().map(|fact| fact.id).collect::<Vec<_>>(),
+        result.unit_ids[0]
+    );
+    let stats = store.bank_stats(&schema, "bank").await.unwrap();
+    assert_eq!(stats.links_by_type["caused_by"], 1);
+    assert_eq!(stats.links_by_type["causes"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback for the mock provider"]
 async fn verbatim_length_retry_merges_reserved_extractions_into_one_fact() {
     let provider = MockServer::start().await;
     let requests = Arc::new(AtomicUsize::new(0));

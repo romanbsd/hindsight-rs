@@ -129,12 +129,85 @@ fn flush(buffer: &mut String, output: &mut Vec<String>) {
 }
 
 fn prose_chunks(text: &str, limit: usize, separators: &[&str], output: &mut Vec<String>) {
+    visit_prose_chunks(text, limit, separators, &mut |chunk| {
+        output.push(chunk.to_owned());
+    });
+}
+
+/// The separator pieces are successive slices of the original prose. Retain
+/// their byte interval until emission, avoiding an intermediate string buffer.
+fn visit_prose_chunks<'a>(
+    text: &'a str,
+    limit: usize,
+    separators: &[&str],
+    emit: &mut impl FnMut(&'a str),
+) {
+    let Some((separator, remaining)) = separators.split_first() else {
+        emit(text);
+        return;
+    };
+    if !separator.is_empty() && !text.contains(separator) {
+        visit_prose_chunks(text, limit, remaining, emit);
+        return;
+    }
+
+    let mut buffer: Option<std::ops::Range<usize>> = None;
+    let mut used = 0;
+    let mut push = |start, end| {
+        let piece = &text[start..end];
+        let size = width(piece);
+        if size >= limit || used + size > limit {
+            if let Some(range) = buffer.take() {
+                let chunk = text[range].trim();
+                if !chunk.is_empty() {
+                    emit(chunk);
+                }
+            }
+            used = 0;
+        }
+        if size >= limit {
+            visit_prose_chunks(piece, limit, remaining, emit);
+        } else {
+            if let Some(range) = &mut buffer {
+                range.end = end;
+            } else {
+                buffer = Some(start..end);
+            }
+            used += size;
+        }
+    };
+    if separator.is_empty() {
+        for (start, ch) in text.char_indices() {
+            push(start, start + ch.len_utf8());
+        }
+    } else {
+        let mut start = 0;
+        for (end, _) in text.match_indices(separator) {
+            if end > start {
+                push(start, end);
+            }
+            start = end;
+        }
+        if start < text.len() {
+            push(start, text.len());
+        }
+    }
+    if let Some(range) = buffer {
+        let chunk = text[range].trim();
+        if !chunk.is_empty() {
+            emit(chunk);
+        }
+    }
+}
+
+#[cfg(test)]
+fn prose_chunks_eager(text: &str, limit: usize, separators: &[&str], output: &mut Vec<String>) {
     let Some((separator, remaining)) = separators.split_first() else {
         output.push(text.into());
         return;
     };
     if !separator.is_empty() && !text.contains(separator) {
-        prose_chunks(text, limit, remaining, output);
+        prose_chunks_eager(text, limit, remaining, output);
         return;
     }
 
@@ -147,7 +220,7 @@ fn prose_chunks(text: &str, limit: usize, separators: &[&str], output: &mut Vec<
             used = 0;
         }
         if size >= limit {
-            prose_chunks(piece, limit, remaining, output);
+            prose_chunks_eager(piece, limit, remaining, output);
         } else {
             buffer.push_str(piece);
             used += size;
@@ -499,6 +572,76 @@ fn json_width(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_intervals_preserve_recursive_chunk_boundaries() {
+        for text in [
+            "  one two three.  we go.\n\nnext paragraph.",
+            "中華 emoji 🌈 and a long word.",
+            "xxxxxxxxxxxxx",
+            " ",
+            "",
+        ] {
+            for limit in [1, 2, 5, 20] {
+                let mut baseline = Vec::new();
+                let mut candidate = Vec::new();
+                prose_chunks_eager(text, limit, SEPARATORS, &mut baseline);
+                prose_chunks(text, limit, SEPARATORS, &mut candidate);
+                assert_eq!(baseline, candidate);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode prose interval benchmark"]
+    fn benchmark_prose_intervals() {
+        use std::{hint::black_box, time::Instant};
+        for (kind, text) in [
+            ("small", "A compiler makes programs. ".repeat(20)),
+            (
+                "large",
+                "Compiler evidence 中華.\nAnother line with a source.\n\n".repeat(100_000),
+            ),
+            ("unbroken", "中華".repeat(50_000)),
+        ] {
+            let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            let mut old = Vec::new();
+            prose_chunks_eager(&text, 700, SEPARATORS, &mut old);
+            for round in 0..7 {
+                for which in [round % 3, (round + 1) % 3, (round + 2) % 3] {
+                    let start = Instant::now();
+                    if which == 2 {
+                        let mut slices = Vec::new();
+                        visit_prose_chunks(black_box(&text), 700, SEPARATORS, &mut |part| {
+                            slices.push(part);
+                        });
+                        times[which].push(start.elapsed());
+                        assert_eq!(slices, old.iter().map(String::as_str).collect::<Vec<_>>());
+                    } else {
+                        let mut out = Vec::new();
+                        if which == 0 {
+                            prose_chunks_eager(black_box(&text), 700, SEPARATORS, &mut out);
+                        } else {
+                            prose_chunks(black_box(&text), 700, SEPARATORS, &mut out);
+                        }
+                        times[which].push(start.elapsed());
+                        assert_eq!(out, old);
+                    }
+                }
+            }
+            for sample in &mut times {
+                sample.sort_unstable();
+            }
+            println!(
+                "prose {kind} {} bytes {} chunks: buffered {:?}, intervals owned {:?}, intervals borrowed {:?}",
+                text.len(),
+                old.len(),
+                times[0][3],
+                times[1][3],
+                times[2][3]
+            );
+        }
+    }
 
     #[test]
     fn mixed_document_join_preserves_original_sources() {

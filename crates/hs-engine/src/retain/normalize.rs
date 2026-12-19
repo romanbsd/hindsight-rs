@@ -1,6 +1,9 @@
 //! D-054: Convert model output to typed facts before the storage stages.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+};
 
 use hs_core::{
     config::EntityLabels,
@@ -340,7 +343,26 @@ pub(super) fn parse(
     item: &Item,
     at: Option<Timestamp>,
     expected: &[String],
-    reservation: &mut BudgetReservation<'_>,
+    reservation: &mut BudgetReservation,
+) -> hs_core::Result<Parsed> {
+    parse_rows(
+        raw.iter().map(Cow::Borrowed),
+        text,
+        item,
+        at,
+        expected,
+        reservation,
+    )
+}
+
+/// Normalize rows preserving their original positions for causal links.
+pub(super) fn parse_rows<'a>(
+    raw: impl ExactSizeIterator<Item = Cow<'a, Value>>,
+    text: &str,
+    item: &Item,
+    at: Option<Timestamp>,
+    expected: &[String],
+    reservation: &mut BudgetReservation,
 ) -> hs_core::Result<Parsed> {
     let mut result = Parsed {
         facts: Vec::new(),
@@ -364,7 +386,7 @@ pub(super) fn parse(
                 return None;
             }
             Some(parse_fact(
-                value,
+                &value,
                 what.unwrap_or_default(),
                 text,
                 item,

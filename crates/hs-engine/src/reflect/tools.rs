@@ -226,7 +226,7 @@ impl Tools<'_> {
             )
             .await?;
         Self::search_output_bounded(
-            &self.engine.recall_models.cpu_slots,
+            &self.engine.cpu_slots,
             query,
             observations,
             response,
@@ -410,11 +410,9 @@ impl Tools<'_> {
             last_write: self.last_write,
             citations: self.request.include.facts.is_some(),
         };
-        hs_core::cpu::bounded_cpu_if_large(
-            &self.engine.recall_models.cpu_slots,
-            page.content.len(),
-            move || options.pack(page, remaining, first, snippet),
-        )
+        hs_core::cpu::bounded_cpu_if_large(&self.engine.cpu_slots, page.content.len(), move || {
+            options.pack(page, remaining, first, snippet)
+        })
         .await
     }
 
@@ -498,7 +496,7 @@ impl Tools<'_> {
                 ReflectSourceBudget {
                     encoding,
                     tokens: size(tokens),
-                    cpu_slots: Some(&self.engine.recall_models.cpu_slots),
+                    cpu_slots: Some(&self.engine.cpu_slots),
                 },
             )
             .await?;
@@ -520,7 +518,7 @@ impl Tools<'_> {
                 .into_iter()
                 .map(|(id, uuid)| (id.clone(), uuid))
                 .collect();
-            bounded_cpu(&self.engine.recall_models.cpu_slots, move || {
+            bounded_cpu(&self.engine.cpu_slots, move || {
                 Self::expand_output(
                     requested.iter().map(|(id, uuid)| (id.as_str(), *uuid)),
                     sources,

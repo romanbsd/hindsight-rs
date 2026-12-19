@@ -8,7 +8,11 @@ use jiff::Timestamp;
 use pgvector::Vector;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, QueryBuilder, Row, postgres::PgRow, types::Json};
+use sqlx::{
+    Arguments, PgConnection, QueryBuilder, Row,
+    postgres::{PgArguments, PgRow},
+    types::Json,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -151,6 +155,15 @@ pub struct FactBatch<'a> {
     shared: Vec<Json<SharedFactFields<'a>>>,
     payloads: Vec<Json<FactPayload<'a>>>,
     affected: Vec<FactType>,
+}
+
+/// Fact arguments encoded before entering the document commit transaction.
+/// Entity IDs are appended after PostgreSQL resolves their canonical identities.
+pub struct EncodedFactBatch<'a> {
+    bank: &'a str,
+    ids: &'a [MemoryId],
+    affected: &'a [FactType],
+    arguments: PgArguments,
 }
 
 impl<'a> FactBatch<'a> {
@@ -358,6 +371,63 @@ impl PgStore {
                 "Fact and entity lists must have the same length".into(),
             ));
         }
+        let encoded = self.encode_fact_batch(bank, batch)?;
+        self.insert_encoded_fact_batch(tx, s, encoded, entities)
+            .await
+    }
+
+    /// Encode invariant fact fields before acquiring the bank commit lock.
+    /// # Errors
+    /// Propagates PostgreSQL argument encoding errors.
+    pub fn encode_fact_batch<'a>(
+        &self,
+        bank: &'a str,
+        batch: &'a FactBatch<'_>,
+    ) -> Result<EncodedFactBatch<'a>> {
+        let mut arguments = PgArguments::default();
+        if !batch.ids.is_empty() {
+            arguments
+                .add(bank)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+            arguments
+                .add(&batch.ids)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+            arguments
+                .add(&batch.embeddings)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+            arguments
+                .add(&batch.payloads)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+            arguments
+                .add(&self.text_search_language)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+            arguments
+                .add(&batch.shared)
+                .map_err(|error| db(sqlx::Error::Encode(error)))?;
+        }
+        Ok(EncodedFactBatch {
+            bank,
+            ids: &batch.ids,
+            affected: &batch.affected,
+            arguments,
+        })
+    }
+
+    /// Insert encoded fact fields and their newly resolved entity identities.
+    /// # Errors
+    /// Rejects misaligned entity lists, invalid references or database errors.
+    pub async fn insert_encoded_fact_batch(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        batch: EncodedFactBatch<'_>,
+        entities: &[&[EntityId]],
+    ) -> Result<()> {
+        if entities.len() != batch.ids.len() {
+            return Err(Error::BadRequest(
+                "Fact and entity lists must have the same length".into(),
+            ));
+        }
         if batch.ids.is_empty() {
             return Ok(());
         }
@@ -367,22 +437,21 @@ impl PgStore {
             .zip(entities)
             .flat_map(|(&id, entities)| entities.iter().map(move |entity| (id, *entity)))
             .unzip();
-        let problem: Option<String> = sqlx::query_scalar(&insert_facts_sql(s))
-            .bind(bank)
-            .bind(&batch.ids)
-            .bind(&batch.embeddings)
-            .bind(&batch.payloads)
-            .bind(&self.text_search_language)
-            .bind(unit_ids)
-            .bind(entity_ids)
-            .bind(&batch.shared)
+        let mut arguments = batch.arguments;
+        arguments
+            .add(unit_ids)
+            .map_err(|error| db(sqlx::Error::Encode(error)))?;
+        arguments
+            .add(entity_ids)
+            .map_err(|error| db(sqlx::Error::Encode(error)))?;
+        let problem: Option<String> = sqlx::query_scalar_with(&insert_facts_sql(s), arguments)
             .fetch_one(&mut **tx)
             .await
             .map_err(db)?;
         if let Some(problem) = problem {
             return Err(Error::BadRequest(problem));
         }
-        self.enqueue_vector_indexes_in(tx, s, bank, &batch.affected)
+        self.enqueue_vector_indexes_in(tx, s, batch.bank, batch.affected)
             .await?;
         Ok(())
     }
@@ -662,7 +731,7 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
     // batch inside a transaction and still commit other, independent writes.
     format!(
         "WITH shared AS MATERIALIZED (
-           SELECT i.position, f.* FROM unnest($8::jsonb[]) WITH ORDINALITY i(payload,position)
+           SELECT i.position, f.* FROM unnest($6::jsonb[]) WITH ORDINALITY i(payload,position)
            CROSS JOIN LATERAL jsonb_to_record(i.payload) f(document_id text, context text,
              metadata jsonb, observation_scopes jsonb)
          ), records AS MATERIALIZED (
@@ -674,7 +743,7 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
              text_signals text, attachment_ids text[])
            JOIN shared f ON f.position=r.shared_index
          ), links AS (
-           SELECT * FROM unnest($6::uuid[], $7::uuid[]) AS link(unit_id, entity_id)
+           SELECT * FROM unnest($7::uuid[], $8::uuid[]) AS link(unit_id, entity_id)
          ), validation AS (
            SELECT CASE
              WHEN NOT EXISTS (SELECT 1 FROM {banks} WHERE bank_id = $1) OR EXISTS (
@@ -827,6 +896,81 @@ pub(crate) fn decode_unit(row: &PgRow) -> Result<MemoryUnit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "release-mode PostgreSQL 18 preencoded fact arguments benchmark"]
+    async fn benchmark_fact_argument_encoding() {
+        use std::time::Instant;
+        let config = hs_core::config::HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let name = format!("hs_retain_encode_{}", Uuid::new_v4().simple());
+        let schema = Schema::new(&name).unwrap();
+        store.migrate(&schema).await.unwrap();
+        store
+            .ensure_bank(&schema, "bank", &crate::BankDefaults::default())
+            .await
+            .unwrap();
+        store
+            .ensure_embedding_dimension(&schema, 384)
+            .await
+            .unwrap();
+        for count in [10, 1000, 3000] {
+            let unit = NewUnit {
+                embedding: Some(Vector::from(vec![0.25; 384])),
+                ..NewUnit::new("Compiler source evidence.".repeat(20), FactType::World)
+            };
+            let rows: Vec<_> = (0..count).map(|_| FactWrite::from(&unit)).collect();
+            let mut locked = [Vec::new(), Vec::new()];
+            let mut total = [Vec::new(), Vec::new()];
+            for trial in 0..7 {
+                for which in [trial % 2, 1 - trial % 2] {
+                    let batch = FactBatch::new(&rows);
+                    let entities: Vec<&[EntityId]> = vec![&[]; count];
+                    let start = Instant::now();
+                    let encoded = if which == 1 {
+                        Some(store.encode_fact_batch("bank", &batch).unwrap())
+                    } else {
+                        None
+                    };
+                    let mut elapsed = None;
+                    let rolled_back: Result<()> = store.with_bank_commit(&schema,"bank", async |tx| {
+                        let inside = Instant::now();
+                        if let Some(encoded) = encoded {
+                            store.insert_encoded_fact_batch(tx,&schema,encoded,&entities).await?;
+                        } else {
+                            store.insert_prepared_fact_batch(tx,&schema,"bank",&batch,&entities).await?;
+                        }
+                        elapsed = Some(inside.elapsed());
+                        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id='bank' AND id=ANY($1) AND text=$2 AND embedding::text=$3",schema.qualify("memory_units")))
+                            .bind(batch.ids()).bind(&unit.text).bind(format!("[{}]", vec!["0.25";384].join(","))).fetch_one(&mut **tx).await.unwrap();
+                        assert_eq!(rows, i64::try_from(count).unwrap());
+                        Err(Error::Cancelled)
+                    }).await;
+                    assert!(matches!(rolled_back, Err(Error::Cancelled)));
+                    locked[which].push(elapsed.unwrap());
+                    total[which].push(start.elapsed());
+                }
+            }
+            for sample in locked.iter_mut().chain(&mut total) {
+                sample.sort_unstable();
+            }
+            println!(
+                "fact encoding n={count}: inside lock {:?} -> {:?}; overall {:?} -> {:?}",
+                locked[0][3], locked[1][3], total[0][3], total[1][3]
+            );
+        }
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn fact_batch_serializes_shared_fields_once_and_keeps_distinct_items() {

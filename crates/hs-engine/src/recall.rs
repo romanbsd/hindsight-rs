@@ -21,7 +21,9 @@ use hs_models::{
 };
 use hs_store::{Schema, recall::RecallFilter, tags::TagFilter};
 use jiff::{Timestamp, tz::TimeZone};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
+#[cfg(test)]
+use tokio::sync::Semaphore;
 
 use self::{
     rank::{Boosts, Ranked},
@@ -33,17 +35,14 @@ pub(crate) struct RecallModels {
     reranker: OnceCell<Arc<dyn Reranker>>,
     dates: OnceCell<Text2Date>,
     decision: OnceCell<Option<DecisionReranker>>,
-    pub(crate) cpu_slots: Arc<Semaphore>,
 }
 
 impl Default for RecallModels {
     fn default() -> Self {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         Self {
             reranker: OnceCell::new(),
             dates: OnceCell::new(),
             decision: OnceCell::new(),
-            cpu_slots: Arc::new(Semaphore::new(workers)),
         }
     }
 }
@@ -228,7 +227,7 @@ impl MemoryEngine {
             &request,
             filter,
             config.tokenizer_encoding,
-            &self.recall_models.cpu_slots,
+            &self.cpu_slots,
             for_reflect,
         )
         .await?;

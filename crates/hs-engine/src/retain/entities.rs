@@ -1,5 +1,10 @@
 use crate::trigram::trigrams;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use indexmap::IndexMap;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
 
 use hs_core::{Error, Result, config::HindsightConfig, types::EntityId};
 use hs_store::{PgStore, PgTx, RetainEntityCandidate, Schema};
@@ -8,24 +13,56 @@ use jiff::Timestamp;
 use super::normalize::Mention;
 
 pub(super) struct EntityPlan {
-    canonical: Vec<Vec<(String, bool)>>,
+    names: Vec<String>,
+    labels: Vec<bool>,
+    facts: Vec<Vec<usize>>,
 }
 
 impl EntityPlan {
+    /// Intern exact spellings in first-mention order. PostgreSQL still owns
+    /// case folding and combines labels for equivalent database identities.
+    fn intern<N: Eq + std::hash::Hash + Into<String>>(canonical: Vec<Vec<(N, bool)>>) -> Self {
+        let mut unique = IndexMap::new();
+        let facts = canonical
+            .into_iter()
+            .map(|mentions| {
+                mentions
+                    .into_iter()
+                    .map(|(name, label)| {
+                        let entry = unique.entry(name);
+                        let index = entry.index();
+                        *entry.or_insert(false) |= label;
+                        index
+                    })
+                    .collect()
+            })
+            .collect();
+        let (names, labels) = unique
+            .into_iter()
+            .map(|(name, label)| (name.into(), label))
+            .unzip();
+        Self {
+            names,
+            labels,
+            facts,
+        }
+    }
+
     pub(super) async fn read(
         store: &PgStore,
         s: &Schema<'_>,
         bank: &str,
         facts: &[(&[Mention], Option<Timestamp>)],
         config: &HindsightConfig,
+        slots: &Arc<Semaphore>,
     ) -> Result<Self> {
         let names: HashSet<_> = facts
             .iter()
             .flat_map(|(mentions, _)| *mentions)
             .filter(|name| name.resolve && !name.label)
-            .map(|name| name.text.clone())
+            .map(|name| name.text.as_str())
             .collect();
-        let names: Vec<_> = names.into_iter().collect();
+        let names: Vec<_> = names.into_iter().map(str::to_owned).collect();
         let exact: HashMap<_, _> = store
             .retain_exact_names(s, bank, &names)
             .await?
@@ -36,24 +73,7 @@ impl EntityPlan {
             .filter(|name| !exact.contains_key(name))
             .collect();
         if unresolved.is_empty() {
-            return Ok(Self {
-                canonical: facts
-                    .iter()
-                    .map(|(mentions, _)| {
-                        mentions
-                            .iter()
-                            .map(|mention| {
-                                let name = if mention.resolve && !mention.label {
-                                    exact.get(&mention.text).unwrap_or(&mention.text)
-                                } else {
-                                    &mention.text
-                                };
-                                (name.clone(), mention.label)
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            });
+            return Ok(Self::exact_plan(facts, &exact));
         }
         let candidates = store
             .find_retain_entity_candidates(
@@ -76,7 +96,7 @@ impl EntityPlan {
                     .any(|mention| candidate_inputs.contains(mention.text.as_str()))
             })
             .flat_map(|(mentions, _)| *mentions)
-            .map(|mention| mention.text.clone())
+            .map(|mention| mention.text.as_str())
             .collect();
         let ids: HashSet<_> = candidates
             .iter()
@@ -88,7 +108,10 @@ impl EntityPlan {
                 s,
                 bank,
                 &ids.into_iter().collect::<Vec<_>>(),
-                &context_names.into_iter().collect::<Vec<_>>(),
+                &context_names
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
             )
             .await?;
         let mut cooccurrences: EntityNeighbors = HashMap::new();
@@ -104,19 +127,41 @@ impl EntityPlan {
             .collect::<Vec<_>>();
         let minimum = config.entity_merge_min_similarity;
         let cluster_minimum = config.entity_intrabatch_merge_similarity;
-        let canonical = tokio::task::spawn_blocking(move || {
-            resolve_names(
+        hs_core::cpu::bounded_cpu(slots, move || {
+            Self::intern(resolve_names(
                 &mentions,
                 minimum,
                 cluster_minimum,
                 &candidates,
                 &exact,
                 &cooccurrences,
-            )
+            ))
         })
         .await
-        .map_err(anyhow::Error::from)?;
-        Ok(Self { canonical })
+    }
+
+    fn exact_plan(
+        facts: &[(&[Mention], Option<Timestamp>)],
+        exact: &HashMap<String, String>,
+    ) -> Self {
+        Self::intern(
+            facts
+                .iter()
+                .map(|(mentions, _)| {
+                    mentions
+                        .iter()
+                        .map(|mention| {
+                            let name = if mention.resolve && !mention.label {
+                                exact.get(&mention.text).unwrap_or(&mention.text)
+                            } else {
+                                &mention.text
+                            };
+                            (name.as_str(), mention.label)
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     pub(super) async fn apply(
@@ -126,32 +171,27 @@ impl EntityPlan {
         s: &Schema<'_>,
         bank: &str,
     ) -> Result<Vec<Vec<EntityId>>> {
-        let mut names = Vec::new();
-        let mut labels = Vec::new();
-        let mut positions = HashMap::new();
-        for (name, label) in self.canonical.iter().flatten() {
-            let index = *positions.entry(name.as_str()).or_insert_with(|| {
-                names.push(name.as_str());
-                labels.push(false);
-                names.len() - 1
-            });
-            labels[index] |= label;
-        }
-        // D-068: use the database's case folding for exact matches and unique identities.
+        let names: Vec<_> = self.names.iter().map(String::as_str).collect();
+        // D-068: preserve database case folding and unique identities.
         let (matches, created) =
-            PgStore::ensure_retain_entities_in(tx, s, bank, &names, &labels).await?;
+            PgStore::ensure_retain_entities_in(tx, s, bank, &names, &self.labels).await?;
         let matches: HashMap<_, _> = matches.into_iter().collect();
+        let canonical_ids = self
+            .names
+            .iter()
+            .map(|name| matches.get(name).copied().ok_or(Error::Replan))
+            .collect::<Result<Vec<_>>>()?;
         let mut first_mentions: HashSet<_> = created.into_iter().collect();
         let mut mentions = HashMap::new();
         let mut pairs = HashMap::new();
         let ids = self
-            .canonical
+            .facts
             .into_iter()
             .map(|names| {
                 let mut ids = names
                     .into_iter()
-                    .map(|(name, _)| matches.get(&name).copied().ok_or_else(|| Error::Replan))
-                    .collect::<Result<Vec<_>>>()?;
+                    .map(|index| canonical_ids[index])
+                    .collect::<Vec<_>>();
                 ids.sort_unstable();
                 ids.dedup();
                 for (index, id) in ids.iter().enumerate() {
@@ -221,10 +261,7 @@ fn resolve_names(
     let mut canonical = Vec::with_capacity(facts.len());
     let mut new_names = BTreeMap::new();
     for (mentions, at) in facts {
-        let near = mentions
-            .iter()
-            .map(|entity| entity.text.to_lowercase())
-            .collect::<HashSet<_>>();
+        let mut near = None;
         let mut resolved = Vec::new();
         for mention in mentions {
             if mention.resolve
@@ -234,6 +271,7 @@ fn resolve_names(
                 resolved.push((name.clone(), false));
                 continue;
             }
+            let mut lower = None;
             let result = (mention.resolve && !mention.label)
                 .then_some(())
                 .and_then(|()| by_name.get(mention.text.as_str()))
@@ -241,8 +279,24 @@ fn resolve_names(
                     candidates
                         .iter()
                         .filter_map(|(entity, lexical)| {
-                            let overlap = overlap(entity, &near, &mention.text, cooccurrences);
-                            let grade = score(entity, *at, *lexical, overlap);
+                            let grade = if let Some(lexical) = lexical {
+                                let near = near.get_or_insert_with(|| {
+                                    mentions
+                                        .iter()
+                                        .map(|entity| entity.text.to_lowercase())
+                                        .collect::<HashSet<_>>()
+                                });
+                                let lower =
+                                    lower.get_or_insert_with(|| mention.text.to_lowercase());
+                                score(
+                                    entity,
+                                    *at,
+                                    *lexical,
+                                    overlap(entity, near, lower, cooccurrences),
+                                )
+                            } else {
+                                1.0
+                            };
                             (grade >= 0.6).then_some((*entity, grade))
                         })
                         .reduce(|a, b| if b.1 > a.1 { b } else { a })
@@ -251,7 +305,7 @@ fn resolve_names(
             if let Some(name) = result {
                 resolved.push((name.clone(), false));
             } else {
-                let lower = mention.text.to_lowercase();
+                let lower = lower.unwrap_or_else(|| mention.text.to_lowercase());
                 if !mention.label && mention.resolve && !previous.contains(&lower) {
                     let entry = new_names
                         .entry(lower)
@@ -285,19 +339,18 @@ fn similarity_setting(value: f64) -> f32 {
 fn overlap(
     entity: &RetainEntityCandidate,
     near: &HashSet<String>,
-    mention: &str,
+    lower: &str,
     neighbors: &EntityNeighbors,
 ) -> f64 {
     if near.len() < 2 {
         return 0.0;
     }
-    let lower = mention.to_lowercase();
     let Some(partners) = neighbors.get(&entity.id) else {
         return 0.0;
     };
     let common = near
         .iter()
-        .filter(|name| **name != lower)
+        .filter(|name| name.as_str() != lower)
         .filter_map(|name| partners.get(name))
         .sum::<f64>();
     common / number(near.len() - 1)
@@ -306,12 +359,9 @@ fn overlap(
 fn score(
     candidate: &RetainEntityCandidate,
     at: Option<Timestamp>,
-    lexical: Option<f64>,
+    lexical: f64,
     overlap: f64,
 ) -> f64 {
-    let Some(lexical) = lexical else {
-        return 1.0;
-    };
     let recency = at.map_or(0.0, |at| {
         let days = (at.as_second() - candidate.last_seen.as_second()).unsigned_abs();
         (1.0 - f64::from(u32::try_from(days).unwrap_or(u32::MAX)) / 604_800.0).max(0.0)
@@ -477,6 +527,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entity_interning_preserves_first_spellings_and_label_union() {
+        let plan = EntityPlan::intern(vec![
+            vec![("Compiler", false), ("İstanbul", false), ("Compiler", true)],
+            vec![("compiler", false), ("İstanbul", true), ("Compiler", false)],
+        ]);
+        assert_eq!(plan.names, ["Compiler", "İstanbul", "compiler"]);
+        assert_eq!(plan.labels, [true, true, false]);
+        assert_eq!(plan.facts, [vec![0, 1, 0], vec![2, 1, 0]]);
+    }
+
+    #[test]
     fn cached_lexical_scores_still_use_per_fact_context_and_recency() {
         let now: Timestamp = "2025-01-02T00:00:00Z".parse().unwrap();
         let id = EntityId::new_v4();
@@ -500,6 +561,18 @@ mod tests {
         let resolved = resolve_names(&facts, 0.3, 0.5, &candidates, &HashMap::new(), &context);
         assert_eq!(resolved[0][0].0, "Acme Corporation");
         assert_eq!(resolved[1][0].0, "Acme Corp");
+
+        let perfect = RetainEntityCandidate {
+            id: EntityId::new_v4(),
+            canonical_name: "ACME CORP".into(),
+            last_seen: now,
+            input: "Acme Corp".into(),
+            similarity: 1.0,
+        };
+        let candidates = [candidates[0].clone(), perfect];
+        let resolved = resolve_names(&facts, 0.3, 0.5, &candidates, &HashMap::new(), &context);
+        assert_eq!(resolved[0][0].0, "ACME CORP");
+        assert_eq!(resolved[1][0].0, "ACME CORP");
 
         let variants = [(
             vec![mention("Boeing 737 MAX"), mention("Boeing 737 MAX 8")],

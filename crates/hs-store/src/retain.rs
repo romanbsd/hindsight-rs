@@ -846,3 +846,167 @@ async fn invalidate_retain_observations(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod plan_benchmarks {
+    use super::*;
+    use hs_core::types::Document;
+    use std::time::Instant;
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct ChunkWire {
+        id: String,
+        index: i32,
+        hash: Option<String>,
+        has_text: bool,
+        text: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct UnitWire {
+        chunk_id: Option<String>,
+        ids: Vec<MemoryId>,
+        at: Option<Timestamp>,
+    }
+
+    /// An alternative single-statement read with one copy of the body and
+    /// separate ordered chunk and grouped fact projections.
+    type SnapshotRow = (
+        Json<Document>,
+        bool,
+        Json<Vec<ChunkWire>>,
+        Json<Vec<UnitWire>>,
+    );
+
+    async fn snapshot(
+        store: &PgStore,
+        s: &Schema<'_>,
+        document: &str,
+        tail: bool,
+    ) -> (Document, bool, Vec<ChunkWire>, Vec<UnitWire>) {
+        let sql = format!(
+            "WITH doc AS MATERIALIZED (
+                SELECT id,bank_id,content_hash,created_at,updated_at,retain_params,tags,
+                    file_storage_key,file_original_name,file_content_type,
+                    CASE WHEN $2 THEN original_text END AS original_text,
+                    original_text IS NOT NULL AS has_text
+                FROM {docs} WHERE bank_id='bank' AND id=$1
+             ), chunk_rows AS (
+                SELECT chunk_id AS id,chunk_index AS index,content_hash AS hash,
+                    octet_length(chunk_text)>0 AS has_text,
+                    CASE WHEN $2 AND chunk_index >= max(chunk_index) OVER ()-1 THEN chunk_text END AS text
+                FROM {chunks} WHERE bank_id='bank' AND document_id=$1
+             ), unit_rows AS (
+                SELECT chunk_id,array_agg(id ORDER BY mentioned_at NULLS LAST,created_at,id) AS ids,
+                    min(mentioned_at) AS at
+                FROM {units} WHERE bank_id='bank' AND document_id=$1
+                    AND fact_type IN ('world','experience') GROUP BY chunk_id
+             )
+             SELECT to_jsonb(d)-'has_text',d.has_text,
+                  coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.index) FROM chunk_rows c),'[]'),
+                  coalesce((SELECT jsonb_agg(to_jsonb(u)) FROM unit_rows u),'[]') FROM doc d",
+            docs=s.qualify("documents"), chunks=s.qualify("chunks"), units=s.qualify("memory_units")
+        );
+        let (doc, present, chunks, mut units): SnapshotRow = sqlx::query_as(&sql)
+            .bind(document)
+            .bind(tail)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        units.0.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
+        (doc.0, present, chunks.0, units.0)
+    }
+
+    #[tokio::test]
+    #[ignore = "release-mode PostgreSQL 18 retain planning snapshot benchmark"]
+    async fn benchmark_retain_plan_snapshot() {
+        let config = hs_core::config::HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let name = format!("hs_retain_snapshot_{}", Uuid::new_v4().simple());
+        let schema = Schema::new(&name).unwrap();
+        store.migrate(&schema).await.unwrap();
+        store
+            .ensure_bank(&schema, "bank", &crate::BankDefaults::default())
+            .await
+            .unwrap();
+        for count in [4, 100, 1000] {
+            let doc = format!("doc{count}");
+            sqlx::query(&format!("INSERT INTO {}(id,bank_id,original_text) VALUES($1,'bank',repeat('Compiler source evidence. ',$2))",schema.qualify("documents")))
+                .bind(&doc).bind(count*40).execute(store.pool()).await.unwrap();
+            sqlx::query(&format!("INSERT INTO {}(chunk_id,document_id,bank_id,chunk_index,chunk_text,content_hash)
+                SELECT $1||'_'||n,$1,'bank',n,repeat('Compiler evidence. ',40),'hash'||n FROM generate_series(0,$2-1) n",schema.qualify("chunks")))
+                .bind(&doc).bind(count).execute(store.pool()).await.unwrap();
+            sqlx::query(&format!("INSERT INTO {}(bank_id,document_id,chunk_id,text,mentioned_at)
+                SELECT 'bank',$1,$1||'_'||n,'source fact',now() FROM generate_series(0,$2-1) n CROSS JOIN generate_series(1,5)",schema.qualify("memory_units")))
+                .bind(&doc).bind(count).execute(store.pool()).await.unwrap();
+            sqlx::query(&format!("INSERT INTO {}(bank_id,document_id,chunk_id,text) VALUES('bank',$1,NULL,'unassigned')",schema.qualify("memory_units")))
+                .bind(&doc).execute(store.pool()).await.unwrap();
+            for tail in [false, true] {
+                let mut times = [Vec::new(), Vec::new()];
+                for round in 0..7 {
+                    let mut results = Vec::new();
+                    for which in [round % 2, 1 - round % 2] {
+                        let start = Instant::now();
+                        let result = if which == 0 {
+                            let (document, present) = store
+                                .get_retain_document(&schema, "bank", &doc, tail)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let (chunks, units) = tokio::try_join!(
+                                store.get_retain_chunks(&schema, "bank", &doc, tail),
+                                store.retained_chunk_units(&schema, "bank", &doc)
+                            )
+                            .unwrap();
+                            times[which].push(start.elapsed());
+                            let chunks = chunks
+                                .into_iter()
+                                .map(|c| ChunkWire {
+                                    id: c.id,
+                                    index: c.index,
+                                    hash: c.hash,
+                                    has_text: c.has_text,
+                                    text: c.text,
+                                })
+                                .collect();
+                            let mut units: Vec<_> = units
+                                .into_iter()
+                                .map(|u| UnitWire {
+                                    chunk_id: u.chunk_id,
+                                    ids: u.ids,
+                                    at: u.at,
+                                })
+                                .collect();
+                            units.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
+                            (document, present, chunks, units)
+                        } else {
+                            let result = snapshot(&store, &schema, &doc, tail).await;
+                            times[which].push(start.elapsed());
+                            result
+                        };
+                        results.push(result);
+                    }
+                    assert_eq!(results[0], results[1]);
+                }
+                for sample in &mut times {
+                    sample.sort_unstable();
+                }
+                println!(
+                    "retain snapshot chunks={count} tail={tail}: parallel reads {:?}, combined snapshot {:?}",
+                    times[0][3], times[1][3]
+                );
+            }
+        }
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+}

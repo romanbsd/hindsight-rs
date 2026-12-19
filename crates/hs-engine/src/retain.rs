@@ -326,7 +326,7 @@ impl MemoryEngine {
             }
             if let Some(ann) = progress.retain_ann_pending.get(id) {
                 let minimum = ann.minimum.ok_or(Error::Replan)?;
-                let ids: Vec<_> = saved.iter().flatten().copied().collect();
+                let ids = refresh_document_ids(ann, saved);
                 self.refresh_completed(request, id, ann, &ids, minimum)
                     .await?;
             }
@@ -381,10 +381,8 @@ impl MemoryEngine {
                     .sum()
             });
         if let Some(ann) = progress.retain_ann_pending.get(*id) {
-            let ids: Vec<_> = items
-                .iter()
-                .flat_map(|item| result.unit_ids[item.index].iter().copied())
-                .collect();
+            let ids =
+                refresh_document_ids(ann, items.iter().map(|item| &result.unit_ids[item.index]));
             let minimum = ann
                 .minimum
                 .unwrap_or(items[0].profile.config.semantic_link_min_similarity);
@@ -412,8 +410,9 @@ impl MemoryEngine {
                 &self.store,
                 scope.schema,
                 scope.input,
-                checkpoint.as_ref(),
+                checkpoint,
                 scope.bank_identity,
+                &self.cpu_slots,
             )
             .await?;
             let version = plan.prior.as_ref().map(DocumentVersion::from);
@@ -546,6 +545,7 @@ impl MemoryEngine {
             permits: &self.llm_slots,
             ctx: scope.ctx,
             budget: &budget,
+            cpu_slots: &self.cpu_slots,
         };
         let mut prepared = Prepared {
             facts: Vec::new(),
@@ -658,7 +658,8 @@ impl MemoryEngine {
                 scope.schema,
                 input.bank,
                 &entity_inputs,
-                config
+                config,
+                &self.cpu_slots
             ),
             self.store
                 .retain_temporal_neighbors(scope.schema, input.bank, &probes, excluded),
@@ -682,7 +683,13 @@ impl MemoryEngine {
                 if streaming {
                     Ok(Vec::new())
                 } else {
-                    within_batch(prepared, config.semantic_link_min_similarity, scope.ctx).await
+                    within_batch(
+                        prepared,
+                        config.semantic_link_min_similarity,
+                        scope.ctx,
+                        &self.cpu_slots,
+                    )
+                    .await
                 }
             },
         )?;
@@ -719,8 +726,9 @@ impl MemoryEngine {
             .collect();
         let batch = FactBatch::new(&rows);
         let new_ids = batch.ids();
+        let encoded = self.store.encode_fact_batch(bank, &batch)?;
         let links = build_links(&prepared.facts, new_ids, &neighbors, within);
-        let part = self
+        let (part, ann) = self
             .store
             .with_bank_commit(schema, bank, async |tx| {
                 scope.ctx.check_cancelled()?;
@@ -729,7 +737,7 @@ impl MemoryEngine {
                 let entity_ids = entities.apply(&self.store, tx, schema, bank).await?;
                 let entity_rows: Vec<_> = entity_ids.iter().map(Vec::as_slice).collect();
                 self.store
-                    .insert_prepared_fact_batch(tx, schema, bank, &batch, &entity_rows)
+                    .insert_encoded_fact_batch(tx, schema, encoded, &entity_rows)
                     .await?;
                 assign_chunk_ids(
                     &prepared.facts,
@@ -756,14 +764,12 @@ impl MemoryEngine {
                     version,
                     mutated,
                 };
-                persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
-                Ok(part)
+                let ann = persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
+                Ok((part, ann))
             })
             .await?;
         let PartCommit {
-            new_ids,
-            version,
-            mutated,
+            version, mutated, ..
         } = part;
         outcome.mutated = mutated;
         outcome.written += written;
@@ -771,13 +777,8 @@ impl MemoryEngine {
             *tokens = tokens.saturating_add(prepared.tokens);
         }
         merge_usage(&mut outcome.usage, prepared.usage);
-        if window.final_part {
-            let ann = RetainAnnCheckpoint {
-                minimum: Some(input.items[0].profile.config.semantic_link_min_similarity),
-                atomic_seeds: (window.part_end.is_none() && plan.resume_end == 0)
-                    .then(|| new_ids.to_vec()),
-            };
-            let seeds: Vec<_> = outcome.unit_ids.iter().flatten().copied().collect();
+        if let Some(ann) = ann {
+            let seeds = refresh_document_ids(&ann, &outcome.unit_ids);
             self.finish_links(
                 &scope.request(),
                 input.id,
@@ -991,11 +992,11 @@ struct MemoryBudget {
 }
 
 impl MemoryBudget {
-    fn new(maximum: usize) -> Self {
-        Self {
+    fn new(maximum: usize) -> Arc<Self> {
+        Arc::new(Self {
             maximum,
             used: AtomicUsize::new(0),
-        }
+        })
     }
 
     fn charge(&self, bytes: usize) -> Result<()> {
@@ -1010,21 +1011,21 @@ impl MemoryBudget {
             })
     }
 
-    fn reserve(&self, bytes: usize) -> Result<BudgetReservation<'_>> {
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<BudgetReservation> {
         self.charge(bytes)?;
         Ok(BudgetReservation {
-            budget: self,
+            budget: self.clone(),
             bytes,
         })
     }
 }
 
-struct BudgetReservation<'a> {
-    budget: &'a MemoryBudget,
+struct BudgetReservation {
+    budget: Arc<MemoryBudget>,
     bytes: usize,
 }
 
-impl BudgetReservation<'_> {
+impl BudgetReservation {
     fn add(&mut self, bytes: usize) -> Result<()> {
         self.budget.charge(bytes)?;
         self.bytes += bytes;
@@ -1032,7 +1033,7 @@ impl BudgetReservation<'_> {
     }
 
     fn merge(&mut self, mut other: Self) {
-        debug_assert!(std::ptr::eq(self.budget, other.budget));
+        debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
         self.bytes += other.bytes;
         other.bytes = 0;
     }
@@ -1044,7 +1045,7 @@ impl BudgetReservation<'_> {
     }
 }
 
-impl Drop for BudgetReservation<'_> {
+impl Drop for BudgetReservation {
     fn drop(&mut self) {
         self.release(self.bytes);
     }
@@ -1306,31 +1307,33 @@ async fn persist_checkpoint(
     window: &CommitWindow<'_>,
     outcome: &Committed,
     part: &PartCommit<'_>,
-) -> Result<()> {
-    let Some(operation) = scope.operation else {
-        return Ok(());
-    };
+) -> Result<Option<RetainAnnCheckpoint>> {
     let input = scope.input;
     let written = outcome.written + outcome.recovered + part.new_ids.len();
     if window.final_part {
-        PgStore::checkpoint_retain_in(
-            tx,
-            scope.schema,
-            input.bank,
-            operation,
-            input.id,
-            &RetainCompleted {
-                unit_ids: &outcome.unit_ids,
-                written,
-                ann: RetainAnnCheckpoint {
-                    minimum: Some(input.items[0].profile.config.semantic_link_min_similarity),
-                    atomic_seeds: (window.part_end.is_none() && plan.resume_end == 0)
-                        .then(|| part.new_ids.to_vec()),
-                },
+        let completed = RetainCompleted {
+            unit_ids: &outcome.unit_ids,
+            written,
+            ann: RetainAnnCheckpoint {
+                minimum: Some(input.items[0].profile.config.semantic_link_min_similarity),
+                atomic_seeds: (window.part_end.is_none() && plan.resume_end == 0)
+                    .then(|| part.new_ids.to_vec()),
             },
-        )
-        .await?;
-    } else if let Some(end) = window.part_end {
+        };
+        if let Some(operation) = scope.operation {
+            PgStore::checkpoint_retain_in(
+                tx,
+                scope.schema,
+                input.bank,
+                operation,
+                input.id,
+                &completed,
+            )
+            .await?;
+        }
+        return Ok(Some(completed.ann));
+    }
+    if let (Some(operation), Some(end)) = (scope.operation, window.part_end) {
         PgStore::checkpoint_retain_part_in(
             tx,
             scope.schema,
@@ -1348,14 +1351,25 @@ async fn persist_checkpoint(
         )
         .await?;
     }
-    Ok(())
+    Ok(None)
+}
+
+fn refresh_document_ids<'a>(
+    ann: &RetainAnnCheckpoint,
+    ids: impl IntoIterator<Item = &'a Vec<MemoryId>>,
+) -> Vec<MemoryId> {
+    if ann.atomic_seeds.is_some() {
+        Vec::new()
+    } else {
+        ids.into_iter().flatten().copied().collect()
+    }
 }
 
 struct ExtractedChunk<'a> {
     chunk: &'a PlannedChunk,
     facts: Vec<Fact>,
     usage: TokenUsage,
-    reservation: BudgetReservation<'a>,
+    reservation: BudgetReservation,
 }
 
 async fn extract_window<'a>(
@@ -1368,10 +1382,9 @@ async fn extract_window<'a>(
     let mut results = stream::iter(plan.chunks[range].iter().filter(|chunk| !chunk.kept()))
         .map(|chunk| async move {
             scope.ctx.check_cancelled()?;
-            let item = &scope.input.items[chunk.item];
             let message = chunk_prompt(plan, chunk)?;
             let (facts, usage, reservation) = extractor
-                .extract(&message, item, chunk.date(), item.profile.prompt.as_ref())
+                .extract(&message, scope.input.items, chunk.item, chunk.date())
                 .await?;
             Ok::<_, Error>(ExtractedChunk {
                 chunk,
@@ -1414,6 +1427,7 @@ async fn within_batch(
     prepared: &Prepared,
     minimum: f64,
     ctx: &RequestContext,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<Vec<(usize, usize, f64)>> {
     let Some(first) = prepared.facts.first().filter(|_| prepared.facts.len() > 1) else {
         return Ok(Vec::new());
@@ -1437,7 +1451,7 @@ async fn within_batch(
     let cancel = ctx.cancel.clone();
     // Transfer a contiguous copy to the blocking worker; normalization and
     // matrix multiplication both run off the async executor.
-    tokio::task::spawn_blocking(move || {
+    hs_core::cpu::bounded_cpu(slots, move || {
         let mut values =
             ndarray::Array2::from_shape_vec((count, width), values).map_err(anyhow::Error::from)?;
         let mut valid = Vec::with_capacity(count);
@@ -1496,8 +1510,7 @@ async fn within_batch(
         }
         Ok(links)
     })
-    .await
-    .map_err(|error| Error::Other(anyhow::Error::new(error).context("Computing retain links")))?
+    .await?
 }
 
 fn build_links(
@@ -1690,7 +1703,7 @@ fn sanitize_item(mut item: RetainItem) -> Result<RetainItem> {
 
 struct RetainProfile {
     config: Arc<HindsightConfig>,
-    prompt: Option<ExtractionPrompt>,
+    prompt: Option<Arc<ExtractionPrompt>>,
     labels: normalize::LabelRules,
     fingerprint: Option<String>,
 }
@@ -1698,7 +1711,7 @@ struct RetainProfile {
 impl RetainProfile {
     fn build(config: Arc<HindsightConfig>, recovery: bool) -> Result<Self> {
         let labels = normalize::LabelRules::compile(config.entity_labels.as_ref());
-        let prompt = ExtractionPrompt::build(&config, &labels)?;
+        let prompt = ExtractionPrompt::shared(&config, &labels)?;
         let fingerprint = if recovery {
             Some(plan::hash(&serde_json::to_string(&json!({
             "system":prompt.as_ref().map(|prompt| &prompt.system),
@@ -1786,7 +1799,7 @@ fn prepare_items(
     now: Timestamp,
     document_tags: &[String],
     recovery: bool,
-) -> Result<Vec<(String, Vec<Item>)>> {
+) -> Result<Vec<(String, Arc<[Item]>)>> {
     let mut prepared = Vec::with_capacity(groups.len());
     let mut configs = HashMap::new();
     let mut profiles = HashMap::new();
@@ -1809,7 +1822,7 @@ fn prepare_items(
             };
             documents.push(Item::new(index, input, profile, zone, at, document_tags)?);
         }
-        prepared.push((id, documents));
+        prepared.push((id, Arc::from(documents)));
     }
     Ok(prepared)
 }
@@ -1931,6 +1944,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ann_refresh_uses_document_ids_only_for_streamed_parts() {
+        let ids = vec![
+            vec![Uuid::from_u128(1), Uuid::from_u128(2)],
+            vec![Uuid::from_u128(3)],
+        ];
+        let atomic = RetainAnnCheckpoint {
+            atomic_seeds: Some(vec![Uuid::from_u128(3)]),
+            minimum: Some(0.7),
+        };
+        assert_eq!(refresh_document_ids(&atomic, &ids), Vec::<MemoryId>::new());
+        let streamed = RetainAnnCheckpoint {
+            atomic_seeds: None,
+            minimum: Some(0.7),
+        };
+        assert_eq!(
+            refresh_document_ids(&streamed, &ids),
+            [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)]
+        );
+    }
+
+    #[test]
     fn memory_budget_shares_buffered_reservations_and_releases_discarded_replies() {
         let budget = MemoryBudget::new(100);
         let mut buffered = budget.reserve(40).unwrap();
@@ -1949,6 +1983,7 @@ mod tests {
     #[tokio::test]
     async fn within_batch_reuses_blocks_and_keeps_top_k_without_zero_vectors() {
         let ctx = RequestContext::default();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let mut prepared = Prepared {
             facts: (0..66)
                 .map(|index| PreparedFact {
@@ -1971,7 +2006,7 @@ mod tests {
             usage: TokenUsage::default(),
             tokens: 0,
         };
-        let links = within_batch(&prepared, 0.7, &ctx).await.unwrap();
+        let links = within_batch(&prepared, 0.7, &ctx, &slots).await.unwrap();
         assert_eq!(links.len(), 65 * 50);
         for from in 0..65 {
             let targets: HashSet<_> = links
@@ -1990,12 +2025,12 @@ mod tests {
         assert!(links.iter().all(|(from, to, _)| *from != 65 && *to != 65));
         ctx.cancel.cancel();
         assert!(matches!(
-            within_batch(&prepared, 0.7, &ctx).await,
+            within_batch(&prepared, 0.7, &ctx, &slots).await,
             Err(Error::Cancelled)
         ));
         prepared.facts[1].vector = Vector::from(vec![1.0, 0.0, 0.0]);
         assert!(matches!(
-            within_batch(&prepared, 0.7, &RequestContext::default()).await,
+            within_batch(&prepared, 0.7, &RequestContext::default(), &slots).await,
             Err(Error::BadRequest(_))
         ));
     }

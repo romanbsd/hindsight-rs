@@ -22,6 +22,7 @@ pub struct MemoryEngine {
     pub(crate) embedder: Arc<dyn Embedder>,
     pub(crate) structured_schemas: crate::reflect::StructuredSchemaCache,
     pub(crate) recall_models: crate::recall::RecallModels,
+    pub(crate) cpu_slots: Arc<Semaphore>,
     pub(crate) llm_slots: Semaphore,
     pub(crate) db_slots: Semaphore,
 }
@@ -63,6 +64,7 @@ impl MemoryEngine {
             "RETAIN_LLM_MAX_CONCURRENT",
         )?;
         let db_slots = semaphore(config.retain_max_concurrent, "RETAIN_MAX_CONCURRENT")?;
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         Ok(Self {
             store,
             config,
@@ -71,6 +73,7 @@ impl MemoryEngine {
             embedder,
             structured_schemas: crate::reflect::structured_schema_cache(),
             recall_models: crate::recall::RecallModels::default(),
+            cpu_slots: Arc::new(Semaphore::new(workers)),
             llm_slots,
             db_slots,
         })

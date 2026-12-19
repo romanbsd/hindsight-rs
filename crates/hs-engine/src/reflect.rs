@@ -79,7 +79,7 @@ impl MemoryEngine {
         validate(&request)?;
         let structured = structured_schema(
             request.response_schema.take(),
-            &self.recall_models.cpu_slots,
+            &self.cpu_slots,
             &self.structured_schemas,
         )
         .await?;
@@ -406,14 +406,14 @@ impl<'a> Agent<'a> {
             (Arc::new(Message::system(system)), used, evidence)
         };
         let (system, context_used, evidence) =
-            bounded_cpu_if_large(&tools.engine.recall_models.cpu_slots, bytes, prepare).await?;
+            bounded_cpu_if_large(&tools.engine.cpu_slots, bytes, prepare).await?;
         Ok(Self {
             completion: ReflectCalls {
                 slot,
                 model,
                 config,
                 request: prompts.request,
-                slots: &tools.engine.recall_models.cpu_slots,
+                slots: &tools.engine.cpu_slots,
                 usage: ReflectUsage::default(),
                 trace: ReflectTrace::default(),
             },
@@ -501,7 +501,7 @@ impl<'a> Agent<'a> {
         if user.text.len() >= crate::engine::CPU_WORK_BYTES {
             let mut evidence = std::mem::take(&mut self.evidence);
             (evidence, user) =
-                crate::engine::bounded_cpu(&self.tools.engine.recall_models.cpu_slots, move || {
+                crate::engine::bounded_cpu(&self.tools.engine.cpu_slots, move || {
                     evidence.see(&user.text);
                     (evidence, user)
                 })
@@ -751,7 +751,7 @@ impl<'a> Agent<'a> {
             let cost = encoding.count_at_most(&prompt.text, remaining);
             (prompt, cost)
         };
-        bounded_cpu_if_large(&self.tools.engine.recall_models.cpu_slots, bytes, compute).await
+        bounded_cpu_if_large(&self.tools.engine.cpu_slots, bytes, compute).await
     }
 
     async fn remember(
@@ -835,7 +835,7 @@ impl<'a> Agent<'a> {
             let mut evidence = std::mem::take(&mut self.evidence);
             let zone = self.prompts.zone.clone();
             let (evidence, result) =
-                crate::engine::bounded_cpu(&self.tools.engine.recall_models.cpu_slots, move || {
+                crate::engine::bounded_cpu(&self.tools.engine.cpu_slots, move || {
                     let result = present_retrieval(
                         &mut evidence,
                         calls,
@@ -878,19 +878,16 @@ impl<'a> Agent<'a> {
             .len()
             .saturating_add(final_empty.len())
             .saturating_add(map_empty.len());
-        let (system, system_cost, final_framing, map_framing) = bounded_cpu_if_large(
-            &self.tools.engine.recall_models.cpu_slots,
-            bytes,
-            move || {
+        let (system, system_cost, final_framing, map_framing) =
+            bounded_cpu_if_large(&self.tools.engine.cpu_slots, bytes, move || {
                 let system_cost = encoding.count(&system);
                 let final_framing = system_cost.saturating_add(encoding.count(&final_empty));
                 let map_framing = encoding
                     .count(reference::CLAIMS_SYSTEM_PROMPT)
                     .saturating_add(encoding.count(&map_empty));
                 (system, system_cost, final_framing, map_framing)
-            },
-        )
-        .await?;
+            })
+            .await?;
         loop {
             let budget = self
                 .context
@@ -900,7 +897,7 @@ impl<'a> Agent<'a> {
                 &self.blocks,
                 encoding,
                 budget,
-                &self.tools.engine.recall_models.cpu_slots,
+                &self.tools.engine.cpu_slots,
             )
             .await?;
             if groups.len() > 1 {
@@ -985,7 +982,7 @@ impl<'a> Agent<'a> {
             group,
             self.completion.encoding(),
             smaller,
-            &self.tools.engine.recall_models.cpu_slots,
+            &self.tools.engine.cpu_slots,
         )
         .await
         else {
@@ -1051,19 +1048,16 @@ impl<'a> Agent<'a> {
         let final_empty = self.prompts.reduce(&[]);
         let compress_empty = self.prompts.compress_claims(&[], 1);
         let bytes = final_empty.len().saturating_add(compress_empty.len());
-        let (final_framing, compress_framing) = bounded_cpu_if_large(
-            &self.tools.engine.recall_models.cpu_slots,
-            bytes,
-            move || {
+        let (final_framing, compress_framing) =
+            bounded_cpu_if_large(&self.tools.engine.cpu_slots, bytes, move || {
                 (
                     system_cost.saturating_add(encoding.count(&final_empty)),
                     encoding
                         .count(reference::CLAIMS_SYSTEM_PROMPT)
                         .saturating_add(encoding.count(&compress_empty)),
                 )
-            },
-        )
-        .await?;
+            })
+            .await?;
         let (mut user, mut input) = self.reduction_prompt(&claims, system_cost).await?;
         for level in 0..=MAX_REDUCTIONS {
             if input < self.context.usable() {
@@ -1085,7 +1079,7 @@ impl<'a> Agent<'a> {
                 claims,
                 encoding,
                 budget,
-                &self.tools.engine.recall_models.cpu_slots,
+                &self.tools.engine.cpu_slots,
             )
             .await?;
             let target = self
@@ -1126,7 +1120,7 @@ impl<'a> Agent<'a> {
             let cost = system_cost.saturating_add(encoding.count(&user));
             (user, cost)
         };
-        bounded_cpu_if_large(&self.tools.engine.recall_models.cpu_slots, bytes, compute).await
+        bounded_cpu_if_large(&self.tools.engine.cpu_slots, bytes, compute).await
     }
 }
 

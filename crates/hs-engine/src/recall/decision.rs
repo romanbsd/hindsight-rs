@@ -164,7 +164,6 @@ impl MemoryEngine {
             return Ok(result);
         }
         let permit = self
-            .recall_models
             .cpu_slots
             .clone()
             .acquire_owned()
