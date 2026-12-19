@@ -36,7 +36,7 @@ impl FactType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TagsMatch {
     #[default]
@@ -47,7 +47,7 @@ pub enum TagsMatch {
     Exact,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum TagResolution {
     #[default]
@@ -55,7 +55,7 @@ pub enum TagResolution {
     Fuzzy,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(untagged)]
 pub enum TagGroup {
     Leaf {
@@ -74,6 +74,20 @@ pub enum TagGroup {
     Not {
         not: Box<TagGroup>,
     },
+}
+
+impl TagGroup {
+    /// Whether every leaf uses exact tag resolution.
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        match self {
+            Self::Leaf { resolve, .. } => *resolve == TagResolution::Exact,
+            Self::And { and: groups } | Self::Or { or: groups } => {
+                groups.iter().all(Self::is_exact)
+            }
+            Self::Not { not } => not.is_exact(),
+        }
+    }
 }
 
 const fn strict_leaf_match() -> TagsMatch {

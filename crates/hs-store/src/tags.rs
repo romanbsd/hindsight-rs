@@ -6,8 +6,10 @@ use hs_core::{
 };
 use sqlx::{Postgres, QueryBuilder};
 
+pub(crate) const MAX_TAG_FILTER_NODES: usize = 1024;
+
 /// A top-level tag predicate followed by zero or more compound groups.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TagFilter {
     pub tags: Vec<String>,
     pub mode: TagsMatch,
@@ -28,7 +30,7 @@ impl TagFilter {
     /// # Errors
     /// Rejects filters too complex to resolve or bind safely.
     pub fn validate(&self) -> Result<()> {
-        let mut budget = 1024;
+        let mut budget = MAX_TAG_FILTER_NODES;
         for group in &self.groups {
             validate_group(group, 0, &mut budget)?;
         }

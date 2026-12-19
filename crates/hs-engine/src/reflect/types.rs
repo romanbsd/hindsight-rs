@@ -240,6 +240,35 @@ pub struct ReflectUsage {
     pub thoughts_tokens: u64,
 }
 
+impl ReflectUsage {
+    pub(super) fn from_completion(reply: &hs_models::llm::CompletionResponse) -> Self {
+        let usage = reply.usage;
+        let input_tokens = usage.input_tokens.unwrap_or_default();
+        let thoughts_tokens = usage.reasoning_tokens.unwrap_or_default();
+        let output_tokens = usage
+            .output_tokens
+            .unwrap_or_default()
+            .saturating_sub(thoughts_tokens);
+        Self {
+            input_tokens,
+            output_tokens,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+            thoughts_tokens,
+            cached_tokens: usage.cached_input_tokens.unwrap_or_default(),
+        }
+    }
+    pub(crate) fn accumulate_completion(&mut self, reply: &hs_models::llm::CompletionResponse) {
+        self.accumulate(Self::from_completion(reply));
+    }
+    pub(super) fn accumulate(&mut self, usage: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        self.thoughts_tokens = self.thoughts_tokens.saturating_add(usage.thoughts_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReflectTrace {
     pub tool_calls: Vec<ReflectToolCall>,

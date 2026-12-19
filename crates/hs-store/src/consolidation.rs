@@ -635,30 +635,14 @@ impl PgStore {
             "consolidation.refreshing_mental_models",
             "consolidation.completed",
         ];
-        let mut events = Self::consolidation_delivery_tasks(
-            tx,
-            s,
-            bank,
-            &names,
-            &[&json!({"bank_id":bank}), data],
-        )
-        .await?;
-        let table = s.qualify("mental_models");
-        let operations = s.qualify("async_operations");
-        let ids:Vec<String>=sqlx::query_scalar(&format!("SELECT m.id FROM {table} m WHERE m.bank_id=$1
-            AND m.trigger->>'refresh_after_consolidation'='true'
-            AND (coalesce(cardinality(m.tags),0)=0 OR m.tags && $2::varchar[] OR jsonb_typeof(m.trigger->'tag_groups')='array')
-            AND NOT EXISTS (SELECT 1 FROM {operations} o WHERE o.bank_id=$1 AND o.operation_type='refresh_mental_model'
-                 AND o.status IN ('pending','processing') AND o.task_payload->>'mental_model_id'=m.id) ORDER BY m.id"))
-            .bind(bank).bind(tags).fetch_all(&mut **tx).await.map_err(db)?;
-        let scheduled = ids.len();
+        let mut events =
+            Self::webhook_delivery_tasks_in(tx, s, bank, &names, &[&json!({"bank_id":bank}), data])
+                .await?;
+        let refreshes = Self::due_consolidation_models_in(tx, s, bank, tags).await?;
+        let scheduled = refreshes.len();
         let completed = events.pop().unwrap_or_default();
         let mut operations = events.pop().unwrap_or_default();
-        operations.extend(ids.into_iter().map(|model|{
-            let id=Uuid::new_v4();
-            NewOperation{id,operation_type:"refresh_mental_model".into(),serialization_key:Some(format!("mental_model:{model}")),
-                payload:json!({"type":"refresh_mental_model","bank_id":bank,"mental_model_id":model,"operation_id":id,"caller_requested":false})}
-        }));
+        operations.extend(refreshes);
         operations.extend(completed);
         Self::insert_operations_in(tx, s, bank, &operations).await?;
         Ok(scheduled)
@@ -674,12 +658,12 @@ impl PgStore {
         event: &str,
         data: &Value,
     ) -> Result<()> {
-        let tasks = Self::consolidation_delivery_tasks(tx, s, bank, &[event], &[data]).await?;
+        let tasks = Self::webhook_delivery_tasks_in(tx, s, bank, &[event], &[data]).await?;
         Self::insert_operations_in(tx, s, bank, tasks.first().map_or(&[], Vec::as_slice)).await?;
         Ok(())
     }
 
-    async fn consolidation_delivery_tasks(
+    pub(crate) async fn webhook_delivery_tasks_in(
         tx: &mut PgTx,
         s: &Schema<'_>,
         bank: &str,

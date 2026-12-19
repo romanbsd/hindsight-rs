@@ -715,37 +715,44 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(DeleteOutcome::default());
         }
-        self.with_bank_commit(s, bank, async |tx| {
-            // D-066: a fact deletion invalidates concurrent document retain plans.
-            crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
-            sqlx::query(&format!(
-                "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
-                s.qualify("observation_history")
-            ))
-            .bind(bank)
-            .bind(ids)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
-            let deleted = sqlx::query_scalar(&format!(
-                "WITH deleted AS (
+        let outcome = self
+            .with_bank_commit(s, bank, async |tx| {
+                // D-066: a fact deletion invalidates concurrent document retain plans.
+                crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
+                sqlx::query(&format!(
+                    "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
+                    s.qualify("observation_history")
+                ))
+                .bind(bank)
+                .bind(ids)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+                let deleted = sqlx::query_scalar(&format!(
+                    "WITH deleted AS (
                    DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2) RETURNING id,document_id
                  ), moved AS (
                    UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1
                    AND id IN (SELECT DISTINCT document_id FROM deleted)
                  )
                  SELECT id FROM deleted",
-                s.qualify("memory_units"),
-                s.qualify("documents")
-            ))
-            .bind(bank)
-            .bind(ids)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db)?;
-            Ok(DeleteOutcome { deleted })
-        })
-        .await
+                    s.qualify("memory_units"),
+                    s.qualify("documents")
+                ))
+                .bind(bank)
+                .bind(ids)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+                Ok(DeleteOutcome { deleted })
+            })
+            .await?;
+        if !outcome.deleted.is_empty()
+            && let Err(error) = self.queue_retracted_mental_models(s, bank).await
+        {
+            tracing::warn!(%error, "Could not queue mental models after memory deletion");
+        }
+        Ok(outcome)
     }
 
     /// Return cosine-ranked neighbors, using the same query below the index threshold.

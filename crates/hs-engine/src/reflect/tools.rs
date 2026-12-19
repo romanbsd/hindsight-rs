@@ -102,7 +102,6 @@ pub(super) struct Tools<'a> {
     pub queries: crate::engine::QueryAnalysis,
     pub limits: Limits,
     pub pending: i64,
-    pub last_write: Option<jiff::Timestamp>,
 }
 
 /// Only arguments actually consumed by a read participate in batch equality.
@@ -357,7 +356,7 @@ impl Tools<'_> {
             .await
             .embedding(self.engine.embedder.as_ref(), query)
             .await?;
-        let (_, items) = self
+        let (_, mut items) = self
             .engine
             .store
             .fold_search_reflect_mental_models(
@@ -384,6 +383,7 @@ impl Tools<'_> {
                 },
             )
             .await?;
+        self.annotate_page_staleness(&mut items).await?;
         Ok(ToolOutput {
             data: JsonObject::from_iter([
                 ("query".into(), json!(query)),
@@ -407,7 +407,6 @@ impl Tools<'_> {
         }
         let options = PagePacking {
             encoding: self.config.tokenizer_encoding,
-            last_write: self.last_write,
             citations: self.request.include.facts.is_some(),
         };
         hs_core::cpu::bounded_cpu_if_large(&self.engine.cpu_slots, page.content.len(), move || {
@@ -417,7 +416,7 @@ impl Tools<'_> {
     }
 
     async fn read_pages(&self, requested: &[String], tokens: i64) -> Result<ToolOutput> {
-        let (_, pending, items, mut omitted) = self
+        let (_, pending, mut items, mut omitted) = self
             .engine
             .store
             .fold_reflect_pages_demand(
@@ -458,6 +457,7 @@ impl Tools<'_> {
             )
             .await?;
         omitted.extend(pending);
+        self.annotate_page_staleness(&mut items).await?;
         Ok(ToolOutput {
             data: JsonObject::from_iter([
                 ("mental_models".into(), json!([])),
@@ -466,6 +466,30 @@ impl Tools<'_> {
             primary: Some(PrimaryRows::Pages(items)),
             ..ToolOutput::default()
         })
+    }
+
+    async fn annotate_page_staleness(&self, items: &mut [PageRow]) -> Result<()> {
+        let ids = items
+            .iter()
+            .filter_map(|row| row.item["id"].as_str())
+            .collect::<Vec<_>>();
+        let freshness = self
+            .engine
+            .store
+            .reflect_page_staleness(self.schema, self.bank, &ids, &self.filter.tags)
+            .await?;
+        for row in items {
+            // A page changed or removed after packing cannot be confirmed
+            // fresh against the newer snapshot.
+            let stale = row.item["id"]
+                .as_str()
+                .and_then(|id| freshness.get(id))
+                .is_none_or(|(updated, stale)| *stale || row.item["updated_at"] != json!(updated));
+            row.item["is_stale"] = json!(stale);
+            row.item["staleness_reason"] =
+                json!(stale.then_some("new or changed memories since last refresh"));
+        }
+        Ok(())
     }
 
     async fn expand(
@@ -693,7 +717,6 @@ impl<'a> Retrieval<'a> {
 #[derive(Clone, Copy)]
 struct PagePacking {
     encoding: hs_core::tokens::Encoding,
-    last_write: Option<jiff::Timestamp>,
     citations: bool,
 }
 
@@ -709,12 +732,7 @@ impl PagePacking {
         if !first && cost.is_none() && !snippet {
             return (remaining, None);
         }
-        // D-082: a bank-wide write watermark is a conservative freshness hint.
-        let stale = self
-            .last_write
-            .is_some_and(|last| last > page.last_memory_seen_at.unwrap_or(page.last_refreshed_at));
-        let mut item = json!({"id":page.id,"name":page.name,"tags":page.tags,"updated_at":page.last_refreshed_at,
-            "is_stale":stale,"staleness_reason":stale.then_some("new memories ingested since last refresh")});
+        let mut item = json!({"id":page.id,"name":page.name,"tags":page.tags,"updated_at":page.last_refreshed_at});
         let mut evidence = None;
         if first || cost.is_some() {
             remaining = cost.map_or(0, |cost| remaining.saturating_sub(cost));

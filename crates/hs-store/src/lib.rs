@@ -5,6 +5,7 @@ mod consolidation;
 mod discovery;
 mod documents;
 mod entities;
+mod mental_models;
 mod migrations;
 mod observability;
 mod observations;
@@ -31,13 +32,20 @@ pub use consolidation::{
 pub use discovery::{BankWork, CronModel};
 pub use documents::{ChunkWrite, DocumentListFilter, DocumentVersion, RetainChunk};
 pub use entities::{Cooccurrence, EntityCandidate, EntityGraph, NewEntity, RetainEntityCandidate};
+pub use mental_models::{
+    ClaimedRefresh, CronRefreshCandidate, MentalModelCommit, MentalModelSnapshot,
+    MentalModelSnapshotQuery, RefreshCommitOutcome, RefreshTask, mental_model_citations,
+    mental_model_tag_filter, model_tag_filter, optional_trigger,
+};
 pub use migrations::run_migrations;
 pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
 pub use observations::{ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite};
 pub use operations::{NewOperation, OperationOutcome};
 pub use pages::{
-    KnowledgePage, KnowledgePageKind, ReflectPage, ReflectPageQuery, ReflectPageRead,
-    ReflectToolState,
+    AutomaticModelPlan, ExportPage, ExportRow, KnowledgePage, KnowledgePageKind,
+    MentalModelHistory, ModelMutation, ModelPlan, ModelRefreshSchedule, ModelResponseMutation,
+    PageExportQuery, ReflectPage, ReflectPageQuery, ReflectPageRead, ReflectToolState,
+    ScopedPageNode,
 };
 pub use pgvector::{HalfVector, Vector};
 pub use pool::{PgStore, PgTx};

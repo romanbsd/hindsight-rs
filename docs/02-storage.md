@@ -140,6 +140,14 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
     Python `hindsight-admin run-db-migration` to head `d8f3b1a6c2e9` first".
   - Keep `alembic_version` untouched on adoption so a rollback to Python remains possible
     until a Rust migration > 0001 runs. Fresh Rust schemas record the equivalent Alembic head.
+  Migration `0002_mental_model_revision.sql` adds the internal `mental_models.hs_revision` UUID
+  and a before-update trigger in every tenant schema (D-087). Python clients can continue to
+  read and write ordinary model columns; the revision is omitted from API payloads. Apply the
+  migration before using the optimized mental-model operations. Migration `0003_mental_model_citations.sql` adds the
+  stored generated `mental_models.hs_citation_ids` UUID array and a tenant-local immutable
+  extractor (D-088). This follows writes from all clients and normalizes legacy UUID spellings;
+  the internal column is excluded from API output. Response writes recompute the citation array.
+  Doc 09 records paired PostgreSQL 18 measurements of the read savings and the write overhead.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
   where appropriate. The baseline deliberately fails on conflicts with an unrecognized

@@ -53,6 +53,29 @@ impl MemoryEngine {
         request: ReflectRequest,
         ctx: &RequestContext,
     ) -> Result<ReflectResponse> {
+        self.reflect_with_inputs(bank, request, ctx, None).await
+    }
+
+    // A refresh has already resolved bank configuration and the exact tag
+    // vocabulary used to establish its evidence cutoff. Use that same scope.
+    pub(crate) async fn reflect_resolved(
+        &self,
+        bank: &str,
+        request: ReflectRequest,
+        ctx: &RequestContext,
+        config: &HindsightConfig,
+        tags: &hs_store::tags::TagFilter,
+    ) -> Result<ReflectResponse> {
+        self.reflect_with_inputs(bank, request, ctx, Some((config, tags)))
+            .await
+    }
+    async fn reflect_with_inputs(
+        &self,
+        bank: &str,
+        request: ReflectRequest,
+        ctx: &RequestContext,
+        resolved: Option<(&HindsightConfig, &hs_store::tags::TagFilter)>,
+    ) -> Result<ReflectResponse> {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
         let timeout = Duration::from_secs(
@@ -64,17 +87,19 @@ impl MemoryEngine {
         );
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(timeout, self.reflect_inner(bank, request, &ctx)) => {
+            result = tokio::time::timeout(timeout, self.reflect_inner(bank, request, &ctx, resolved)) => {
                 result.map_err(|_| Error::Upstream("Reflect exceeded its wall-clock timeout".into()))?
             }
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Shared resolved inputs and the single Reflect execution flow.
     async fn reflect_inner(
         &self,
         bank: &str,
         mut request: ReflectRequest,
         ctx: &RequestContext,
+        resolved: Option<(&HindsightConfig, &hs_store::tags::TagFilter)>,
     ) -> Result<ReflectResponse> {
         validate(&request)?;
         let structured = structured_schema(
@@ -85,10 +110,17 @@ impl MemoryEngine {
         .await?;
         let request = &request;
         let schema = self.schema(ctx)?;
-        let (config, profile) = tokio::try_join!(
-            self.resolver.resolve(bank, ctx),
-            self.store.get_bank_profile(&schema, bank)
-        )?;
+        let owned_config;
+        let (config, profile) = if let Some((config, _)) = resolved {
+            (config, self.store.get_bank_profile(&schema, bank).await?)
+        } else {
+            let (config, profile) = tokio::try_join!(
+                self.resolver.resolve(bank, ctx),
+                self.store.get_bank_profile(&schema, bank)
+            )?;
+            owned_config = config;
+            (&*owned_config, profile)
+        };
         let slot = if request.answer_as_document {
             &self.models.mental_model_refresh
         } else {
@@ -107,20 +139,19 @@ impl MemoryEngine {
                 .0;
             hs_core::config::BankProfile::from_bank(&bank)
         };
-        let profile = profile.apply_config(&config);
-        let filter = self
-            .resolve_recall_filter(
-                &schema,
-                bank,
-                requested_filter(
-                    request.tags.as_deref(),
-                    request.tags_match,
-                    request.tag_groups.as_deref(),
-                    request.created_after,
-                    request.created_before,
-                ),
-            )
-            .await?;
+        let profile = profile.apply_config(config);
+        let mut filter = requested_filter(
+            request.tags.as_deref(),
+            request.tags_match,
+            request.tag_groups.as_deref(),
+            request.created_after,
+            request.created_before,
+        );
+        if let Some((_, tags)) = resolved {
+            filter.tags = tags.clone();
+        } else {
+            filter = self.resolve_recall_filter(&schema, bank, filter).await?;
+        }
         let tags = &filter.tags;
         let fact_types = request.fact_types();
         let recall_types = request.recall_fact_types();
@@ -162,16 +193,15 @@ impl MemoryEngine {
             engine: self,
             bank,
             schema: &schema,
-            config: &config,
+            config,
             request,
             filter: &filter,
             recall_types,
             queries: crate::engine::QueryAnalysis::default(),
-            limits: Limits::new(request, &config)?,
+            limits: Limits::new(request, config)?,
             pending: state.pending,
-            last_write: state.last_write,
         };
-        let agent = Agent::new(slot, model, &config, prompts, tools).await?;
+        let agent = Agent::new(slot, model, config, prompts, tools).await?;
         agent.finish(structured).await
     }
 }
@@ -219,7 +249,7 @@ pub(crate) fn structured_schema_cache() -> StructuredSchemaCache {
         .weigher(|key: &Arc<str>, plan: &Arc<StructuredPlan>| {
             u32::try_from(
                 (key.len()
-                    .saturating_mul(3)
+                    .saturating_mul(4)
                     .saturating_add(plan.suffix.len()))
                 .max(4096),
             )
@@ -255,7 +285,7 @@ fn shared_preparation_error(error: &Arc<Error>) -> Error {
     }
 }
 
-async fn structured_schema(
+pub(crate) async fn structured_schema(
     schema: Option<hs_core::types::JsonObject>,
     slots: &Arc<tokio::sync::Semaphore>,
     cache: &StructuredSchemaCache,
@@ -1173,15 +1203,7 @@ impl ReflectCalls<'_> {
         if self.request.include.tool_calls.is_some() {
             self.trace.llm_calls.push(record.trace);
         }
-        let usage = record.usage;
-        self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
-        self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
-        self.usage.total_tokens = self.usage.total_tokens.saturating_add(usage.total_tokens);
-        self.usage.thoughts_tokens = self
-            .usage
-            .thoughts_tokens
-            .saturating_add(usage.thoughts_tokens);
-        self.usage.cached_tokens = self.usage.cached_tokens.saturating_add(usage.cached_tokens);
+        self.usage.accumulate(record.usage);
     }
 
     async fn rewrite(&mut self, mut answer: String) -> Result<String> {
@@ -1271,10 +1293,11 @@ impl ReflectCalls<'_> {
 pub(crate) struct StructuredPlan {
     suffix: String,
     schema: Schema,
-    validator: jsonschema::Validator,
+    pub(crate) raw_schema: Schema,
+    pub(crate) validator: jsonschema::Validator,
 }
 
-type PreparedExtraction = Result<Arc<StructuredPlan>>;
+pub(crate) type PreparedExtraction = Result<Arc<StructuredPlan>>;
 
 impl StructuredPlan {
     fn new(
@@ -1316,11 +1339,13 @@ impl StructuredPlan {
         let suffix = format!(
             "\n\"\"\"\n\nREQUIRED OUTPUT FORMAT - Extract the following fields from the answer above:\n{fields}\n\nJSON Schema:\n```json\n{schema_text}\n```\n\nINSTRUCTIONS:\n1. Read the answer carefully and identify the information that matches each field\n2. Extract the ACTUAL content from the answer - do NOT leave fields empty if information is present\n3. For string fields: use the exact text or a clear summary from the answer\n4. For array fields: return a JSON array (e.g., [\"item1\", \"item2\"]), NOT a string\n5. For required fields: you MUST provide a value extracted from the answer\n6. Return ONLY the JSON object, no explanation\n\nOUTPUT:"
         );
+        let raw_schema = Schema::try_from(schema.clone()).map_err(anyhow::Error::from)?;
         schema["title"] = json!("StructuredResponse");
         let schema = Schema::try_from(schema).map_err(anyhow::Error::from)?;
         Ok(Self {
             suffix,
             schema,
+            raw_schema,
             validator,
         })
     }
@@ -1588,25 +1613,9 @@ async fn complete_turn(
                 Ok(reply)
             }
         });
-    let usage = reply.as_ref().map_or_else(
-        |_| ReflectUsage::default(),
-        |reply| {
-            let usage = reply.usage;
-            let input_tokens = usage.input_tokens.unwrap_or_default();
-            let thoughts_tokens = usage.reasoning_tokens.unwrap_or_default();
-            let output_tokens = usage
-                .output_tokens
-                .unwrap_or_default()
-                .saturating_sub(thoughts_tokens);
-            ReflectUsage {
-                input_tokens,
-                output_tokens,
-                total_tokens: input_tokens.saturating_add(output_tokens),
-                thoughts_tokens,
-                cached_tokens: usage.cached_input_tokens.unwrap_or_default(),
-            }
-        },
-    );
+    let usage = reply
+        .as_ref()
+        .map_or_else(|_| ReflectUsage::default(), ReflectUsage::from_completion);
     (
         CompletionRecord {
             trace: ReflectLlmCall {

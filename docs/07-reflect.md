@@ -62,7 +62,7 @@ Tools (schemas in `tools_schema.py`, names exact):
 
 | Tool | Args | Implementation |
 |---|---|---|
-| `search_mental_models` | query, max_results | bounded vector/native text rank fusion, conservative freshness (D-082) |
+| `search_mental_models` | query, max_results | bounded vector/native text rank fusion, scoped batched freshness (D-082, Doc 09) |
 | `read_mental_models` | ids, max_tokens | full content |
 | `search_observations` | query, max_tokens | recall restricted to `observation`, optionally with source facts |
 | `recall` | query, max_tokens, max_chunk_tokens | recall over world+experience (doc 06), `budget` from request |
@@ -134,8 +134,8 @@ the refresh model slot. Canonical document parsing and persistence belong to Doc
   both memory and document tag visibility. A retrieved page only becomes cited
   evidence after its content has been read. Mental-model search and reads stream a
   narrow page projection through shared token packing. One conditional state
-  query checks page eligibility and only the freshness hints needed by enabled
-  tools. Expansion reads visible facts and distinct visible source prefixes in a
+  query checks page eligibility and pending observation work for enabled tools.
+  Packed pages use the Doc 09 scoped batched watermark and retraction checks. Expansion reads visible facts and distinct visible source prefixes in a
   read-only repeatable-read snapshot (three statements in the usual document-depth
   case, with full-text completion only when a needed prefix is insufficient).
   The first eight distinct sources per kind and sources up to 1,024 bytes
@@ -204,9 +204,9 @@ the refresh model slot. Canonical document parsing and persistence belong to Doc
   conflicting claims, reusing successful extraction (D-084). Early reasoning turns include the
   same visible-length guidance as closing synthesis to avoid unnecessary rewrite
   calls, with the hard token check still applied to the final answer (D-084).
-- Doc 09 replaces the conservative mental-model freshness hint with full scoped
-  refresh semantics and adds linked knowledge banks. P1 abstain and decision
-  orchestration remain tracked in D-083.
+- Doc 09 provides scoped mental-model freshness, grouped scope queries and
+  batched retraction checks (D-082). Linked knowledge documents and pictures,
+  P1 abstain and decision orchestration remain tracked in D-082–D-083.
 
 ## 10. First reflect optimization measurements
 

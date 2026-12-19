@@ -1390,12 +1390,12 @@ async fn batched_reflect_reads_preserve_visibility_and_deduplicate_sources() {
         .reflect_tool_state(&s, "bank", &filter, None, false)
         .await
         .unwrap();
-    assert!(!state.pages && state.pending == 0 && state.last_write.is_none());
+    assert!(!state.pages && state.pending == 0);
     let state = store
         .reflect_tool_state(&s, "bank", &filter, Some(&[]), true)
         .await
         .unwrap();
-    assert!(!state.pages && state.pending > 0 && state.last_write.is_none());
+    assert!(!state.pages && state.pending > 0);
     let budget = hs_store::ReflectSourceBudget {
         encoding: hs_core::tokens::Encoding::default(),
         tokens: 1000,
@@ -1473,7 +1473,7 @@ async fn assert_scoped_page_order_and_state(
         .reflect_tool_state(s, "bank", filter, Some(&["excluded".into()]), false)
         .await
         .unwrap();
-    assert!(state.pages && state.pending == 0 && state.last_write.is_some());
+    assert!(state.pages && state.pending == 0);
     let pages = store
         .fold_reflect_pages(
             s,
@@ -1923,3 +1923,6 @@ fn pack_source_fixture(
     }
     (remaining, text)
 }
+
+#[path = "reflect/mental_models.rs"]
+mod mental_models;

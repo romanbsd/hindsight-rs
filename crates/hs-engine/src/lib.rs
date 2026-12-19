@@ -2,6 +2,7 @@
 
 pub mod consolidation;
 mod engine;
+pub mod mental_models;
 pub mod prompts;
 pub mod recall;
 pub mod reflect;

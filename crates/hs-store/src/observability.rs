@@ -2,7 +2,7 @@ use hs_core::{Error, Result, types::JsonObject};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::types::Json;
+use sqlx::{PgConnection, types::Json};
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
@@ -105,13 +105,21 @@ impl PgStore {
     /// Propagates invalid timestamps and PostgreSQL errors.
     pub async fn insert_audit(&self, s: &Schema<'_>, audit: &AuditRecord) -> Result<()> {
         let mut conn = self.acquire().await?;
+        Self::insert_audit_in(&mut conn, s, audit).await
+    }
+
+    pub(crate) async fn insert_audit_in(
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        audit: &AuditRecord,
+    ) -> Result<()> {
         sqlx::query(&format!(
             "INSERT INTO {} (id,action,transport,bank_id,started_at,ended_at,request,response,metadata)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", s.qualify("audit_log"),
         )).bind(audit.id).bind(&audit.action).bind(&audit.transport).bind(&audit.bank_id)
             .bind(to_pg_time(audit.started_at)?).bind(audit.ended_at.map(to_pg_time).transpose()?)
             .bind(audit.request.as_ref().map(Json)).bind(audit.response.as_ref().map(Json)).bind(Json(&audit.metadata))
-            .execute(&mut *conn).await.map_err(db)?;
+            .execute(conn).await.map_err(db)?;
         Ok(())
     }
 

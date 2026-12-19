@@ -288,32 +288,39 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_bank_commit(s, bank, async |tx| {
-            let units = s.qualify("memory_units");
-            let chunks = s.qualify("chunks");
-            let docs = s.qualify("documents");
-            let affected = sqlx::query_scalar(&format!(
-                "SELECT m.id FROM {units} m WHERE m.bank_id = $1 AND
+        let affected = self
+            .with_bank_commit(s, bank, async |tx| {
+                let units = s.qualify("memory_units");
+                let chunks = s.qualify("chunks");
+                let docs = s.qualify("documents");
+                let affected = sqlx::query_scalar(&format!(
+                    "SELECT m.id FROM {units} m WHERE m.bank_id = $1 AND
                  (m.document_id = ANY($2) OR m.chunk_id IN (SELECT chunk_id FROM {chunks}
                   WHERE bank_id = $1 AND document_id = ANY($2))) ORDER BY m.id",
-            ))
-            .bind(bank)
-            .bind(ids)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db)?;
-            crate::retain::invalidate_retain_observations(tx, s, bank, &affected).await?;
-            sqlx::query(&format!(
-                "DELETE FROM {docs} WHERE bank_id = $1 AND id = ANY($2)"
-            ))
-            .bind(bank)
-            .bind(ids)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
-            Ok(affected)
-        })
-        .await
+                ))
+                .bind(bank)
+                .bind(ids)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+                crate::retain::invalidate_retain_observations(tx, s, bank, &affected).await?;
+                sqlx::query(&format!(
+                    "DELETE FROM {docs} WHERE bank_id = $1 AND id = ANY($2)"
+                ))
+                .bind(bank)
+                .bind(ids)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+                Ok(affected)
+            })
+            .await?;
+        if !affected.is_empty()
+            && let Err(error) = self.queue_retracted_mental_models(s, bank).await
+        {
+            tracing::warn!(%error, "Could not queue mental models after document deletion");
+        }
+        Ok(affected)
     }
 
     /// Get the ordered chunks of a bank document.

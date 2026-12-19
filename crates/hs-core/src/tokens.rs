@@ -114,6 +114,61 @@ impl Encoding {
     }
 }
 
+/// A tokenized, stable prefix for repeated truncation at descending budgets.
+/// Large inputs only encode as much text as the largest requested budget needs.
+pub struct PreparedTruncation<'a> {
+    encoding: Encoding,
+    source: &'a str,
+    prefix: &'a str,
+    tokens: Vec<u32>,
+    limit: usize,
+}
+
+impl Encoding {
+    /// Prepare a bounded prefix once for repeated truncation. Cuts use the same
+    /// tokenizer-safe look-ahead as ordinary truncation.
+    #[must_use]
+    pub fn prepare_truncation(self, text: &str, limit: usize) -> PreparedTruncation<'_> {
+        let tokenizer = self.tokenizer();
+        let mut tokens = Vec::new();
+        let prefix = if text.len() >= MIN_PREFIX_PROBE_BYTES {
+            probe_prefixes(tokenizer, text, limit, true, |prefix| {
+                tokens.clear();
+                tokenizer.encode_into(prefix, &mut tokens);
+                (tokens.len() >= limit).then_some(prefix)
+            })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            tokens.clear();
+            tokenizer.encode_into(text, &mut tokens);
+            text
+        });
+        PreparedTruncation {
+            encoding: self,
+            source: text,
+            prefix,
+            tokens,
+            limit,
+        }
+    }
+}
+impl<'a> PreparedTruncation<'a> {
+    /// Return the identical UTF-8 prefix as ordinary truncation. Larger budgets
+    /// than the prepared one use the complete source.
+    #[must_use]
+    pub fn truncate(&self, limit: usize) -> &'a str {
+        if limit == 0 {
+            return "";
+        }
+        if limit > self.limit {
+            return self.encoding.truncate(self.source, limit);
+        }
+        truncate_encoded(self.encoding.tokenizer(), self.prefix, limit, &self.tokens).0
+    }
+}
+
 /// Pack whole rows in order, skipping oversized rows. If none fit, keep the
 /// first whole row when the budget is positive.
 pub fn pack_complete(
@@ -251,6 +306,22 @@ fn encoding() -> Encoding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_truncation_matches_complete_text_for_descending_budgets() {
+        for encoding in [Encoding::O200kBase, Encoding::Cl100kBase] {
+            for text in [
+                "short 🐱".to_owned(),
+                "文書の記録 🌍 café ".repeat(700),
+                "a".repeat(22000),
+            ] {
+                let prepared = encoding.prepare_truncation(&text, 512);
+                for limit in [0, 1, 16, 120, 256, 512, 1024] {
+                    assert_eq!(prepared.truncate(limit), encoding.truncate(&text, limit));
+                }
+            }
+        }
+    }
 
     #[test]
     fn count_only_prefix_probe_matches_truncation() {

@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{EntityLabels, HindsightConfig};
 use crate::{
     Error, Result,
-    types::{Budget, FactType, JsonObject, TagGroup, TagResolution, TagsMatch},
+    types::{Budget, FactType, JsonObject, TagGroup, TagsMatch},
 };
 
 pub(super) fn global(config: &HindsightConfig) -> Result<()> {
@@ -277,7 +277,7 @@ pub(super) fn field(key: &str, value: &Value) -> Result<()> {
         }
         "page_default_trigger" => {
             let trigger: MentalModelTrigger = decode(key, value)?;
-            trigger.validate()?;
+            trigger.validate(value, false)?;
         }
         "reflect_default_options" => {
             let options: ReflectDefaultOptions = decode(key, value)?;
@@ -326,51 +326,80 @@ impl ReflectDefaultOptions {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MentalModelTrigger {
-    #[serde(rename = "budget")]
-    _budget: Option<Budget>,
-    #[serde(rename = "mode", default)]
-    _mode: RefreshMode,
-    #[serde(default)]
-    refresh_after_consolidation: bool,
-    refresh_cron: Option<String>,
-    full_refresh_cron: Option<String>,
-    min_refresh_interval_seconds: Option<i64>,
-    fact_types: Option<Vec<FactType>>,
-    #[serde(rename = "exclude_mental_models", default)]
-    _exclude_mental_models: bool,
-    #[serde(rename = "exclude_mental_model_ids")]
-    _exclude_mental_model_ids: Option<Vec<String>>,
-    #[serde(rename = "tags_match")]
-    _tags_match: Option<TagsMatch>,
-    tag_groups: Option<Vec<TagGroup>>,
-    #[serde(rename = "include_chunks")]
-    _include_chunks: Option<bool>,
-    #[serde(rename = "recall_max_tokens")]
-    _recall_max_tokens: Option<i64>,
-    #[serde(rename = "recall_chunks_max_tokens")]
-    _recall_chunks_max_tokens: Option<i64>,
-    reflect_search_observations_max_tokens: Option<i64>,
-    #[serde(rename = "reflect_search_observations_include_entities")]
-    _reflect_search_observations_include_entities: Option<bool>,
-    response_schema: Option<JsonObject>,
-    #[serde(rename = "keep_trace", default)]
-    _keep_trace: bool,
+/// Stored mental-model trigger options. Missing and null optional fields are
+/// resolved at their point of use; the original JSON remains the patch format.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MentalModelTrigger {
+    pub budget: Option<Budget>,
+    pub mode: Option<RefreshMode>,
+    pub refresh_after_consolidation: Option<bool>,
+    pub refresh_cron: Option<String>,
+    pub full_refresh_cron: Option<String>,
+    pub min_refresh_interval_seconds: Option<i64>,
+    pub fact_types: Option<Vec<FactType>>,
+    pub exclude_mental_models: Option<bool>,
+    pub exclude_mental_model_ids: Option<Vec<String>>,
+    pub tags_match: Option<TagsMatch>,
+    pub tag_groups: Option<Vec<TagGroup>>,
+    pub scope_tag_groups: Option<Vec<TagGroup>>,
+    pub include_chunks: Option<bool>,
+    pub recall_max_tokens: Option<i64>,
+    pub recall_chunks_max_tokens: Option<i64>,
+    pub reflect_search_observations_max_tokens: Option<i64>,
+    pub reflect_search_observations_include_entities: Option<bool>,
+    pub response_schema: Option<JsonObject>,
+    pub keep_trace: Option<bool>,
+    #[serde(flatten)]
+    extra: JsonObject,
 }
 
-#[derive(Default, Deserialize)]
+/// Strategy selected by a mental-model refresh request or stored trigger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum RefreshMode {
+pub enum RefreshMode {
     #[default]
     Full,
     Delta,
 }
+impl RefreshMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Delta => "delta",
+        }
+    }
+}
 
 impl MentalModelTrigger {
-    fn validate(&self) -> Result<()> {
+    /// Decode persisted options without applying creation-time validation to legacy rows.
+    /// # Errors
+    /// Returns `BadRequest` for malformed known settings.
+    pub fn stored(value: &Value) -> Result<Self> {
+        if !value.is_object() {
+            return Ok(Self::default());
+        }
+        Self::deserialize(value).map_err(|error| bad("mental_model.trigger", &error.to_string()))
+    }
+
+    fn validate(&self, raw: &Value, allow_scope: bool) -> Result<()> {
         let key = "page_default_trigger";
+        if let Some(name) = self.extra.keys().next() {
+            return Err(bad(key, &format!("unknown field {name}")));
+        }
+        if !allow_scope && raw.get("scope_tag_groups").is_some() {
+            return Err(bad(key, "unknown field scope_tag_groups"));
+        }
+        for name in [
+            "mode",
+            "refresh_after_consolidation",
+            "exclude_mental_models",
+            "keep_trace",
+        ] {
+            if raw.get(name).is_some_and(Value::is_null) {
+                return Err(bad(key, &format!("{name} cannot be null")));
+            }
+        }
         for cron in [&self.refresh_cron, &self.full_refresh_cron]
             .into_iter()
             .flatten()
@@ -380,7 +409,7 @@ impl MentalModelTrigger {
                 return Err(bad(key, "invalid cron expression"));
             }
         }
-        if self.refresh_after_consolidation
+        if self.refresh_after_consolidation.unwrap_or(false)
             && self
                 .refresh_cron
                 .as_ref()
@@ -409,7 +438,7 @@ impl MentalModelTrigger {
         if self
             .tag_groups
             .as_ref()
-            .is_some_and(|groups| groups.iter().any(fuzzy_tags))
+            .is_some_and(|groups| groups.iter().any(|group| !group.is_exact()))
         {
             return Err(bad(key, "tag_groups require exact resolution"));
         }
@@ -420,14 +449,23 @@ impl MentalModelTrigger {
     }
 }
 
-fn fuzzy_tags(group: &TagGroup) -> bool {
-    match group {
-        TagGroup::Leaf { resolve, .. } => *resolve == TagResolution::Fuzzy,
-        TagGroup::And { and: groups } | TagGroup::Or { or: groups } => {
-            groups.iter().any(fuzzy_tags)
+/// Validate stored or supplied mental-model trigger settings. The internal
+/// authorization scope is validated separately from user-editable options.
+/// # Errors
+/// Returns a bad request for malformed or inconsistent trigger options.
+pub fn validate_mental_model_trigger(value: &JsonObject) -> Result<MentalModelTrigger> {
+    let raw = Value::Object(value.clone());
+    let trigger: MentalModelTrigger = decode("mental_model.trigger", &raw)?;
+    trigger.validate(&raw, true)?;
+    for (key, limit) in [
+        ("recall_max_tokens", trigger.recall_max_tokens),
+        ("recall_chunks_max_tokens", trigger.recall_chunks_max_tokens),
+    ] {
+        if limit.is_some_and(|value| value < 1) {
+            return Err(bad(key, "must be at least 1"));
         }
-        TagGroup::Not { not } => fuzzy_tags(not),
     }
+    Ok(trigger)
 }
 
 fn validate_response_schema(schema: &JsonObject) -> Result<()> {

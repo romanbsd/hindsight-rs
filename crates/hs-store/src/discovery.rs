@@ -84,9 +84,45 @@ impl PgStore {
     /// # Errors
     /// Propagates database and timestamp decoding errors.
     pub async fn mental_models_with_cron(&self) -> Result<Vec<CronModel>> {
+        let schemas = {
+            let mut conn = self.acquire().await?;
+            schemas_with_table(&mut conn, "mental_models").await?
+        };
+        stream::iter(schemas)
+            .map(|schema| async move {
+                let mut conn = self.acquire().await?;
+                let mut tx = conn.begin().await.map_err(db)?;
+                sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                match cron_rows(&mut tx, &schema).await {
+                    Ok(rows) => {
+                        tx.commit().await.map_err(db)?;
+                        rows.iter()
+                            .map(decode_cron_model)
+                            .collect::<Result<Vec<_>>>()
+                    }
+                    Err(error) if skippable_discovery_error(&error) => {
+                        tx.rollback().await.map_err(db)?;
+                        Ok(Vec::new())
+                    }
+                    Err(error) => Err(db(error)),
+                }
+            })
+            .buffered(4)
+            .try_fold(Vec::new(), |mut models, rows| async move {
+                models.extend(rows);
+                Ok(models)
+            })
+            .await
+    }
+    /// Discover scheduled models only within the requested tenant schema.
+    /// # Errors
+    /// Propagates database or decoding failures.
+    pub async fn mental_models_with_cron_in(&self, s: &Schema<'_>) -> Result<Vec<CronModel>> {
         let mut conn = self.acquire().await?;
-        sqlx::query("SELECT * FROM public.mental_models_with_cron()")
-            .fetch_all(&mut *conn)
+        cron_rows(&mut conn, s.as_str())
             .await
             .map_err(db)?
             .iter()
@@ -96,8 +132,31 @@ impl PgStore {
 }
 
 async fn consolidation_schemas(conn: &mut PgConnection) -> Result<Vec<String>> {
-    sqlx::query_scalar("SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relname='memory_units' AND c.relkind='r'")
-      .fetch_all(conn).await.map_err(db)
+    schemas_with_table(conn, "memory_units").await
+}
+async fn schemas_with_table(conn: &mut PgConnection, table: &str) -> Result<Vec<String>> {
+    sqlx::query_scalar("SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relname=$1 AND c.relkind='r'").bind(table).fetch_all(conn).await.map_err(db)
+}
+async fn cron_rows(
+    conn: &mut PgConnection,
+    schema: &str,
+) -> std::result::Result<Vec<PgRow>, sqlx::Error> {
+    let quoted = quote_ident(schema);
+    let available =
+        crate::mental_models::no_refresh_in_flight(&format!("{quoted}.async_operations"));
+    sqlx::query(&format!("SELECT $1::text AS schema_name,m.bank_id,m.id AS mental_model_id,m.trigger->>'refresh_cron' AS refresh_cron,m.last_refreshed_at,m.trigger->>'full_refresh_cron' AS full_refresh_cron,m.last_full_refreshed_at FROM {quoted}.mental_models m WHERE (coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND {available}"))
+        .persistent(false).bind(schema).fetch_all(conn).await
+}
+fn skippable_discovery_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| {
+            matches!(
+                code.as_ref(),
+                "42P01" | "3F000" | "42703" | "55P03" | "40P01"
+            )
+        })
 }
 
 // D-086: release relation locks after each tenant. The reference's eligibility
@@ -133,17 +192,7 @@ async fn discover_consolidation(conn: &mut PgConnection, schema: &str) -> Result
             tx.commit().await.map_err(db)?;
             Ok(banks)
         }
-        Err(error)
-            if error
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| {
-                    matches!(
-                        code.as_ref(),
-                        "42P01" | "3F000" | "42703" | "55P03" | "40P01"
-                    )
-                }) =>
-        {
+        Err(error) if skippable_discovery_error(&error) => {
             tx.rollback().await.map_err(db)?;
             Ok(Vec::new())
         }

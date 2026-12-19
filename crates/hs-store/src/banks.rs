@@ -129,7 +129,10 @@ impl PgStore {
         .await
     }
 
-    async fn ensure_bank_in(
+    /// Ensure a bank within a caller-held bank commit transaction.
+    /// # Errors
+    /// Propagates database or decoding failures.
+    pub async fn ensure_bank_in(
         &self,
         conn: &mut PgConnection,
         s: &Schema<'_>,
