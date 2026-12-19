@@ -15,19 +15,14 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use hs_core::{
     Error, RequestContext, Result,
-    config::{ConfigResolver, HindsightConfig, apply_strategy},
+    config::{HindsightConfig, apply_strategy},
     time::format_readable_date,
     types::{FactType, LinkType, MemoryId, OperationId, TokenUsage},
-};
-use hs_models::{
-    embed::{CoalescingEmbedder, Embedder},
-    llm::LlmModels,
 };
 use hs_store::{
     BankDefaults, ChunkWrite, DocumentVersion, FactBatch, FactWrite, NewLink, NewOperation,
@@ -39,7 +34,6 @@ use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;
 use serde_json::json;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use self::{
@@ -90,65 +84,9 @@ pub fn build_chunk_prompt_parts(
     }))
 }
 
-/// The shared bank engine. Later pipeline slices use the same model registry and store.
-pub struct MemoryEngine {
-    store: Arc<PgStore>,
-    config: Arc<HindsightConfig>,
-    resolver: ConfigResolver,
-    models: LlmModels,
-    embedder: Arc<dyn Embedder>,
-    llm_slots: Semaphore,
-    db_slots: Semaphore,
-}
+pub use crate::MemoryEngine;
 
 impl MemoryEngine {
-    /// Assemble the engine with an initialized store and embedding provider.
-    ///
-    /// # Errors
-    /// Returns invalid limits, invalid model settings or a missing Tokio runtime.
-    pub fn new(
-        store: Arc<PgStore>,
-        config: Arc<HindsightConfig>,
-        embedder: Arc<dyn Embedder>,
-    ) -> Result<Self> {
-        let resolver = ConfigResolver::new(config.clone(), store.clone(), None);
-        Self::with_resolver(store, config, embedder, resolver)
-    }
-
-    /// Assemble the engine with a configured tenant- and bank-aware resolver.
-    ///
-    /// # Errors
-    /// Returns invalid limits, invalid model settings or a missing Tokio runtime.
-    pub fn with_resolver(
-        store: Arc<PgStore>,
-        config: Arc<HindsightConfig>,
-        embedder: Arc<dyn Embedder>,
-        resolver: ConfigResolver,
-    ) -> Result<Self> {
-        let models = LlmModels::from_config(&config)?;
-        let embedder = Arc::new(CoalescingEmbedder::new(
-            embedder,
-            positive(config.retain_chunk_batch_size, "RETAIN_CHUNK_BATCH_SIZE")?
-                .try_into()
-                .map_err(|_| Error::BadRequest("Invalid retain coalescing batch".into()))?,
-            Duration::from_millis(2),
-        )?);
-        let llm_slots = semaphore(
-            config.retain_llm_max_concurrent,
-            "RETAIN_LLM_MAX_CONCURRENT",
-        )?;
-        let db_slots = semaphore(config.retain_max_concurrent, "RETAIN_MAX_CONCURRENT")?;
-        Ok(Self {
-            store,
-            config,
-            resolver,
-            models,
-            embedder,
-            llm_slots,
-            db_slots,
-        })
-    }
-
     /// Retain items in their supplied order, reusing unchanged chunks and facts.
     ///
     /// # Errors
@@ -994,22 +932,6 @@ impl MemoryEngine {
             ctx,
         )
         .await
-    }
-
-    fn context(&self, ctx: &RequestContext) -> RequestContext {
-        ctx.derive(|ctx| {
-            if ctx.schema.is_none() {
-                ctx.schema = Some(self.config.database_schema.clone());
-            }
-        })
-    }
-
-    fn schema<'a>(&'a self, ctx: &'a RequestContext) -> Result<Schema<'a>> {
-        Schema::new(
-            ctx.schema
-                .as_deref()
-                .unwrap_or(&self.config.database_schema),
-        )
     }
 }
 
@@ -2002,14 +1924,6 @@ fn validate_bank(bank: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn semaphore(value: i64, name: &str) -> Result<Semaphore> {
-    let size = positive(value, name)?;
-    if size > Semaphore::MAX_PERMITS {
-        return Err(Error::BadRequest(format!("{name} is too large")));
-    }
-    Ok(Semaphore::new(size))
 }
 
 #[cfg(test)]

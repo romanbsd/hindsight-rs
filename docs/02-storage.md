@@ -216,14 +216,28 @@ on `lower(canonical_name)`, non-label only), `cooccurrences(entity_ids)`,
 `get_entity`, `entity_graph`.
 
 Group A5 — recall arms (doc 06): `semantic_bm25_combined(...)`,
-`temporal_candidates(...)`, `link_expansion(...)`, and one `hydrate_results(ids, include)` query
-returning entities, chunks, source facts and attachments together (doc 18 A12).
+`temporal_candidates(...)`, `link_expansion(...)`, and role-aware
+`hydrate_response(...)` returning streamed response fields, entity identities, source
+facts and attachments and delivering unique chunks to the caller's consumer
+(D-055, doc 18 A12). Its inline and batched chunk modes share lazy ranked chunk
+enumeration; batched reads use one read-only repeatable-read snapshot and stop
+when the caller's chunk budget is exhausted. Large bounded provenance requests
+read source-role text first and use the caller's selection to fetch the remaining
+payload fields only for surviving source IDs, in the same snapshot. Return the
+selection and its truncation flag to the engine. Overlapping observation
+memberships share role expansion and may share entity and attachment lookups
+through materialized member projections before aggregating per root. Ordinary
+result-only requests directly look up the requested IDs. The established full-field
+`hydrate_results(ids, include)` API uses the same relation query builder.
 The retrieval arms follow `engine/memories/pg/recall.py` and `link_expansion.py`.
 Combined recall binds the query embedding and keyword expression once. Keyword-only
 recall runs without an explicit transaction. The temporal query uses disjoint
-date ranges that preserve first-non-null precedence (doc 18 §5). Hydration projects
-the result fields and fetches only requested relations. Use `get_units` for stored
-embeddings and search vectors.
+date ranges that preserve first-non-null precedence (doc 18 §5); recall batches overlap
+pools and temporal neighbor queries across fact types. Hydration projects narrow
+ranking fields first, streaming the rows with optional chunk byte-length hints for selecting the
+hydration strategy, and fetches requested relations according to each fact's final
+role. Use `recall_embeddings` for decision deduplication and `get_units` for complete
+stored facts including embeddings and search vectors.
 
 Group A6 — consolidation & observations (doc 08): `unconsolidated_units(bank, scopes, limit)`,
 `observations_for_scope`, `insert_observation`, `update_observation` (+history row),

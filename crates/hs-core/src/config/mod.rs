@@ -72,8 +72,8 @@ macro_rules! config_fields {
 
 macro_rules! define_config_fields {
     (
-        static_fields { $($static:ident: $static_ty:ty = $static_default:expr, $static_env:literal, $static_doc:literal;)* }
-        bank_fields { $($bank:ident: $bank_ty:ty = $bank_default:expr, $bank_env:literal, $bank_doc:literal;)* }
+        static_fields { $($static:ident: $static_ty:ty = $static_default:expr, $static_env:literal, $static_doc:literal $(, $static_validate:ident)?;)* }
+        bank_fields { $($bank:ident: $bank_ty:ty = $bank_default:expr, $bank_env:literal, $bank_doc:literal $(, $bank_validate:ident)?;)* }
         slots { $($operation:ident: $slot:ident, $name:literal, $prefix:literal, $temperature:expr, $strict:literal;)* }
     ) => {
         /// Global server settings and defaults for bank-configurable settings.
@@ -129,6 +129,13 @@ macro_rules! define_config_fields {
         /// The complete allowlist for bank and tenant overrides.
         pub const CONFIGURABLE_FIELDS: &[&str] = &[$(stringify!($bank)),*];
 
+        fn validate_catalog_bank_field(key: &str, value: &Value) -> Result<()> {
+            match key {
+                $($(stringify!($bank) => validation::$bank_validate(key, value),)?) *
+                _ => Ok(()),
+            }
+        }
+
         impl Default for HindsightConfig {
             fn default() -> Self {
                 Self::with_llm_slots(HindsightConfigInput::default(), llm::LlmSlots::default().resolve())
@@ -156,6 +163,11 @@ macro_rules! define_config_fields {
             fn load_fields(&mut self, env: &mut ConfigEnv) -> Result<()> {
                 $(env.read_into($static_env, &mut self.$static)?;)*
                 $(env.read_into($bank_env, &mut self.$bank)?;)*
+                Ok(())
+            }
+
+            fn validate_static_fields(&self) -> Result<()> {
+                $($(validation::$static_validate(stringify!($static), &self.$static)?;)?)*
                 Ok(())
             }
 

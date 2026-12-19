@@ -20,7 +20,8 @@ use hs_store::{
     NewUnit, Page, PgStore, RetentionTable, Schema, UnitEdit, UnitListQuery, Vector,
     bank_index_name,
     recall::{
-        CombinedRecall, HydrateOptions, LinkExpansion, RecallFilter, RecallSource, TemporalRecall,
+        ChunkFetch, CombinedRecall, HydrateOptions, HydrationTarget, LinkExpansion, RecallFilter,
+        RecallSource, ResponseHydration, TemporalQuery, TemporalRecall,
     },
     tags::TagFilter,
 };
@@ -865,6 +866,80 @@ async fn exercise_hydration(
     assert_eq!(&plain[0].entities, &[]);
     assert_eq!(&plain[0].attachments, &[]);
     assert!(plain[0].chunk.is_none());
+    // Multiple facts sharing a chunk only produce one chunk payload. A chunk-only
+    // fact does not inherit the result-only entity and attachment relations.
+    let chunk_id = hydrated[1].unit.chunk_id.as_ref().unwrap();
+    sqlx::query(&format!(
+        "UPDATE {} SET chunk_id=$1,document_id='doc',attachment_ids=ARRAY['example'] WHERE id=$2",
+        s.qualify("memory_units")
+    ))
+    .bind(chunk_id)
+    .bind(second)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_hydration_roles(store, s, bank, first, second).await;
+    // The enclosing document-deletion test expects the second fact to be unlinked.
+    sqlx::query(&format!(
+        "UPDATE {} SET chunk_id=NULL,document_id=NULL,attachment_ids=$1 WHERE id=$2",
+        s.qualify("memory_units")
+    ))
+    .bind(&hydrated[0].unit.attachment_ids)
+    .bind(second)
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+async fn assert_hydration_roles(
+    store: &PgStore,
+    s: &Schema<'_>,
+    bank: &str,
+    first: Uuid,
+    second: Uuid,
+) {
+    let mut chunks = Vec::new();
+    let roles = store
+        .hydrate_response(
+            s,
+            bank,
+            ResponseHydration {
+                targets: &[
+                    HydrationTarget {
+                        id: first,
+                        result: false,
+                        chunk: true,
+                    },
+                    HydrationTarget {
+                        id: second,
+                        result: true,
+                        chunk: true,
+                    },
+                ],
+                include: &HydrateOptions {
+                    entities: true,
+                    chunks: Some(TagFilter::default()),
+                    source_facts: false,
+                    attachments: true,
+                },
+                filter: &RecallFilter::default(),
+                chunk_fetch: ChunkFetch::Inline,
+                shared_relations: false,
+                source_fetch: hs_store::recall::SourceFetch::All,
+            },
+            |chunk| {
+                chunks.push(chunk);
+                true
+            },
+        )
+        .await
+        .unwrap()
+        .units;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(roles[&second].attachments.len(), 1);
+    assert_eq!(roles[&first].attachments.len(), 0);
+    assert!(roles[&first].entities.is_empty());
+    assert!(roles[&first].fact.is_none());
 }
 
 #[tokio::test]
@@ -1743,4 +1818,543 @@ async fn retain_entity_identity_rechecks_a_concurrent_insert_winner() {
     assert_eq!(matches["ALREADY"], winner);
     assert_eq!(matches["Fresh"], created[0]);
     clean(&store, &schema).await;
+}
+
+// A small deterministic parity fixture in CI. Set HINDSIGHT_RECALL_BENCH_ROWS
+// (e.g. 1200) and run in release mode for a larger local timing comparison.
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn temporal_batch_and_capped_recall_match_individual_arms() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let bank_id = "batch-recall";
+    let count = std::env::var("HINDSIGHT_RECALL_BENCH_ROWS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(64)
+        .clamp(40, 4000);
+    let kinds = [FactType::World, FactType::Experience, FactType::Observation];
+    store
+        .ensure_embedding_dimension(&schema, 384)
+        .await
+        .unwrap();
+    bank(&store, &schema, bank_id).await;
+    let groups = seed_recall_benchmark(&store, &schema, bank_id, count).await;
+    store
+        .maintain_vector_indexes(&schema, bank_id)
+        .await
+        .unwrap();
+    let filter = RecallFilter::default();
+    let mut embedding = vec![0.0; 384];
+    embedding[0] = 1.0;
+    let query = CombinedRecall {
+        embedding: Some(&embedding),
+        text: Some("compiler optimization"),
+        fact_types: &kinds,
+        filter: &filter,
+        limit_per_type: 300,
+        min_semantic: 0.3,
+        min_keyword: 0.0,
+    };
+    let full = || async {
+        store
+            .semantic_bm25_combined(&schema, bank_id, &query)
+            .await
+            .unwrap()
+    };
+    let capped = || async {
+        store
+            .semantic_bm25_capped(&schema, bank_id, &query, 25, 20)
+            .await
+            .unwrap()
+    };
+    let full_rows = full().await;
+    let capped_rows = capped().await;
+    for kind in kinds {
+        for arm in [RecallSource::Semantic, RecallSource::Keyword] {
+            let expected: Vec<_> = full_rows
+                .iter()
+                .filter(|r| r.fact_type == kind && r.source == arm)
+                .take(25)
+                .collect();
+            let actual: Vec<_> = capped_rows
+                .iter()
+                .filter(|r| r.fact_type == kind && r.source == arm)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+    assert!(capped_rows.len() < full_rows.len());
+    let seed_head = store
+        .semantic_bm25_capped(&schema, bank_id, &query, 3, 20)
+        .await
+        .unwrap();
+    for kind in kinds {
+        for (arm, limit) in [(RecallSource::Semantic, 20), (RecallSource::Keyword, 3)] {
+            let expected: Vec<_> = full_rows
+                .iter()
+                .filter(|r| r.fact_type == kind && r.source == arm)
+                .take(limit)
+                .collect();
+            let actual: Vec<_> = seed_head
+                .iter()
+                .filter(|r| r.fact_type == kind && r.source == arm)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    compare_temporal_queries(&store, &schema, bank_id, &groups, &filter, &embedding).await;
+
+    if count >= 1000 {
+        let (before, after) = compare_queries(full, capped).await;
+        println!(
+            "dense/keyword uncapped vs early cap median: {before:.3} ms -> {after:.3} ms; rows {} -> {}",
+            full_rows.len(),
+            capped_rows.len()
+        );
+    }
+    clean(&store, &schema).await;
+}
+
+async fn compare_temporal_queries(
+    store: &PgStore,
+    schema: &Schema<'_>,
+    bank_id: &str,
+    groups: &[(FactType, Vec<Uuid>)],
+    filter: &RecallFilter,
+    embedding: &[f32],
+) {
+    let kinds = [FactType::World, FactType::Experience, FactType::Observation];
+    let now = utc_now();
+    let span = jiff::SignedDuration::from_secs(3600);
+    let temporal = TemporalQuery {
+        start: now.checked_sub(span).unwrap(),
+        end: now.checked_add(span).unwrap(),
+        embedding,
+        min_similarity: 0.1,
+        limit: 60,
+        filter,
+    };
+    let pools = store
+        .temporal_pools(schema, bank_id, &temporal, &kinds)
+        .await
+        .unwrap();
+    let mut reference_pools = Vec::new();
+    let mut reference_neighbors = Vec::new();
+    for (kind, seeds) in groups {
+        reference_pools.extend(
+            store
+                .temporal_pools(schema, bank_id, &temporal, &[*kind])
+                .await
+                .unwrap(),
+        );
+        let typed_seeds: Vec<_> = seeds.iter().map(|&id| (id, *kind)).collect();
+        reference_neighbors.extend(
+            store
+                .temporal_neighbor_batch(schema, bank_id, &temporal, &typed_seeds)
+                .await
+                .unwrap(),
+        );
+    }
+    let seeds: Vec<_> = groups
+        .iter()
+        .flat_map(|(kind, ids)| ids.iter().map(move |id| (*id, *kind)))
+        .collect();
+    let neighbors = store
+        .temporal_neighbor_batch(schema, bank_id, &temporal, &seeds)
+        .await
+        .unwrap();
+    assert_eq!(temporal_signals(pools), temporal_signals(reference_pools));
+    assert_eq!(
+        temporal_signals(neighbors),
+        temporal_signals(reference_neighbors)
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+async fn seed_recall_benchmark(
+    store: &PgStore,
+    s: &Schema<'_>,
+    bank: &str,
+    count: usize,
+) -> Vec<(FactType, Vec<Uuid>)> {
+    let kinds = [FactType::World, FactType::Experience, FactType::Observation];
+    store
+        .with_bank_commit(s, bank, async |tx| {
+            let mut groups = Vec::new();
+            for fact_type in kinds {
+                let facts: Vec<_> = (0..count)
+                    .map(|index| {
+                        let mut row =
+                            fact(&format!("compiler optimization note {index}"), fact_type);
+                        let mut vector = vec![0.0_f32; 384];
+                        vector[0] = 1.0;
+                        vector[1] = 0.05 + (index as f32 + 1.0) / (count as f32 + 1.0);
+                        // Realistic vector width, varied similarity and no exact ties within each type.
+                        for (i, value) in vector.iter_mut().enumerate().skip(2) {
+                            *value =
+                                ((index.wrapping_mul(17 + i * 11) % 997) as f32 - 498.0) * 0.0001;
+                        }
+                        row.embedding = Some(Vector::from(vector));
+                        row
+                    })
+                    .collect();
+                let ids = store.insert_facts_batch(tx, s, bank, &facts).await?;
+                let seeds = ids[..20].to_vec();
+                let links: Vec<_> = seeds
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(position, &seed)| {
+                        let ids = &ids;
+                        (20..count.min(220))
+                            .filter(move |i| (i + position) % 3 == 0)
+                            .map(move |i| NewLink {
+                                from_unit_id: seed,
+                                to_unit_id: ids[i],
+                                link_type: if i % 2 == 0 {
+                                    LinkType::Semantic
+                                } else {
+                                    LinkType::Causes
+                                },
+                                entity_id: None,
+                                weight: 0.5 + (i % 99) as f64 / 200.0,
+                            })
+                    })
+                    .collect();
+                store.insert_links(tx, s, &links).await?;
+                groups.push((fact_type, seeds));
+            }
+            Ok(groups)
+        })
+        .await
+        .unwrap()
+}
+
+fn temporal_signals(
+    mut rows: Vec<hs_store::recall::TemporalCandidate>,
+) -> Vec<(Uuid, Option<Uuid>, f64, f64)> {
+    rows.sort_by(|a, b| {
+        a.candidate
+            .id
+            .cmp(&b.candidate.id)
+            .then(a.parent.cmp(&b.parent))
+            .then(a.weight.total_cmp(&b.weight))
+    });
+    rows.into_iter()
+        .map(|row| {
+            (
+                row.candidate.id,
+                row.parent,
+                row.candidate.score,
+                row.weight,
+            )
+        })
+        .collect()
+}
+
+async fn compare_queries<A, B, FA, FB, T>(a: A, b: B) -> (f64, f64)
+where
+    A: Fn() -> FA,
+    B: Fn() -> FB,
+    FA: Future<Output = T>,
+    FB: Future<Output = T>,
+{
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..20 {
+        for which in [i % 2, 1 - i % 2] {
+            let start = std::time::Instant::now();
+            if which == 0 {
+                std::hint::black_box(a().await);
+            } else {
+                std::hint::black_box(b().await);
+            }
+            samples[which].push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    for sample in &mut samples {
+        sample.sort_by(f64::total_cmp);
+    }
+    (samples[0][10], samples[1][10])
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn budgeted_chunk_hydration_matches_single_statement() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let count = std::env::var("HINDSIGHT_CHUNK_BENCH_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(96)
+        .clamp(64, 2000);
+    let repeats = std::env::var("HINDSIGHT_CHUNK_BENCH_REPEATS")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(400)
+        .clamp(1, 1000);
+    let targets = seed_chunk_hydration(&store, &schema, count, repeats).await;
+    let filter = RecallFilter {
+        tags: TagFilter {
+            tags: vec!["tea".into()],
+            mode: TagsMatch::AnyStrict,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let include = HydrateOptions {
+        entities: true,
+        chunks: Some(filter.tags.clone()),
+        source_facts: true,
+        attachments: true,
+    };
+    let run = |chunk_fetch, remaining| {
+        collect_hydrated_chunks(
+            &store,
+            &schema,
+            ResponseHydration {
+                targets: &targets,
+                include: &include,
+                filter: &filter,
+                chunk_fetch,
+                shared_relations: false,
+                source_fetch: hs_store::recall::SourceFetch::All,
+            },
+            remaining,
+        )
+    };
+    let full = || run(ChunkFetch::Inline, Some(8192));
+    let bounded = || run(ChunkFetch::Batched, Some(8192));
+    let expected = full().await;
+    assert_eq!(expected, bounded().await);
+    assert_ne!(expected.0, []);
+    assert!(expected.0.len() <= usize::try_from(count).unwrap());
+    assert!(
+        expected
+            .0
+            .iter()
+            .all(|chunk| chunk.document_id == "visible")
+    );
+    let ids: Vec<_> = targets.iter().map(|target| target.id).collect();
+    assert_chunk_hints(&store, &schema, &ids, count).await;
+    if std::env::var_os("HINDSIGHT_CHUNK_BENCH_ROWS").is_none() {
+        let all = run(ChunkFetch::Inline, None).await;
+        assert_eq!(all.0.len(), usize::try_from(count - count / 7).unwrap());
+        assert_eq!(all, run(ChunkFetch::Batched, None).await);
+    } else {
+        let (before, after) = compare_queries(full, bounded).await;
+        println!(
+            "chunk hydration ({count} unique chunks, repeat {repeats}, 8192 tokens): {before:.3} ms -> {after:.3} ms; retained {} chunks",
+            expected.0.len()
+        );
+        let baseline = || async {
+            store
+                .recall_units(&schema, "chunks", &ids, false)
+                .await
+                .unwrap();
+            full().await
+        };
+        let selected_path = || async {
+            let hints = store
+                .recall_units(&schema, "chunks", &ids, true)
+                .await
+                .unwrap();
+            let size: i64 = hints
+                .iter()
+                .filter_map(|row| row.chunk_hint.as_ref().map(|(_, size)| i64::from(*size)))
+                .sum();
+            if size > 256 * 1024 {
+                bounded().await
+            } else {
+                full().await
+            }
+        };
+        let (before, after) = compare_queries(baseline, selected_path).await;
+        println!("ranking projection + selected response path: {before:.3} ms -> {after:.3} ms");
+    }
+    clean(&store, &schema).await;
+}
+
+async fn collect_hydrated_chunks(
+    store: &PgStore,
+    schema: &Schema<'_>,
+    request: ResponseHydration<'_>,
+    mut remaining: Option<usize>,
+) -> (Vec<hs_store::recall::HydratedChunk>, usize) {
+    let targets = request.targets;
+    let mut selected = Vec::new();
+    let units = store
+        .hydrate_response(schema, "chunks", request, |chunk| {
+            if let Some(remaining) = &mut remaining {
+                pack_benchmark_chunk(chunk, remaining, &mut selected)
+            } else {
+                selected.push(chunk);
+                true
+            }
+        })
+        .await
+        .unwrap()
+        .units;
+    assert!(units[&targets[0].id].fact.is_some());
+    assert!(units[&targets[1].id].fact.is_some());
+    assert!(units[&targets[8].id].fact.is_none());
+    (selected, units.len())
+}
+
+async fn assert_chunk_hints(store: &PgStore, schema: &Schema<'_>, ids: &[Uuid], count: i32) {
+    let hints = store
+        .recall_units(schema, "chunks", ids, true)
+        .await
+        .unwrap();
+    assert_eq!(hints.len(), ids.len());
+    assert_eq!(
+        hints.iter().filter(|row| row.chunk_hint.is_some()).count(),
+        usize::try_from(count).unwrap()
+    );
+}
+
+fn pack_benchmark_chunk(
+    mut chunk: hs_store::recall::HydratedChunk,
+    remaining: &mut usize,
+    selected: &mut Vec<hs_store::recall::HydratedChunk>,
+) -> bool {
+    let (prefix, count) =
+        hs_core::tokens::Encoding::O200kBase.truncate_and_count(&chunk.chunk_text, *remaining);
+    let len = prefix.len();
+    let used = if len == chunk.chunk_text.len() {
+        count
+    } else {
+        *remaining
+    };
+    chunk.chunk_text.truncate(len);
+    selected.push(chunk);
+    *remaining -= used;
+    *remaining > 0
+}
+
+async fn seed_chunk_hydration(
+    store: &PgStore,
+    s: &Schema<'_>,
+    count: i32,
+    repeats: i32,
+) -> Vec<HydrationTarget> {
+    bank(store, s, "chunks").await;
+    store
+        .upsert_document(s, &document("chunks", "visible"))
+        .await
+        .unwrap();
+    let mut hidden = document("chunks", "hidden");
+    hidden.tags = vec!["hidden".into()];
+    store.upsert_document(s, &hidden).await.unwrap();
+    let chunks = s.qualify("chunks");
+    let units = s.qualify("memory_units");
+    sqlx::query(&format!(
+        "INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
+        SELECT 'c'||n,CASE WHEN mod(n,7)=0 THEN 'hidden' ELSE 'visible' END,'chunks',n,
+            repeat('Local memory text for recall example '||n||'。 ',$2)
+        FROM generate_series(1,$1) n"
+    ))
+    .bind(count)
+    .bind(repeats)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!("WITH inserted AS (
+        INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type,tags,metadata)
+        SELECT md5('chunkfact'||n)::uuid,'chunks',CASE WHEN mod(n,7)=0 THEN 'hidden' ELSE 'visible' END,
+            'c'||n,'fact '||n,'world',ARRAY['tea'],jsonb_build_object('payload',repeat('x',2048))
+        FROM generate_series(1,$1) n RETURNING id,text)
+        SELECT id FROM inserted ORDER BY substring(text from 6)::int"))
+        .bind(count).fetch_all(store.pool()).await.unwrap();
+    let observation: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO {units}(bank_id,text,fact_type,tags,source_memory_ids)
+        VALUES ('chunks','observation','observation',ARRAY['tea'],$1) RETURNING id"
+    ))
+    .bind(vec![ids[0], ids[6], ids[0], ids[1]])
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    std::iter::once(HydrationTarget {
+        id: observation,
+        result: true,
+        chunk: true,
+    })
+    .chain(
+        ids.into_iter()
+            .enumerate()
+            .map(|(index, id)| HydrationTarget {
+                id,
+                result: index < 3,
+                chunk: true,
+            }),
+    )
+    .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn decision_vector_fetch_survivors_match_full_fetch() {
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "vectors").await;
+    store.ensure_embedding_dimension(&s, 384).await.unwrap();
+    let count = std::env::var("HINDSIGHT_VECTOR_BENCH_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(300)
+        .clamp(300, 6000);
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "INSERT INTO {}(bank_id,text,embedding) SELECT 'vectors','fact '||n,
+        array_fill(0.01::real,ARRAY[384])::public.vector FROM generate_series(1,$1) n RETURNING id",
+        s.qualify("memory_units")
+    ))
+    .bind(count)
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    for count in [300, 1200, ids.len()]
+        .into_iter()
+        .filter(|&n| n <= ids.len())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let candidates = &ids[..count];
+        let survivors: Vec<_> = candidates.iter().step_by(10).copied().collect();
+        let all = || async {
+            store
+                .recall_embeddings(&s, "vectors", candidates)
+                .await
+                .unwrap()
+        };
+        let selected = || async {
+            store
+                .recall_embeddings(&s, "vectors", &survivors)
+                .await
+                .unwrap()
+        };
+        let full = all().await;
+        let pruned = selected().await;
+        assert_eq!(full.len(), count);
+        assert_eq!(pruned.len(), survivors.len());
+        for (id, vector) in &pruned {
+            assert_eq!(vector, &full[id]);
+        }
+        if std::env::var_os("HINDSIGHT_VECTOR_BENCH_ROWS").is_some() {
+            let (before, after) = compare_queries(all, selected).await;
+            let parallel = || async {
+                let ((), vectors) =
+                    tokio::join!(tokio::time::sleep(Duration::from_millis(25)), all());
+                vectors
+            };
+            let after_rank = || async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                selected().await
+            };
+            let (parallel, serial) = compare_queries(parallel, after_rank).await;
+            println!(
+                "decision vectors {count} -> {}: fetch {before:.3} ms -> {after:.3} ms; rank+fetch {parallel:.3} ms -> {serial:.3} ms",
+                survivors.len()
+            );
+        }
+    }
+    clean(&store, &s).await;
 }

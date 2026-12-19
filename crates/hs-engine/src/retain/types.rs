@@ -330,9 +330,4 @@ fn merge_optional(sum: &mut Option<u64>, more: Option<u64>) {
     }
 }
 
-pub(super) fn positive(value: i64, setting: &str) -> Result<usize> {
-    usize::try_from(value)
-        .ok()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| Error::BadRequest(format!("{setting} must be positive")))
-}
+pub(super) use crate::engine::positive;

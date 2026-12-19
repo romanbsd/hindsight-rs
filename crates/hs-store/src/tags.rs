@@ -24,6 +24,17 @@ impl TagFilter {
             && self.groups.iter().all(|group| matches_group(tags, group))
     }
 
+    /// Validate the bound on the number and nesting depth of compound groups.
+    /// # Errors
+    /// Rejects filters too complex to resolve or bind safely.
+    pub fn validate(&self) -> Result<()> {
+        let mut budget = 1024;
+        for group in &self.groups {
+            validate_group(group, 0, &mut budget)?;
+        }
+        Ok(())
+    }
+
     /// Append predicates against a trusted SQL expression of type `varchar[]`.
     ///
     /// # Errors
@@ -34,10 +45,7 @@ impl TagFilter {
         sql: &mut QueryBuilder<'a, Postgres>,
         column: &'static str,
     ) -> Result<()> {
-        let mut budget = 1024;
-        for group in &self.groups {
-            validate_group(group, 0, &mut budget)?;
-        }
+        self.validate()?;
         if !self.tags.is_empty() || self.mode == TagsMatch::Exact {
             sql.push(" AND ");
             push_leaf(sql, column, &self.tags, self.mode);

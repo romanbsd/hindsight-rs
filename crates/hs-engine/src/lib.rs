@@ -1,9 +1,12 @@
 //! Hindsight memory engine.
 
+mod engine;
 pub mod prompts;
+pub mod recall;
 pub mod retain;
+mod trigram;
 
-pub use retain::MemoryEngine;
+pub use engine::MemoryEngine;
 
 #[cfg(test)]
 mod tests {

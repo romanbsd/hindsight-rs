@@ -16,6 +16,7 @@ use hs_core::{Error, Result};
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use model::{MAX_BYTES, Model};
 
@@ -43,6 +44,7 @@ pub struct TemporalWindow {
 pub struct Text2Date {
     model: Arc<Model>,
     minimum_confidence: f32,
+    inference_slot: Arc<Semaphore>,
 }
 
 impl Text2Date {
@@ -103,6 +105,7 @@ impl Text2Date {
         Ok(Self {
             model: Arc::new(Model::load(&data)?),
             minimum_confidence,
+            inference_slot: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -117,12 +120,20 @@ impl Text2Date {
         today: Date,
         timezone: String,
     ) -> Result<Option<TemporalWindow>> {
+        // Keep the permit inside the blocking job even if its caller disconnects.
+        let permit = self
+            .inference_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Cancelled)?;
         let model = self.clone();
-        Ok(
-            tokio::task::spawn_blocking(move || model.analyze_sync(&query, today, &timezone))
-                .await
-                .context("running temporal query inference")?,
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            model.analyze_sync(&query, today, &timezone)
+        })
+        .await
+        .context("running temporal query inference")?)
     }
 
     /// Recognize the first date window on the current thread.

@@ -35,6 +35,20 @@ pub enum DecisionOperation {
     Consolidation,
 }
 
+impl DecisionOperation {
+    pub(crate) fn provider(self, config: &HindsightConfig) -> &str {
+        let provider = match self {
+            Self::Recall => &config.recall_decision_model_provider,
+            Self::Reflect => &config.reflect_decision_model_provider,
+            Self::Consolidation => &config.consolidation_decision_model_provider,
+        };
+        provider
+            .as_deref()
+            .unwrap_or(&config.decision_model_provider)
+            .trim()
+    }
+}
+
 /// Named instruction parts or one text instruction.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
@@ -128,30 +142,24 @@ impl DecisionModel {
         operation: DecisionOperation,
     ) -> Result<Option<Self>> {
         use DecisionOperation as Op;
-        let (provider, key, base, model) = match operation {
+        let (key, base, model) = match operation {
             Op::Recall => (
-                &config.recall_decision_model_provider,
                 &config.recall_decision_model_api_key,
                 &config.recall_decision_model_base_url,
                 &config.recall_decision_model_model,
             ),
             Op::Reflect => (
-                &config.reflect_decision_model_provider,
                 &config.reflect_decision_model_api_key,
                 &config.reflect_decision_model_base_url,
                 &config.reflect_decision_model_model,
             ),
             Op::Consolidation => (
-                &config.consolidation_decision_model_provider,
                 &config.consolidation_decision_model_api_key,
                 &config.consolidation_decision_model_base_url,
                 &config.consolidation_decision_model_model,
             ),
         };
-        let provider = provider
-            .as_deref()
-            .unwrap_or(&config.decision_model_provider)
-            .trim();
+        let provider = operation.provider(config);
         let (provider, default_base, default_model, window) = match provider {
             "none" | "" => return Ok(None),
             "typesafe" => ("typesafe", TYPESAFE_INFERENCE, "jev-latest", 26_000),

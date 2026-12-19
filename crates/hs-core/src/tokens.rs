@@ -32,6 +32,27 @@ impl Encoding {
         self.tokenizer().count(text)
     }
 
+    /// Count a complete text if it fits the budget, stopping early when a
+    /// tokenizer-safe prefix proves that the complete text cannot fit.
+    #[must_use]
+    pub fn count_at_most(self, text: &str, max_tokens: usize) -> Option<usize> {
+        if max_tokens == 0 {
+            return text.is_empty().then_some(0);
+        }
+        let tokenizer = self.tokenizer();
+        let probe = max_tokens.saturating_mul(4).max(256);
+        if text.len() >= MIN_PREFIX_PROBE_BYTES
+            && probe < text.len()
+            && let Some(cut) = probe_cut(tokenizer, text, probe)
+            && tokenizer.count(&text[..cut]) >= max_tokens
+        {
+            // The nonempty suffix is tokenized independently at a safe cut.
+            return None;
+        }
+        let count = tokenizer.count(text);
+        (count <= max_tokens).then_some(count)
+    }
+
     /// Return the UTF-8 prefix fitting within the token budget.
     ///
     /// # Panics
@@ -39,8 +60,16 @@ impl Encoding {
     /// Panics if the built-in tokenizer cannot decode tokens it just encoded.
     #[must_use]
     pub fn truncate(self, text: &str, max_tokens: usize) -> &str {
+        self.truncate_and_count(text, max_tokens).0
+    }
+
+    /// Return the UTF-8 prefix and its actual token count, sharing the encoding work.
+    /// # Panics
+    /// Panics if the built-in tokenizer cannot decode tokens it just encoded.
+    #[must_use]
+    pub fn truncate_and_count(self, text: &str, max_tokens: usize) -> (&str, usize) {
         if max_tokens == 0 {
-            return "";
+            return ("", 0);
         }
         let tokenizer = self.tokenizer();
         if text.len() >= MIN_PREFIX_PROBE_BYTES
@@ -52,18 +81,17 @@ impl Encoding {
     }
 }
 
-fn truncate_at_cut<'a>(tokenizer: &CoreBpe, text: &'a str, max_tokens: usize) -> Option<&'a str> {
+fn truncate_at_cut<'a>(
+    tokenizer: &CoreBpe,
+    text: &'a str,
+    max_tokens: usize,
+) -> Option<(&'a str, usize)> {
     let mut probe = max_tokens.saturating_mul(4).max(256);
     let mut tokens = Vec::new();
     while probe < text.len() {
         // A cut in this prefix is also a cut of the entire text. Bound the
         // search so a long unbroken input can fall back to a single encoding.
-        let end = text.floor_char_boundary(
-            probe
-                .saturating_add(MAX_CUT_LOOKAHEAD_BYTES)
-                .min(text.len()),
-        );
-        let cut = tokenizer.next_cut(&text[..end], probe)?;
+        let cut = probe_cut(tokenizer, text, probe)?;
         let prefix = &text[..cut];
         tokens.clear();
         tokenizer.encode_into(prefix, &mut tokens);
@@ -75,17 +103,26 @@ fn truncate_at_cut<'a>(tokenizer: &CoreBpe, text: &'a str, max_tokens: usize) ->
     None
 }
 
+fn probe_cut(tokenizer: &CoreBpe, text: &str, probe: usize) -> Option<usize> {
+    let end = text.floor_char_boundary(
+        probe
+            .saturating_add(MAX_CUT_LOOKAHEAD_BYTES)
+            .min(text.len()),
+    );
+    tokenizer.next_cut(&text[..end], probe)
+}
+
 fn truncate_encoded<'a>(
     tokenizer: &CoreBpe,
     text: &'a str,
     max_tokens: usize,
     tokens: &[u32],
-) -> &'a str {
+) -> (&'a str, usize) {
     let Some(prefix) = tokens.get(..max_tokens) else {
-        return text;
+        return (text, tokens.len());
     };
     if prefix.len() == tokens.len() {
-        return text;
+        return (text, tokens.len());
     }
     // Each ID came from this vocabulary. Sum the byte lengths directly
     // instead of allocating a decoded copy of the prefix.
@@ -102,8 +139,9 @@ fn truncate_encoded<'a>(
     // change its count, so verify the actual slice.
     loop {
         let candidate = &text[..text.floor_char_boundary(end)];
-        if tokenizer.count(candidate) <= max_tokens {
-            return candidate;
+        let count = tokenizer.count(candidate);
+        if count <= max_tokens {
+            return (candidate, count);
         }
         end = candidate.len().saturating_sub(1);
     }
@@ -142,10 +180,125 @@ mod tests {
                 let ids = tokenizer.encode(&text);
                 for limit in [1, 8, 64, 65, 300, ids.len(), ids.len() + 1] {
                     let actual = encoding.truncate(&text, limit);
-                    assert_eq!(actual, truncate_encoded(tokenizer, &text, limit, &ids));
+                    assert_eq!(actual, truncate_encoded(tokenizer, &text, limit, &ids).0);
+                    let (prefix, count) = encoding.truncate_and_count(&text, limit);
+                    assert_eq!(prefix, actual);
+                    assert_eq!(count, encoding.count(prefix));
                     assert!(encoding.count(actual) <= limit);
+                    assert_eq!(
+                        encoding.count_at_most(&text, limit),
+                        (ids.len() <= limit).then_some(ids.len())
+                    );
                 }
             }
+            assert_eq!(encoding.count_at_most("", 0), Some(0));
+            assert_eq!(encoding.count_at_most("x", 0), None);
         }
+    }
+
+    #[test]
+    #[ignore = "manual release-mode token accounting benchmark"]
+    fn capped_count_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let encoding = Encoding::O200kBase;
+        for (label, text, budget) in [
+            (
+                "short",
+                "A short fact about memory retrieval.".repeat(4),
+                128,
+            ),
+            (
+                "long",
+                "Multilingual memory recall 中文 👩🏽‍💻. ".repeat(600),
+                128,
+            ),
+            (
+                "long fitting",
+                "A long fact about memory retrieval. ".repeat(100),
+                4096,
+            ),
+            ("uncut", "x".repeat(8192), 128),
+        ] {
+            let count = encoding.count(&text);
+            assert_eq!(
+                encoding.count_at_most(&text, budget),
+                (count <= budget).then_some(count)
+            );
+            let mut samples = [Vec::new(), Vec::new()];
+            for iteration in 0..20 {
+                for which in [iteration % 2, 1 - iteration % 2] {
+                    let start = Instant::now();
+                    for _ in 0..300 {
+                        let text = black_box(text.as_str());
+                        black_box(if which == 0 {
+                            let count = encoding.count(text);
+                            (count <= budget).then_some(count)
+                        } else {
+                            encoding.count_at_most(text, budget)
+                        });
+                    }
+                    samples[which].push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            for sample in &mut samples {
+                sample.sort_by(f64::total_cmp);
+            }
+            println!(
+                "capped count {label}, 300 texts: {:.3} ms -> {:.3} ms",
+                samples[0][10], samples[1][10]
+            );
+        }
+    }
+    #[test]
+    #[ignore = "manual release-mode token accounting benchmark"]
+    fn chunk_budget_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let encoding = Encoding::O200kBase;
+        let texts = [
+            "The memory engine stores information about a conversation and recalls facts from it. "
+                .repeat(24),
+            "日本語と英語の混在 👩🏽‍💻 Rust PostgreSQL example. ".repeat(28),
+            "Longer chunk to exercise prefix truncation. ".repeat(300),
+        ];
+        let budget = 8192;
+        let old = |text: &str| {
+            let prefix = encoding.truncate(text, budget);
+            if prefix.len() == text.len() {
+                encoding.count(prefix)
+            } else {
+                budget
+            }
+        };
+        let new = |text: &str| {
+            let (prefix, count) = encoding.truncate_and_count(text, budget);
+            if prefix.len() == text.len() {
+                count
+            } else {
+                budget
+            }
+        };
+        for text in &texts {
+            assert_eq!(old(text), new(text));
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for iteration in 0..10 {
+            for which in [iteration % 2, 1 - iteration % 2] {
+                let start = Instant::now();
+                for _ in 0..400 {
+                    for text in &texts {
+                        let text = black_box(text);
+                        black_box(if which == 0 { old(text) } else { new(text) });
+                    }
+                }
+                samples[which].push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_by(f64::total_cmp);
+        }
+        println!(
+            "chunk token accounting median (1200 chunks): {:.3} ms -> {:.3} ms",
+            samples[0][5], samples[1][5]
+        );
     }
 }

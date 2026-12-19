@@ -1,3 +1,4 @@
+use crate::trigram::trigrams;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hs_core::{Error, Result, config::HindsightConfig, types::EntityId};
@@ -372,22 +373,6 @@ fn root(parent: &[usize], mut index: usize) -> usize {
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty())
-}
-
-fn trigrams(name: &str) -> HashSet<[char; 3]> {
-    words(name)
-        .flat_map(|word| {
-            let padded: Vec<_> = [' ', ' ']
-                .into_iter()
-                .chain(word.chars())
-                .chain([' '])
-                .collect();
-            padded
-                .windows(3)
-                .filter_map(|window| <[char; 3]>::try_from(window).ok())
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 fn numbers(text: &str) -> HashSet<&str> {

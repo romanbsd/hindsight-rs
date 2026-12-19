@@ -8,9 +8,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["local-models"]
+local-models = ["hs-models/local-models"]
+cuda = ["local-models", "hs-models/cuda"]
+vertexai = ["hs-models/vertexai"]
+
 [dependencies]
 hs-core.workspace = true
-hs-models = { path = "../hs-models", default-features = false }
+hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
 hs-store.workspace = true
 anyhow.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

@@ -108,6 +108,17 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT` | `reranker_tei_max_concurrent` | `i64` | `8` | Max concurrent TEI reranking requests. |
 | `HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT` | `reranker_tei_http_timeout` | `f64` | `30.0` | HTTP request timeout for TEI reranker (seconds). |
 | `HINDSIGHT_API_RERANKER_MAX_CANDIDATES` | `reranker_max_candidates` | `i64` | `300` | Max candidates to rerank per recall (RRF pre-filters the rest). |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW` | `reranker_max_candidates_low` | `i64` | `0` | Low-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID` | `reranker_max_candidates_mid` | `i64` | `0` | Mid-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_HIGH` | `reranker_max_candidates_high` | `i64` | `0` | High-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_SEMANTIC_MIN_SIMILARITY` | `semantic_min_similarity` | `f64` | `0.3` | Default semantic retrieval cosine floor. |
+| `HINDSIGHT_API_BM25_MIN_SCORE` | `bm25_min_score` | `f64` | `0.0` | Default keyword retrieval score floor. |
+| `HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE` | `recall_max_candidates_per_source` | `i64` | `0` | Maximum candidates per retrieval arm before fusion; zero disables the cap. |
+| `HINDSIGHT_API_RECALL_MAX_QUERY_TOKENS` | `recall_max_query_tokens` | `i64` | `500` | Maximum query tokens passed to recall retrieval. |
+| `HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS` | `recency_decay_linear_window_days` | `f64` | `365.0` | Linear recency decay window in days. |
+| `HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS` | `recency_decay_halflife_days` | `f64` | `90.0` | Exponential recency decay half-life in days. |
+| `HINDSIGHT_API_LINK_EXPANSION_PER_ENTITY_LIMIT` | `link_expansion_per_entity_limit` | `i64` | `200` | Maximum graph candidates per shared entity. |
+| `HINDSIGHT_API_LINK_EXPANSION_TIMEOUT` | `link_expansion_timeout` | `f64` | `10.0` | Entity expansion timeout in seconds. |
 | `HINDSIGHT_API_GRAPH_SEED_MIN_SIMILARITY` | `graph_seed_min_similarity` | `f64` | `0.3` | Minimum cosine similarity for a memory to seed graph retrieval. |
 | `HINDSIGHT_API_TEMPORAL_SEMANTIC_MIN_SIMILARITY` | `temporal_semantic_min_similarity` | `f64` | `0.1` | Minimum cosine similarity for temporal retrieval entry points and spread neighbors. |
 | `HINDSIGHT_API_SEMANTIC_LINK_MIN_SIMILARITY` | `semantic_link_min_similarity` | `f64` | `0.7` | Minimum cosine similarity for creating semantic links during normal retain, streaming retain, and graph-maintenance relinking. |

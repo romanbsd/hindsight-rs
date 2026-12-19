@@ -70,7 +70,9 @@ jobs:
           python-version-file: hindsight/.python-version
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo test --locked -p hs-store --test storage -- --ignored
+      - run: cargo test --locked -p hs-store --lib -- --ignored
       - run: cargo test --locked -p hs-engine --test retain -- --ignored
+      - run: cargo test --locked -p hs-engine --test recall -- --ignored --skip native_temporal_recall
       - name: Compare baseline with the reference schema
         env:
           PG18_CONTAINER: ${{ job.services.postgres.id }}

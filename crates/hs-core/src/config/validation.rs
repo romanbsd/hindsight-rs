@@ -73,9 +73,6 @@ pub(super) fn global(config: &HindsightConfig) -> Result<()> {
     ) {
         return Err(bad("retain_extraction_mode", "unknown extraction mode"));
     }
-    if !(0.0..=1.0).contains(&config.recency_alpha) {
-        return Err(bad("recency_alpha", "must be between 0 and 1"));
-    }
     let mut language = config.text_search_extension_native_language.bytes();
     if language
         .next()
@@ -90,6 +87,7 @@ pub(super) fn global(config: &HindsightConfig) -> Result<()> {
     for (key, value) in config.public_fields(|_| true)? {
         field(&key, &value)?;
     }
+    config.validate_static_fields()?;
     completion_budget(config)?;
     projected(config)
 }
@@ -160,39 +158,91 @@ fn check_completion_budget(config: &HindsightConfig, chunk_size: i64) -> Result<
     Ok(())
 }
 
+// The catalog calls these validators by reference for both scalar and owned fields.
+macro_rules! scalar_validator {
+    ($name:ident, $ty:ty, $predicate:expr, $message:literal) => {
+        #[allow(clippy::trivially_copy_pass_by_ref)]
+        pub(super) fn $name(key: &str, value: &$ty) -> Result<()> {
+            if ($predicate)(*value) {
+                Ok(())
+            } else {
+                Err(bad(key, $message))
+            }
+        }
+    };
+}
+scalar_validator!(
+    unit_interval,
+    f64,
+    |n| (0.0..=1.0).contains(&n),
+    "must be between 0 and 1"
+);
+scalar_validator!(
+    positive_float,
+    f64,
+    |n: f64| n.is_finite() && n > 0.0,
+    "must be a finite positive number"
+);
+scalar_validator!(
+    nonnegative_float,
+    f64,
+    |n: f64| n.is_finite() && n >= 0.0,
+    "must be finite and nonnegative"
+);
+scalar_validator!(
+    entity_limit,
+    i64,
+    |n| (1..=10_000).contains(&n),
+    "must be between 1 and 10000"
+);
+scalar_validator!(nonnegative_int, i64, |n| n >= 0, "must be nonnegative");
+scalar_validator!(positive_int, i64, |n| n > 0, "must be a positive integer");
+
+pub(super) fn recency_function(key: &str, value: &str) -> Result<()> {
+    if matches!(value, "linear" | "exponential" | "none") {
+        Ok(())
+    } else {
+        Err(bad(key, "must be linear, exponential or none"))
+    }
+}
+
+pub(super) fn positive_bank_int(key: &str, value: &Value) -> Result<()> {
+    positive_int(
+        key,
+        &value
+            .as_i64()
+            .ok_or_else(|| bad(key, "must be a positive integer"))?,
+    )
+}
+
+pub(super) fn budget_function(key: &str, value: &Value) -> Result<()> {
+    if value.as_str().is_some_and(|value| {
+        ["fixed", "adaptive"]
+            .iter()
+            .any(|name| value.eq_ignore_ascii_case(name))
+    }) {
+        Ok(())
+    } else {
+        Err(bad(key, "must be fixed or adaptive"))
+    }
+}
+
+pub(super) fn budget_ratio(key: &str, value: &Value) -> Result<()> {
+    if value
+        .as_f64()
+        .is_some_and(|value| 0.0 < value && value <= 1.0)
+    {
+        Ok(())
+    } else {
+        Err(bad(key, "must be in (0, 1]"))
+    }
+}
+
 pub(super) fn field(key: &str, value: &Value) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }
     match key {
-        "recall_budget_function" => {
-            if !value.as_str().is_some_and(|value| {
-                ["fixed", "adaptive"]
-                    .iter()
-                    .any(|name| value.eq_ignore_ascii_case(name))
-            }) {
-                return Err(bad(key, "must be fixed or adaptive"));
-            }
-        }
-        "recall_budget_fixed_low"
-        | "recall_budget_fixed_mid"
-        | "recall_budget_fixed_high"
-        | "recall_budget_min"
-        | "recall_budget_max" => {
-            if value.as_i64().is_none_or(|value| value < 1) {
-                return Err(bad(key, "must be a positive integer"));
-            }
-        }
-        "recall_budget_adaptive_low"
-        | "recall_budget_adaptive_mid"
-        | "recall_budget_adaptive_high" => {
-            if value
-                .as_f64()
-                .is_none_or(|value| !(0.0 < value && value <= 1.0))
-            {
-                return Err(bad(key, "must be in (0, 1]"));
-            }
-        }
         "disposition_skepticism" | "disposition_literalism" | "disposition_empathy" => {
             if value.as_i64().is_none_or(|value| !(1..=5).contains(&value)) {
                 return Err(bad(key, "must be an integer between 1 and 5"));
@@ -237,7 +287,7 @@ pub(super) fn field(key: &str, value: &Value) -> Result<()> {
             decode::<Vec<ConsolidationStrategy>>(key, value)?;
         }
         "entity_labels" => validate_entity_labels(value)?,
-        _ => {}
+        _ => super::validate_catalog_bank_field(key, value)?,
     }
     Ok(())
 }
@@ -499,4 +549,38 @@ enum LabelKind {
     Value,
     MultiValues,
     Map,
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn recall_static_settings_are_checked_at_startup() {
+        for (key, value) in [
+            ("semantic_min_similarity", json!(1.5)),
+            ("graph_seed_min_similarity", json!(-0.1)),
+            ("temporal_semantic_min_similarity", json!(2.0)),
+            ("bm25_min_score", json!(-1.0)),
+            ("recency_decay_function", json!("invalid")),
+            ("recency_decay_halflife_days", json!(0.0)),
+            ("recency_decay_linear_window_days", json!(-1.0)),
+            ("link_expansion_timeout", json!(-1.0)),
+            ("link_expansion_per_entity_limit", json!(0)),
+            ("recall_max_candidates_per_source", json!(-1)),
+            ("recall_max_query_tokens", json!(0)),
+            ("reranker_max_candidates", json!(0)),
+            ("reranker_max_candidates_low", json!(-1)),
+            ("reranker_max_candidates_mid", json!(-1)),
+            ("reranker_max_candidates_high", json!(-1)),
+        ] {
+            let mut settings = serde_json::Map::new();
+            settings.insert(key.into(), value);
+            let config = serde_json::from_value(Value::Object(settings)).unwrap();
+            assert!(
+                matches!(global(&config),Err(Error::BadRequest(message)) if message.contains(key)),
+                "{key}"
+            );
+        }
+    }
 }

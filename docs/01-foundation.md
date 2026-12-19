@@ -187,6 +187,9 @@ impl RequestContext {
   `hindsight-admin config-docs` command renders `docs/configuration.md` and `.env.example`
   from the metadata; CI fails if the checked-in files differ.
 - The table generates the defaults, field readers, typed bank overrides, and metadata.
+  Simple bank budget validators are declared on their catalog rows and shared by startup
+  validation and bank configuration updates. Cross-field constraints validate the
+  projected configuration.
   Figment's `Env` provider supplies raw environment strings. Field readers decode
   comma lists, JSON and booleans. The LLM slot table documents shared settings and
   reads base and operation overrides. Each slot validates its resolved limits.

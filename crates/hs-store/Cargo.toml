@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hs-core.workspace = true
 jiff.workspace = true
 pgvector.workspace = true

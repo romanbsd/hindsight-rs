@@ -13,12 +13,39 @@ use crate::{
     http::{ModelHttp, positive_size, required},
 };
 
+/// How the engine should interpret a provider's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreKind {
+    Relevance,
+    Rank,
+    Passthrough,
+}
+
+fn primary_score_kind(provider: &str) -> ScoreKind {
+    match provider {
+        "typesafe" | "hindsight" => ScoreKind::Rank,
+        "rrf" => ScoreKind::Passthrough,
+        _ => ScoreKind::Relevance,
+    }
+}
+
+/// Score semantics of the configured recall route, without opening a provider.
+#[must_use]
+pub fn recall_score_kind(config: &HindsightConfig) -> ScoreKind {
+    if matches!(DecisionOperation::Recall.provider(config), "none" | "") {
+        primary_score_kind(config.reranker_provider.trim())
+    } else {
+        ScoreKind::Rank
+    }
+}
+
 /// Scores are aligned to the input documents. A passthrough returns no scores.
 #[derive(Clone, Debug)]
 pub struct RerankResult {
     pub scores: Vec<f32>,
     pub provider: String,
     pub normalized: bool,
+    pub kind: ScoreKind,
 }
 
 #[async_trait]
@@ -44,7 +71,7 @@ pub async fn from_config(config: &HindsightConfig) -> Result<Arc<dyn Reranker>> 
             "Local reranking requires the hs-models/local-models feature".into(),
         ));
     }
-    if provider == "rrf" {
+    if primary_score_kind(provider) == ScoreKind::Passthrough {
         return Ok(Arc::new(Rrf));
     }
     if provider == "typesafe" {
@@ -74,7 +101,12 @@ pub struct Rrf;
 #[async_trait]
 impl Reranker for Rrf {
     async fn rerank(&self, _query: &str, _docs: &[String]) -> Result<RerankResult> {
-        Ok(scored("rrf", Vec::new()))
+        Ok(RerankResult {
+            scores: Vec::new(),
+            provider: "rrf".into(),
+            normalized: true,
+            kind: ScoreKind::Passthrough,
+        })
     }
 
     fn is_passthrough(&self) -> bool {
@@ -426,6 +458,7 @@ fn normalized_result(provider: &str, scores: Vec<f32>) -> RerankResult {
         scores,
         provider: provider.into(),
         normalized: true,
+        kind: ScoreKind::Relevance,
     }
 }
 
@@ -444,6 +477,9 @@ pub struct DecisionReranker {
     provider: &'static str,
 }
 
+/// Document prefixes prepared once for a recall's relevance and repeat questions.
+pub struct DecisionDocuments<'a>(Vec<&'a str>);
+
 impl DecisionReranker {
     #[must_use]
     pub const fn new(model: DecisionModel, prune: bool, provider: &'static str) -> Self {
@@ -453,14 +489,29 @@ impl DecisionReranker {
             provider,
         }
     }
+
+    /// Cap each document using the decision endpoint's context budget.
+    #[must_use]
+    pub fn prepare_documents<'a>(&self, docs: &'a [String]) -> DecisionDocuments<'a> {
+        DecisionDocuments(docs.iter().map(|doc| self.model.cap(doc, 4_000)).collect())
+    }
 }
 
-#[async_trait]
-impl Reranker for DecisionReranker {
-    async fn rerank(&self, query: &str, docs: &[String]) -> Result<RerankResult> {
+impl DecisionReranker {
+    /// Rank one recall using its shared context and pruning override.
+    /// # Errors
+    /// Propagates decision endpoint failures.
+    pub async fn rank(
+        &self,
+        query: &str,
+        docs: &DecisionDocuments<'_>,
+        shared_context: Option<&str>,
+        prune: bool,
+    ) -> Result<RerankResult> {
         // Keep the wording of DecisionRerank.questions in the reference.
         const TASK: &str = "Showing this memory to someone answering the question would help them, rather than distract them.";
-        let state = format!("Question: {}", self.model.cap(query, 2_000));
+        let state = self.state(query, shared_context);
+        let docs = &docs.0;
         let questions: Vec<_> = docs
             .iter()
             .enumerate()
@@ -469,7 +520,7 @@ impl Reranker for DecisionReranker {
                 question: Question::Noul {
                     instructions: Instructions::Parts(BTreeMap::from([
                         ("task".into(), TASK.into()),
-                        ("memory".into(), self.model.cap(doc, 4_000).into()),
+                        ("memory".into(), (*doc).into()),
                     ])),
                 },
             })
@@ -490,13 +541,88 @@ impl Reranker for DecisionReranker {
         let floor = (probabilities.iter().copied().fold(0.0_f32, f32::max) * 0.4).max(0.2);
         let mut scores = vec![0.0; docs.len()];
         for (rank, index) in indices.into_iter().enumerate() {
-            if !self.prune || rank == 0 || probabilities[index] >= floor {
+            if !prune || rank == 0 || probabilities[index] >= floor {
                 #[allow(clippy::cast_precision_loss)]
                 // Scores are relative to the input candidate count.
                 let score = (docs.len() - rank) as f32 / docs.len() as f32;
                 scores[index] = score;
             }
         }
-        Ok(scored(self.provider, scores))
+        Ok(RerankResult {
+            kind: ScoreKind::Rank,
+            ..scored(self.provider, scores)
+        })
+    }
+}
+
+impl DecisionReranker {
+    fn state(&self, query: &str, shared_context: Option<&str>) -> String {
+        let query = self.model.cap(query, 2_000);
+        shared_context
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || format!("Question: {query}"),
+                |shared| format!("{}\n\nQuestion: {query}", self.model.cap(shared, 4_000)),
+            )
+    }
+
+    /// Ask whether each eligible lower-ranked memory repeats a better-ranked one.
+    /// Pairs are supplied in descending rank priority. Greedy removal keeps a
+    /// candidate when the only memory it repeats was itself removed.
+    /// # Errors
+    /// Propagates decision endpoint failures.
+    pub async fn deduplicate(
+        &self,
+        query: &str,
+        shared: Option<&str>,
+        docs: &DecisionDocuments<'_>,
+        pairs: &[(usize, usize)],
+        scores: &mut [f32],
+    ) -> Result<()> {
+        let docs = &docs.0;
+        let questions: Vec<_> = pairs
+            .iter()
+            .filter_map(|&(above, slot)| {
+                Some(DecisionQuestion {
+                    id: format!("r{above}_{slot}"),
+                    question: Question::Noul {
+                        instructions: Instructions::Parts(BTreeMap::from([
+                            ("task".into(), "Memory B is a repeat of Memory A.".into()),
+                            ("memory_a".into(), (*docs.get(above)?).into()),
+                            ("memory_b".into(), (*docs.get(slot)?).into()),
+                        ])),
+                    },
+                })
+            })
+            .collect();
+        if questions.is_empty() {
+            return Ok(());
+        }
+        let response = self
+            .model
+            .ask_all(&self.state(query, shared), &questions)
+            .await?;
+        // The pairs are in rank order: the better memory has already been judged.
+        for &(above, slot) in pairs {
+            if scores.get(above).is_some_and(|&score| score > 0.0)
+                && response
+                    .answers
+                    .get(&format!("r{above}_{slot}"))
+                    .and_then(|a| a.noul)
+                    .is_some_and(|p| p >= 0.5)
+                && let Some(score) = scores.get_mut(slot)
+            {
+                *score = 0.0;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Reranker for DecisionReranker {
+    async fn rerank(&self, query: &str, docs: &[String]) -> Result<RerankResult> {
+        self.rank(query, &self.prepare_documents(docs), None, self.prune)
+            .await
     }
 }

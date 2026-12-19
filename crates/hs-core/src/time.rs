@@ -54,16 +54,24 @@ pub fn utc_now() -> Timestamp {
 ///
 /// Returns [`Error::BadRequest`] for malformed timestamps or placeholder years.
 pub fn parse_iso(value: &str, timezone: &TimeZone) -> Result<Timestamp> {
+    parse_iso_with_date(value, timezone).map(|(timestamp, _)| timestamp)
+}
+
+/// Parse an ISO timestamp and retain the civil date written by the caller.
+/// # Errors
+/// Returns invalid timestamp errors as in [`parse_iso`].
+pub fn parse_iso_with_date(value: &str, timezone: &TimeZone) -> Result<(Timestamp, Date)> {
     let (local, offset) = parse_iso_parts(value)
         .ok_or_else(|| Error::BadRequest("expected an ISO date or datetime".into()))?;
     validate_year(local.year())?;
-    match offset {
+    let timestamp = match offset {
         Some(offset) => Offset::UTC
             .to_timestamp(local)
             .and_then(|value| value.checked_sub(offset))
             .map_err(|_| Error::BadRequest("timestamp is out of range".into())),
         None => local_to_utc(local, timezone),
-    }
+    }?;
+    Ok((timestamp, local.date()))
 }
 
 /// Normalize an ISO string or datetime to UTC, interpreting naive values in the bank timezone.
