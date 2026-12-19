@@ -3,6 +3,7 @@
 mod engine;
 pub mod prompts;
 pub mod recall;
+pub mod reflect;
 pub mod retain;
 mod trigram;
 

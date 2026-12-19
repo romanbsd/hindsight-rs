@@ -5,10 +5,13 @@ Run from any directory. The reference AST is loaded without importing model prov
 
 import argparse
 import ast
+import copy
+import json
 import re
 import subprocess
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -189,6 +192,9 @@ def render(reference):
         escape_for_prompt=utilities.definition("escape_for_prompt"),
         _current_datetime_section=lambda *_: "{current_datetime_section}",
     )
+    think = Source(engine, "search/think_utils.py", DispositionTraits=SimpleNamespace)
+    reflect.namespace.update(DispositionTraits=SimpleNamespace,
+                             build_disposition_description=think.definition("build_disposition_description"))
     for name in REFLECT_CONSTANTS:
         add("reflect", reflect, name, unescape=name == "_FINAL_SYSTEM_PROMPT_BASE")
     for name, asset, args in [
@@ -196,6 +202,97 @@ def render(reference):
         ("build_final_system_prompt", "FINAL_SYSTEM_PROMPT", ()),
     ]:
         add("reflect", reflect, name, asset=asset, text=reflect.definition(name)(*args))
+
+    # Keep the dynamic reflect prompt fragments and function schemas tied to the
+    # pinned reference. Factor the common reasoning and formatting text out of
+    # the eight retrieval-ladder variants.
+    system = reflect.definition("build_system_prompt_for_tools")
+    routing = []
+    for mask in range(8):
+        options = dict(
+            has_mental_models=bool(mask & 1),
+            include_observations=bool(mask & 2),
+            include_recall=bool(mask & 4),
+            include_expand=False,
+        )
+        prompt = system({}, **options)
+        ladder = prompt.split("## HIERARCHICAL RETRIEVAL STRATEGY\n", 1)[1]
+        retrieval, workflow = ladder.split("## Workflow\n", 1)
+        workflow = workflow.split("\n\n## Output Format:", 1)[0].splitlines()
+        routing.append({"retrieval": retrieval, "steps": [line.split(". ", 1)[1] for line in workflow]})
+    depth = {}
+    for level in ("low", "mid", "high"):
+        for next_level in (False, True):
+            prompt = system({}, include_observations=False, include_recall=next_level,
+                            include_expand=False, budget=level)
+            # A recall-only ladder still counts as a next level in the reference.
+            section = prompt.split("## RESEARCH DEPTH:", 1)[1].split("## Workflow", 1)[0]
+            depth[f"{level}:{int(next_level)}"] = "## RESEARCH DEPTH:" + section
+    output = {}
+    for document in (False, True):
+        rendered = system({}, answer_as_document=document)
+        output[str(int(document))] = "## Output Format:" + rendered.split("## Output Format:", 1)[1].split("\n\n## Memory Bank:", 1)[0]
+    schemas = Source(engine, "reflect/tools_schema.py", copy=copy,
+                     NO_IDS_IN_TEXT_RULE=reflect.definition("NO_IDS_IN_TEXT_RULE"))
+    get_tools = schemas.definition("get_reflect_tools")
+    # All functions, and the variants that omit references to recall.
+    tool_variants = {}
+    functions = []
+    function_indexes = {}
+    for recall in (False, True):
+        for document in (False, True):
+            indexes = []
+            for item in get_tools(include_recall=recall, answer_as_document=document):
+                function = item["function"]
+                # Preserve property order as well as the schema fields.
+                fingerprint = json.dumps(function, ensure_ascii=False, separators=(",", ":"))
+                if fingerprint not in function_indexes:
+                    function_indexes[fingerprint] = len(functions)
+                    functions.append(function)
+                indexes.append(function_indexes[fingerprint])
+            tool_variants[f"{int(recall)}:{int(document)}"] = indexes
+    # Directive-aware done is generated with a single placeholder; the runtime
+    # supplies the actual ordered rules without interpolating user text twice.
+    directive_done = {
+        f"{int(recall)}:{int(document)}": get_tools(
+            directive_rules=["{directive_rules}"], include_recall=recall, answer_as_document=document
+        )[-1]["function"]
+        for recall in (False, True) for document in (False, True)
+    }
+    files[Path("prompts/reflect__pipeline.json")] = json.dumps(
+        {"routing": routing, "depth": depth, "output": output, "functions": functions, "tools": tool_variants,
+         "directive_done": directive_done}, ensure_ascii=False, indent=2
+    ) + "\n"
+
+    snapshots = []
+    for mask, budget, expand, document, language, directives, mission in [
+        (4, "low", False, False, None, [], None),
+        (7, "mid", True, False, "French", [{"name": "Rule", "content": "Cite dated evidence."}], "Use {facts}."),
+        (2, "high", False, True, None, [], "Write a page."),
+        (1, "low", True, False, None, [{"name": "Rule", "content": "Be concise."}], None),
+    ]:
+        profile = {"name": "Bank", "disposition": {"skepticism": 4 if mission else 3, "literalism": 3, "empathy": 2 if mission else 3}}
+        if mission:
+            profile["mission"] = mission
+        query = "What happened?"
+        context = "Context {verbatim}."
+        snapshots.append({
+            "mask": mask, "budget": budget, "expand": expand, "document": document,
+            "language": language, "directives": directives, "profile": profile,
+            "query": query, "context": context,
+            "system": system(profile, context, directives, bool(mask & 1), bool(mask & 2), budget,
+                             document, language, include_recall=bool(mask & 4), include_expand=expand),
+            "user": reflect.definition("build_agent_user_prompt")(query, language, mission),
+            "done": reflect.definition("build_done_request_prompt")(query, 4096, language, as_document=document),
+            "final_system": reflect.definition("build_final_system_prompt")(mission, language, directives),
+            "functions": [item["function"] for item in get_tools(
+                directive_rules=[f"**{rule['name']}**: {rule['content']}" for rule in directives],
+                include_mental_models=bool(mask & 1), include_observations=bool(mask & 2),
+                include_recall=bool(mask & 4), include_expand=expand,
+                answer_as_document=document, llm_output_language=language,
+            )],
+        })
+    files[Path("prompts/reflect__golden.json")] = json.dumps(snapshots, ensure_ascii=False, indent=2) + "\n"
 
     for name in REFRESH_CONSTANTS:
         add("mental_model_refresh", reflect, name)

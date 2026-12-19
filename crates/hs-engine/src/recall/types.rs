@@ -192,6 +192,36 @@ pub struct RecallResult {
     pub attachments: Vec<Attachment>,
 }
 
+impl RecallResult {
+    /// Common owned fact projection used by recall and reflect expansion.
+    pub(crate) fn from_fact(
+        id: MemoryId,
+        fact_type: FactType,
+        chunk_id: Option<String>,
+        tags: Vec<String>,
+        fact: hs_store::recall::RecallHydratedFact,
+    ) -> Self {
+        Self {
+            id,
+            text: fact.text,
+            fact_type,
+            entities: None,
+            context: fact.context,
+            occurred_start: fact.occurred_start,
+            occurred_end: fact.occurred_end,
+            mentioned_at: fact.mentioned_at,
+            document_id: fact.document_id,
+            metadata: fact.metadata,
+            chunk_id,
+            tags,
+            source_fact_ids: None,
+            proof_count: None,
+            scores: None,
+            attachments: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct RecallScores {
     pub r#final: f64,

@@ -142,6 +142,19 @@ pub struct RecallHydratedUnit {
 pub enum ChunkFetch {
     Inline,
     Batched,
+    /// Reflect consumes text but does not present chunk attachment metadata.
+    InlineText,
+    BatchedText,
+}
+
+impl ChunkFetch {
+    fn batched(self) -> bool {
+        matches!(self, Self::Batched | Self::BatchedText)
+    }
+
+    fn attachments(self) -> bool {
+        matches!(self, Self::Inline | Self::Batched)
+    }
 }
 
 /// Ordered provenance IDs and whether a resolvable source was excluded by the budget.
@@ -202,6 +215,7 @@ pub struct ResponseHydration<'a> {
 enum HydrationMode {
     Legacy,
     Response,
+    ResponseText,
     ResponseBudgeted,
 }
 
@@ -297,7 +311,7 @@ impl PgStore {
         }
         let mut conn = self.acquire().await?;
         let snapshot = matches!(&request.source_fetch, SourceFetch::SelectPayloads(_))
-            || (request.chunk_fetch == ChunkFetch::Batched && request.include.chunks.is_some());
+            || (request.chunk_fetch.batched() && request.include.chunks.is_some());
         if snapshot {
             let mut tx = conn
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -327,10 +341,12 @@ async fn hydrate_response_rows(
         shared_relations,
         source_fetch,
     } = request;
-    let batched = chunk_fetch == ChunkFetch::Batched && include.chunks.is_some();
+    let batched = chunk_fetch.batched() && include.chunks.is_some();
     let select_payloads = matches!(&source_fetch, SourceFetch::SelectPayloads(_));
     let mode = if batched {
         HydrationMode::ResponseBudgeted
+    } else if !chunk_fetch.attachments() {
+        HydrationMode::ResponseText
     } else {
         HydrationMode::Response
     };
@@ -358,7 +374,9 @@ async fn hydrate_response_rows(
             if batch.is_empty() {
                 break;
             }
-            for chunk in fetch_chunk_batch(conn, s, bank, &batch, tags).await? {
+            for chunk in
+                fetch_chunk_batch(conn, s, bank, &batch, tags, chunk_fetch.attachments()).await?
+            {
                 if !consume(chunk) {
                     break 'pages;
                 }
@@ -665,7 +683,7 @@ fn decode_recall_response(row: &PgRow) -> Result<RecallHydratedUnit> {
     })
 }
 
-fn decode_recall_fact(row: &PgRow, text: String) -> Result<RecallHydratedFact> {
+pub(crate) fn decode_recall_fact(row: &PgRow, text: String) -> Result<RecallHydratedFact> {
     use crate::types::{json, optional_moment};
     Ok(RecallHydratedFact {
         text,
@@ -688,13 +706,10 @@ fn push_recall_relations<'a>(
     if include.entities {
         let relations = s.qualify("unit_entities");
         let entities = s.qualify("entities");
-        let fields = if matches!(
-            mode,
-            HydrationMode::Response | HydrationMode::ResponseBudgeted
-        ) {
-            "'id',e.id,'canonical_name',e.canonical_name"
-        } else {
+        let fields = if mode == HydrationMode::Legacy {
             "'id',e.id,'canonical_name',e.canonical_name,'entity_kind',e.entity_kind,'metadata',e.metadata"
+        } else {
+            "'id',e.id,'canonical_name',e.canonical_name"
         };
         sql.push(format_args!(
                 ", CASE WHEN r.result THEN (SELECT jsonb_agg(jsonb_build_object({fields}) ORDER BY e.id)
@@ -725,7 +740,7 @@ fn push_chunk_relation<'a>(
     {
         sql.push(", CASE WHEN r.chunk AND m.chunk_id IS NOT NULL AND ");
         sql.push("row_number() OVER (PARTITION BY m.chunk_id ORDER BY r.chunk DESC,m.id)=1 THEN (SELECT ");
-        push_chunk_projection(sql, s, "");
+        push_chunk_projection(sql, s, "", mode != HydrationMode::ResponseText);
         sql.push(" WHERE c.chunk_id=m.chunk_id AND c.bank_id=m.bank_id");
         tags.push_sql(sql, "d.tags")?;
         sql.push(") END AS chunk");
@@ -829,17 +844,26 @@ fn push_fact_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) {
     sql.push(") END AS attachments");
 }
 
-fn push_chunk_projection(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>, alias: &str) {
+fn push_chunk_projection(
+    sql: &mut QueryBuilder<'_, Postgres>,
+    s: &Schema<'_>,
+    alias: &str,
+    attachments: bool,
+) {
     sql.push(
         "jsonb_build_object('chunk_id',c.chunk_id,'document_id',c.document_id,
         'chunk_index',c.chunk_index,'chunk_text',c.chunk_text,'attachments',",
     );
-    push_chunk_attachments(sql, s);
+    push_chunk_attachments(sql, s, attachments);
     sql.push(")").push(alias);
     push_chunk_join(sql, s);
 }
 
-fn push_chunk_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) {
+fn push_chunk_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>, include: bool) {
+    if !include {
+        sql.push("'[]'::jsonb");
+        return;
+    }
     let attachments = s.qualify("attachments");
     sql.push(format_args!(
         "coalesce((SELECT jsonb_agg({ATTACHMENT_JSON}
@@ -892,9 +916,10 @@ async fn fetch_chunk_batch(
     bank: &str,
     ids: &[&str],
     tags: &TagFilter,
+    attachments: bool,
 ) -> Result<Vec<HydratedChunk>> {
     let mut sql = QueryBuilder::new("SELECT c.chunk_id,c.document_id,c.chunk_index,c.chunk_text,");
-    push_chunk_attachments(&mut sql, s);
+    push_chunk_attachments(&mut sql, s, attachments);
     sql.push(" AS attachments");
     push_chunk_join(&mut sql, s);
     push_chunk_batch_filter(&mut sql, bank, ids, tags)?;
@@ -950,12 +975,12 @@ mod tests {
             async move {
                 let mut conn = store.acquire().await.unwrap();
                 if typed {
-                    fetch_chunk_batch(&mut conn, schema, "bank", chunk_ids, filter)
+                    fetch_chunk_batch(&mut conn, schema, "bank", chunk_ids, filter, true)
                         .await
                         .unwrap()
                 } else {
                     let mut sql = QueryBuilder::new("SELECT ");
-                    push_chunk_projection(&mut sql, schema, " AS chunk");
+                    push_chunk_projection(&mut sql, schema, " AS chunk", true);
                     push_chunk_batch_filter(&mut sql, "bank", chunk_ids, filter).unwrap();
                     sql.build()
                         .fetch_all(&mut *conn)
@@ -970,6 +995,7 @@ mod tests {
         let expected = run(false).await;
         assert_eq!(expected.len(), usize::try_from(count + 1).unwrap());
         assert_eq!(expected, run(true).await);
+        compare_text_only_chunks(&store, &schema, &targets, &filter).await;
         if count >= 50 {
             let mut samples = [Vec::new(), Vec::new()];
             for trial in 0..20 {
@@ -996,6 +1022,77 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
+    }
+
+    async fn compare_text_only_chunks(
+        store: &PgStore,
+        schema: &Schema<'_>,
+        targets: &[HydrationTarget],
+        filter: &TagFilter,
+    ) {
+        let include = HydrateOptions {
+            entities: true,
+            chunks: Some(filter.clone()),
+            source_facts: false,
+            attachments: true,
+        };
+        let recall_filter = RecallFilter::default();
+        let projection = |chunk_fetch| {
+            let (store, schema, targets, include, recall_filter) =
+                (store, schema, targets, &include, &recall_filter);
+            async move {
+                let mut chunks = Vec::new();
+                let result = store
+                    .hydrate_response(
+                        schema,
+                        "bank",
+                        ResponseHydration {
+                            targets,
+                            include,
+                            filter: recall_filter,
+                            chunk_fetch,
+                            shared_relations: false,
+                            source_fetch: SourceFetch::All,
+                        },
+                        |chunk| {
+                            chunks.push(chunk);
+                            true
+                        },
+                    )
+                    .await
+                    .unwrap();
+                (result.units, chunks)
+            }
+        };
+        for (full, text) in [
+            (ChunkFetch::Inline, ChunkFetch::InlineText),
+            (ChunkFetch::Batched, ChunkFetch::BatchedText),
+        ] {
+            let (full_units, mut full_chunks) = projection(full).await;
+            let (text_units, text_chunks) = projection(text).await;
+            assert!(
+                full_chunks
+                    .iter()
+                    .any(|chunk| !chunk.attachments.is_empty())
+            );
+            for chunk in &mut full_chunks {
+                chunk.attachments.clear();
+            }
+            assert_eq!(full_chunks, text_chunks);
+            assert!(full_units.values().any(|unit| !unit.attachments.is_empty()));
+            for (id, unit) in full_units {
+                assert_eq!(unit.attachments, text_units[&id].attachments);
+                assert!(
+                    unit.entities
+                        .iter()
+                        .map(|e| (e.id, &e.canonical_name))
+                        .eq(text_units[&id]
+                            .entities
+                            .iter()
+                            .map(|e| (e.id, &e.canonical_name)))
+                );
+            }
+        }
     }
 
     async fn compare_rank_stream(

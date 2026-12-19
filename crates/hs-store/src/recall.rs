@@ -969,7 +969,7 @@ fn validate_similarity(value: f64) -> Result<()> {
     Ok(())
 }
 
-fn validate_embedding(embedding: &[f32]) -> Result<()> {
+pub(crate) fn validate_embedding(embedding: &[f32]) -> Result<()> {
     if embedding.is_empty() || embedding.iter().any(|value| !value.is_finite()) {
         return Err(Error::BadRequest("Invalid query embedding".into()));
     }

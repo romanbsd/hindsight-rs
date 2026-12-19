@@ -73,11 +73,37 @@ impl Encoding {
         }
         let tokenizer = self.tokenizer();
         if text.len() >= MIN_PREFIX_PROBE_BYTES
-            && let Some(prefix) = truncate_at_cut(tokenizer, text, max_tokens)
+            && let Some(prefix) = truncate_at_cut(tokenizer, text, max_tokens, true)
         {
             return prefix;
         }
         truncate_encoded(tokenizer, text, max_tokens, &tokenizer.encode(text))
+    }
+
+    /// Whether an incomplete source can begin token-safe progressive probing.
+    /// A longer probe may still fail to cover the budget.
+    #[must_use]
+    pub fn can_extend_prefix(self, prefix: &str, max_tokens: usize) -> bool {
+        let probe = max_tokens.saturating_mul(4).max(256);
+        probe.saturating_add(MAX_CUT_LOOKAHEAD_BYTES) < prefix.len()
+            && probe_cut(self.tokenizer(), prefix, probe).is_some()
+    }
+
+    /// Truncate an incomplete text prefix only if it proves coverage of the
+    /// entire token budget at a tokenizer-safe cut with full look-ahead.
+    /// `None` requires the caller to fetch the complete original text.
+    /// # Panics
+    /// Panics if the built-in tokenizer cannot decode tokens it just encoded.
+    #[must_use]
+    pub fn truncate_prefix_and_count(
+        self,
+        prefix: &str,
+        max_tokens: usize,
+    ) -> Option<(&str, usize)> {
+        if max_tokens == 0 {
+            return Some(("", 0));
+        }
+        truncate_at_cut(self.tokenizer(), prefix, max_tokens, false)
     }
 }
 
@@ -85,10 +111,13 @@ fn truncate_at_cut<'a>(
     tokenizer: &CoreBpe,
     text: &'a str,
     max_tokens: usize,
+    complete: bool,
 ) -> Option<(&'a str, usize)> {
     let mut probe = max_tokens.saturating_mul(4).max(256);
     let mut tokens = Vec::new();
-    while probe < text.len() {
+    while probe < text.len()
+        && (complete || probe.saturating_add(MAX_CUT_LOOKAHEAD_BYTES) < text.len())
+    {
         // A cut in this prefix is also a cut of the entire text. Bound the
         // search so a long unbroken input can fall back to a single encoding.
         let cut = probe_cut(tokenizer, text, probe)?;
@@ -98,7 +127,11 @@ fn truncate_at_cut<'a>(
         if tokens.len() >= max_tokens {
             return Some(truncate_encoded(tokenizer, prefix, max_tokens, &tokens));
         }
-        probe = cut.saturating_mul(2);
+        let next = cut.saturating_mul(2);
+        if next <= probe {
+            return None;
+        }
+        probe = next;
     }
     None
 }
@@ -166,6 +199,26 @@ fn encoding() -> Encoding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_prefix_proves_exact_truncation_for_smaller_budgets() {
+        for encoding in [Encoding::O200kBase, Encoding::Cl100kBase] {
+            let full = "Multilingual evidence 中華 ภาษาไทย 👩🏽‍💻 about the compiler. ".repeat(1000);
+            let prefix = &full[..full.floor_char_boundary(4096)];
+            for budget in [0, 1, 10, 55, 200] {
+                assert_eq!(
+                    encoding.truncate_prefix_and_count(prefix, budget),
+                    Some(encoding.truncate_and_count(&full, budget))
+                );
+            }
+            assert_eq!(encoding.truncate_prefix_and_count("short", 200), None);
+            assert_eq!(
+                encoding.truncate_prefix_and_count(&" ".repeat(4096), 200),
+                None
+            );
+            assert_eq!(encoding.truncate_prefix_and_count("", 0), Some(("", 0)));
+        }
+    }
 
     #[test]
     fn long_text_truncation_matches_full_encoding() {

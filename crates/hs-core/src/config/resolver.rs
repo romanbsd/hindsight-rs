@@ -65,6 +65,49 @@ pub struct BankProfile {
     pub mission: Option<String>,
 }
 
+impl BankProfile {
+    /// Project the legacy bank fields without resolving overrides.
+    #[must_use]
+    pub fn from_bank(bank: &Bank) -> Self {
+        Self {
+            bank_id: bank.bank_id.clone(),
+            name: bank.name.clone(),
+            disposition: bank.disposition,
+            mission: bank.mission.clone(),
+        }
+    }
+
+    /// Apply a previously resolved configuration to an existing bank profile.
+    #[must_use]
+    pub fn from_config(bank: &Bank, config: &HindsightConfig) -> Self {
+        Self::from_bank(bank).apply_config(config)
+    }
+
+    /// Overlay the already resolved configuration on a narrow profile.
+    #[must_use]
+    pub fn apply_config(mut self, config: &HindsightConfig) -> Self {
+        let trait_value = |value: Option<i64>, fallback| {
+            value
+                .filter(|value| (1..=5).contains(value))
+                .and_then(|value| u8::try_from(value).ok())
+                .unwrap_or(fallback)
+        };
+        self.disposition = Disposition {
+            skepticism: trait_value(config.disposition_skepticism, self.disposition.skepticism),
+            literalism: trait_value(config.disposition_literalism, self.disposition.literalism),
+            empathy: trait_value(config.disposition_empathy, self.disposition.empathy),
+        };
+        if let Some(mission) = config
+            .reflect_mission
+            .as_ref()
+            .filter(|mission| !mission.is_empty())
+        {
+            self.mission = Some(mission.clone());
+        }
+        self
+    }
+}
+
 type CacheKey = (String, BankId);
 type BankCache = Cache<CacheKey, Arc<OnceCell<Option<CachedBank>>>>;
 
@@ -303,27 +346,7 @@ impl ConfigResolver {
     /// Propagates configuration and storage errors.
     pub async fn get_bank_profile(&self, bank: &Bank, ctx: &RequestContext) -> Result<BankProfile> {
         let config = self.resolve(&bank.bank_id, ctx).await?;
-        let trait_value = |value: Option<i64>, fallback| {
-            value
-                .filter(|value| (1..=5).contains(value))
-                .and_then(|value| u8::try_from(value).ok())
-                .unwrap_or(fallback)
-        };
-        Ok(BankProfile {
-            bank_id: bank.bank_id.clone(),
-            name: bank.name.clone(),
-            disposition: Disposition {
-                skepticism: trait_value(config.disposition_skepticism, bank.disposition.skepticism),
-                literalism: trait_value(config.disposition_literalism, bank.disposition.literalism),
-                empathy: trait_value(config.disposition_empathy, bank.disposition.empathy),
-            },
-            mission: config
-                .reflect_mission
-                .as_ref()
-                .filter(|mission| !mission.is_empty())
-                .cloned()
-                .or_else(|| bank.mission.clone()),
-        })
+        Ok(BankProfile::from_config(bank, &config))
     }
 
     async fn load_overrides(

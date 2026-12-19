@@ -214,6 +214,7 @@ config_fields! {
         retain_store_max_concurrent: i64 = 16, "RETAIN_STORE_MAX_CONCURRENT", "Retain store max concurrent.";
         retain_wall_timeout: i64 = 3600, "RETAIN_WALL_TIMEOUT", "Wall-clock ceiling in seconds for one retain task in the worker.";
         consolidation_wall_timeout: i64 = 7200, "CONSOLIDATION_WALL_TIMEOUT", "Ceiling in seconds on how long one consolidation task in the worker may run without making progress.";
+        reflect_wall_timeout: i64 = 300, "REFLECT_WALL_TIMEOUT", "Wall-clock ceiling in seconds for a reflect operation.";
         reflect_max_iterations: i64 = 10, "REFLECT_MAX_ITERATIONS", "Max tool call iterations before forcing a response.";
         reflect_max_context_tokens: i64 = 100_000, "REFLECT_MAX_CONTEXT_TOKENS", "Max accumulated context tokens in the reflect loop before forcing final synthesis.";
         reflect_max_completion_tokens: Option<i64> = None, "REFLECT_MAX_COMPLETION_TOKENS", "Transport-level output cap (`max_completion_tokens`) for reflect's final synthesis call.";

@@ -11,6 +11,7 @@ mod operations;
 mod pages;
 mod pool;
 pub mod recall;
+mod reflect;
 mod retain;
 mod schema;
 pub mod tags;
@@ -27,9 +28,16 @@ pub use entities::{Cooccurrence, EntityCandidate, EntityGraph, NewEntity, Retain
 pub use migrations::run_migrations;
 pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
 pub use operations::{NewOperation, OperationOutcome};
-pub use pages::{KnowledgePage, KnowledgePageKind};
+pub use pages::{
+    KnowledgePage, KnowledgePageKind, ReflectPage, ReflectPageQuery, ReflectPageRead,
+    ReflectToolState,
+};
 pub use pgvector::{HalfVector, Vector};
 pub use pool::{PgStore, PgTx};
+pub use reflect::{
+    PackedChunk, PackedDocument, ReflectExpansion, ReflectExpansions, ReflectMemory,
+    ReflectSourceBudget,
+};
 pub use retain::{
     RetainAnnCheckpoint, RetainCompleted, RetainMetadata, RetainNeighbor, RetainPartCheckpoint,
     RetainProbe, RetainedChunkUnits, RetainedUnit,

@@ -184,6 +184,17 @@ With `response_schema`, reflect finishes the text answer and then runs
 produces both. Measure quality on the structured-output stories; keep the two-step path as
 fallback when the provider rejects the combined schema.
 
+First Doc 07 pass: compared local `qwen4:35b-a3b-dflash2-nvfp4` at deterministic
+settings on city/confidence, completed-task list, nested release and missing-budget
+schemas. All combined replies were parseable, but only one of four prose answers
+was identical to the answering-only turn; the task-list item casing also differed
+between extraction paths. Combined calls took 69.5, 25.8, 45.1 and 45.6 seconds,
+versus 59.6, 103.6, 103.6 and 89.2 seconds for the corresponding two-call runs
+(local model timings include warm-up and variability). The combined schema is
+not adopted, because the structured-output system contract keeps the answering
+turn independent of the response schema.
+
+
 ## 3b. Pass 3 findings
 
 ### A13. Two entity-resolution strategies, one of them O(bank)

@@ -1,6 +1,7 @@
 //! Shared configuration, domain types, and utilities for Hindsight.
 
 pub mod config;
+pub mod cpu;
 pub mod error;
 pub mod prompt;
 pub mod time;

@@ -221,6 +221,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RETAIN_STORE_MAX_CONCURRENT` | `retain_store_max_concurrent` | `i64` | `16` | Retain store max concurrent. |
 | `HINDSIGHT_API_RETAIN_WALL_TIMEOUT` | `retain_wall_timeout` | `i64` | `3600` | Wall-clock ceiling in seconds for one retain task in the worker. |
 | `HINDSIGHT_API_CONSOLIDATION_WALL_TIMEOUT` | `consolidation_wall_timeout` | `i64` | `7200` | Ceiling in seconds on how long one consolidation task in the worker may run without making progress. |
+| `HINDSIGHT_API_REFLECT_WALL_TIMEOUT` | `reflect_wall_timeout` | `i64` | `300` | Wall-clock ceiling in seconds for a reflect operation. |
 | `HINDSIGHT_API_REFLECT_MAX_ITERATIONS` | `reflect_max_iterations` | `i64` | `10` | Max tool call iterations before forcing a response. |
 | `HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS` | `reflect_max_context_tokens` | `i64` | `100000` | Max accumulated context tokens in the reflect loop before forcing final synthesis. |
 | `HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS` | `reflect_max_completion_tokens` | `Option<i64>` | Unset | Transport-level output cap (`max_completion_tokens`) for reflect's final synthesis call. |

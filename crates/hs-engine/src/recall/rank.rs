@@ -13,7 +13,6 @@ use tokio::sync::Semaphore;
 use super::{RecallScores, TemporalWindow};
 
 const ARMS: [&str; 4] = ["semantic", "bm25", "graph", "temporal"];
-const BLOCKING_PACK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct Fused {
@@ -388,22 +387,15 @@ pub(super) async fn pack_owned(
         .iter()
         .map(|item| item.unit.text.len())
         .fold(0_usize, usize::saturating_add);
-    if budget == 0 || bytes <= BLOCKING_PACK_BYTES {
+    if budget == 0 || bytes <= crate::engine::CPU_WORK_BYTES {
         let packed = pack(&items, encoding, budget);
         return Ok((items, packed));
     }
-    let permit = slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| hs_core::Error::Cancelled)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    crate::engine::bounded_cpu(slots, move || {
         let packed = pack(&items, encoding, budget);
         (items, packed)
     })
     .await
-    .map_err(|error| anyhow::Error::from(error).into())
 }
 
 pub(super) enum RankingOutput {

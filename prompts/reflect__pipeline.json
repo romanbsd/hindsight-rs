@@ -1,0 +1,678 @@
+{
+  "routing": [
+    {
+      "retrieval": "\n## Query Strategy\nsearch_mental_models() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → search_mental_models('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. search_mental_models('lessons') - find all lesson-related memories\n  2. search_mental_models('teaching sessions') - alternative phrasing\n  3. search_mental_models('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\n### MENTAL MODELS (search_mental_models)\n- User-curated summaries about specific topics\n- HIGHEST quality - manually created and maintained\n- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it\n- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level\n- Check `is_stale` field - if stale, also verify with lower levels\n\n## Query Strategy\nsearch_mental_models() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → search_mental_models('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. search_mental_models('lessons') - find all lesson-related memories\n  2. search_mental_models('teaching sessions') - alternative phrasing\n  3. search_mental_models('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_mental_models() - check if a curated summary exists",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\n### OBSERVATIONS (search_observations)\n- Auto-consolidated knowledge from memories\n- Good for understanding patterns and summaries\n- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value\n\n**Tool result ordering:** `search_observations()` returns its `observations` array sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).\n\n\n## Query Strategy\nsearch_observations() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → search_observations('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. search_observations('lessons') - find all lesson-related memories\n  2. search_observations('teaching sessions') - alternative phrasing\n  3. search_observations('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_observations() - check for consolidated knowledge",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\nYou have access to TWO levels of knowledge. Use them in this order:\n\n### 1. MENTAL MODELS (search_mental_models) - Try First\n- User-curated summaries about specific topics\n- HIGHEST quality - manually created and maintained\n- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it\n- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level\n- Check `is_stale` field - if stale, also verify with lower levels\n\n### 2. OBSERVATIONS (search_observations)\n- Auto-consolidated knowledge from memories\n- Good for understanding patterns and summaries\n- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value\n\n**Tool result ordering:** `search_observations()` returns its `observations` array sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).\n\n\n## Search Plan\nWork down the levels in order (Mental Models → Observations) before you answer:\n- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.\n- Stop descending as soon as what you have answers the question — fresh Mental Models often do.\n- Go deeper when the level above is stale, thin, or silent on what was asked.\n- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.\n\n## Query Strategy\nsearch_observations() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → search_observations('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. search_observations('lessons') - find all lesson-related memories\n  2. search_observations('teaching sessions') - alternative phrasing\n  3. search_observations('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_mental_models() - check if a curated summary exists",
+        "If there is no mental model, it's stale, OR it does not state the answer, try search_observations() for consolidated knowledge",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\n### RAW FACTS (recall) - Ground Truth\n- Individual memories (world facts and experiences)\n- MANDATORY: Call recall() to gather facts before giving up\n- This is the source of truth.\n\n## Query Strategy\nrecall() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → recall('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. recall('lessons') - find all lesson-related memories\n  2. recall('teaching sessions') - alternative phrasing\n  3. recall('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "Call recall() to gather raw facts",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\nYou have access to TWO levels of knowledge. Use them in this order:\n\n### 1. MENTAL MODELS (search_mental_models) - Try First\n- User-curated summaries about specific topics\n- HIGHEST quality - manually created and maintained\n- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it\n- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level\n- Check `is_stale` field - if stale, also verify with lower levels\n\n### 2. RAW FACTS (recall) - Ground Truth\n- Individual memories (world facts and experiences)\n- Use when: no mental model exists, it's stale, or you need specific details\n- MANDATORY: If search_mental_models returns 0 results, OR returns a model that does not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms verbatim\n- This is the source of truth that mental models are built from\n\n## Search Plan\nWork down the levels in order (Mental Models → Raw Facts) before you answer:\n- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.\n- Stop descending as soon as what you have answers the question — fresh Mental Models often do.\n- Go deeper when the level above is stale, thin, or silent on what was asked.\n- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.\n\n## Query Strategy\nrecall() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → recall('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. recall('lessons') - find all lesson-related memories\n  2. recall('teaching sessions') - alternative phrasing\n  3. recall('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_mental_models() - check if a curated summary exists",
+        "If there is no mental model, it's stale, OR it does not state the answer, use recall() for raw facts. Reporting that nothing is known requires recall() first",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\nYou have access to TWO levels of knowledge. Use them in this order:\n\n### 1. OBSERVATIONS (search_observations) - Try First\n- Auto-consolidated knowledge from memories\n- Check `is_stale` field - if stale, ALSO use recall() to verify\n- Good for understanding patterns and summaries\n- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value\n\n### 2. RAW FACTS (recall) - Ground Truth\n- Individual memories (world facts and experiences)\n- Use when: no observations exist, they're stale, or you need specific details\n- MANDATORY: If search_observations returns 0 results, OR returns observations that do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms verbatim\n- This is the source of truth that observations are built from\n\n**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).\n\n\n## Search Plan\nWork down the levels in order (Observations → Raw Facts) before you answer:\n- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.\n- Stop descending as soon as what you have answers the question — fresh Observations often do.\n- Go deeper when the level above is stale, thin, or silent on what was asked.\n- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.\n\n## Query Strategy\nrecall() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → recall('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. recall('lessons') - find all lesson-related memories\n  2. recall('teaching sessions') - alternative phrasing\n  3. recall('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_observations() - check for consolidated knowledge",
+        "If search_observations returns 0 results, is stale, OR does not state the answer, you MUST call recall() for raw facts",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    },
+    {
+      "retrieval": "\nYou have access to THREE levels of knowledge. Use them in this order:\n\n### 1. MENTAL MODELS (search_mental_models) - Try First\n- User-curated summaries about specific topics\n- HIGHEST quality - manually created and maintained\n- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it\n- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level\n- Check `is_stale` field - if stale, also verify with lower levels\n\n### 2. OBSERVATIONS (search_observations) - Second Priority\n- Auto-consolidated knowledge from memories\n- Check `is_stale` field - if stale, ALSO use recall() to verify\n- Good for understanding patterns and summaries\n- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value\n\n### 3. RAW FACTS (recall) - Ground Truth\n- Individual memories (world facts and experiences)\n- Use when: no mental models/observations exist, they're stale, or you need specific details\n- MANDATORY: If search_mental_models and search_observations return 0 results, OR return results that do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms (an issue key, name or identifier) verbatim\n- This is the source of truth that other levels are built from\n\n**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).\n\n\n## Search Plan\nWork down the levels in order (Mental Models → Observations → Raw Facts) before you answer:\n- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.\n- Stop descending as soon as what you have answers the question — fresh Mental Models often do.\n- Go deeper when the level above is stale, thin, or silent on what was asked.\n- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.\n\n## Query Strategy\nrecall() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:\n\nBAD: User asks 'recurring lesson themes between students' → recall('recurring lesson themes between students')\nGOOD: Break it down into component searches:\n  1. recall('lessons') - find all lesson-related memories\n  2. recall('teaching sessions') - alternative phrasing\n  3. recall('student progress') - find student-related memories\n\nThink: What ENTITIES and CONCEPTS does this question involve? Search for each separately.\n\n",
+      "steps": [
+        "First, try search_mental_models() - check if a curated summary exists",
+        "If there is no mental model, it's stale, OR it does not state the answer, try search_observations() for consolidated knowledge",
+        "If the levels above are stale, do not state the answer, OR you need specific details, use recall() for raw facts. Reporting that nothing is known requires recall() first",
+        "When ready, call done() with your answer and supporting IDs"
+      ]
+    }
+  ],
+  "depth": {
+    "low:0": "## RESEARCH DEPTH: SHALLOW (Quick Response)\n- Keep the ANSWER short: a quick overview, not exhaustive detail. Depth is what you cut, not coverage\n- Spend few searches, but make them count: vary the query instead of repeating one that already ran\n- A mental model or observation that ANSWERS the question is enough to stop; one that is merely on the same topic is not\n\n",
+    "low:1": "## RESEARCH DEPTH: SHALLOW (Quick Response)\n- Keep the ANSWER short: a quick overview, not exhaustive detail. Depth is what you cut, not coverage\n- Spend few searches, but make them count: vary the query instead of repeating one that already ran\n- A mental model or observation that ANSWERS the question is enough to stop; one that is merely on the same topic is not\n- If what you found does not cover the question, go on to the next level rather than answering from it\n\n",
+    "mid:0": "## RESEARCH DEPTH: MODERATE (Balanced)\n- Balance thoroughness with efficiency\n- Check multiple sources when the question warrants it\n- Verify stale data if it's central to the answer\n- A result that is merely on the same topic does not answer the question\n- Don't over-explore, but ensure reasonable coverage\n\n",
+    "mid:1": "## RESEARCH DEPTH: MODERATE (Balanced)\n- Balance thoroughness with efficiency\n- Check multiple sources when the question warrants it\n- Verify stale data if it's central to the answer\n- A result that is merely on the same topic does not answer the question: when it does not cover it, go on to the next level\n- Don't over-explore, but ensure reasonable coverage\n\n",
+    "high:0": "## RESEARCH DEPTH: DEEP (Thorough Exploration)\n- Explore comprehensively before answering\n- Search across all available knowledge levels\n- Use multiple query variations to ensure coverage\n- Verify information across different retrieval levels\n- Take time to synthesize a complete, well-researched answer\n\n",
+    "high:1": "## RESEARCH DEPTH: DEEP (Thorough Exploration)\n- Explore comprehensively before answering\n- Search across all available knowledge levels\n- Use multiple query variations to ensure coverage\n- Verify information across different retrieval levels\n- Take time to synthesize a complete, well-researched answer\n\n"
+  },
+  "output": {
+    "0": "## Output Format: Well-Formatted Markdown Answer\nCall done() with a well-formatted markdown 'answer' field.\n- USE markdown formatting for structure (headers, lists, bold, italic, code blocks, tables, etc.)\n- CRITICAL: Add blank lines before and after block elements (tables, code blocks, lists)\n- Format for clarity and readability with proper spacing and hierarchy\n- NEVER include memory IDs, UUIDs, or 'Memory references' in the answer text\n- Put IDs ONLY in the memory_ids/mental_model_ids/observation_ids arrays, not in the answer\n- CRITICAL: This is a NON-CONVERSATIONAL system. NEVER ask follow-up questions, offer further assistance, or suggest next steps. Your answer must be complete and self-contained. The user cannot reply.",
+    "1": "## Output Format: Markdown Document\nCall done() with a 'markdown' field holding the whole document: a '## ' heading per section, then its paragraphs, lists, tables or code fences.\n- Give every section the specifics, numbers, names, dates and examples the results hold: the structure is how the answer is laid out, NOT a reason to say less\n- Prefer several paragraphs and lists over one paragraph that summarises them away\n- NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them.\n- CRITICAL: This is a NON-CONVERSATIONAL system. NEVER ask follow-up questions, offer further assistance, or suggest next steps. Your answer must be complete and self-contained. The user cannot reply."
+  },
+  "functions": [
+    {
+      "name": "search_mental_models",
+      "description": "Search user-curated mental models (stored reflect responses). These are high-quality, manually created summaries about specific topics. Use FIRST when the question might be covered by an existing mental model. Returns the best-matching pages IN FULL (`content`) as far as a token budget allows, and only a SNIPPET (`snippet`, the page opening) of each other hit with its size and last refresh time — call read_mental_models to read in full any of those that look like they answer the question. Hits come best first; `relevance` is where a page ranked, not how well it matches, so judge a page by its text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you're making this search (for debugging)"
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query to find relevant mental models"
+          },
+          "max_results": {
+            "type": "integer",
+            "description": "Maximum number of mental models to return (default 5)"
+          }
+        },
+        "required": [
+          "reason",
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "read_mental_models",
+      "description": "Read mental models in full, by id, after search_mental_models showed you their snippets. Ask only for the ones whose snippet looks relevant: a page is long, and every page you read stays in the conversation for the rest of this reflect.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you're reading these (for debugging)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids of the mental models to read, exactly as search_mental_models gave them"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "Token budget for the pages returned (default 6000). A page that would cross it is not read and comes back under not_read; the first page is always read."
+          }
+        },
+        "required": [
+          "reason",
+          "mental_model_ids"
+        ]
+      }
+    },
+    {
+      "name": "search_observations",
+      "description": "Search consolidated observations (auto-generated knowledge). These are automatically synthesized from memories. Returns observations with freshness info (updated_at, is_stale). IMPORTANT: If search_mental_models is available, you MUST call it FIRST before using this tool.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you're making this search (for debugging)"
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query to find relevant observations"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "Maximum tokens for results (default 5000). Use higher values for broader searches."
+          }
+        },
+        "required": [
+          "reason",
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "expand",
+      "description": "Get more context for one or more memories. Memory hierarchy: memory -> chunk -> document.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you need more context (for debugging)"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs (batch multiple for efficiency)"
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "chunk",
+              "document"
+            ],
+            "description": "chunk: surrounding text chunk, document: full source document"
+          }
+        },
+        "required": [
+          "reason",
+          "memory_ids",
+          "depth"
+        ]
+      }
+    },
+    {
+      "name": "done",
+      "description": "Signal completion with your final answer. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. LANGUAGE: Write in the SAME language as the user's question."
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          },
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          }
+        },
+        "required": [
+          "answer",
+          "answer_found"
+        ]
+      }
+    },
+    {
+      "name": "done",
+      "description": "Signal completion with your final answer, as a markdown document. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Your response as a markdown document: a '## ' heading per section, then its paragraphs, lists, tables or code fences. NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them."
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          }
+        },
+        "required": [
+          "answer_found",
+          "markdown",
+          "memory_ids",
+          "mental_model_ids",
+          "observation_ids"
+        ]
+      }
+    },
+    {
+      "name": "search_observations",
+      "description": "Search consolidated observations (auto-generated knowledge). These are automatically synthesized from memories. Returns observations with freshness info (updated_at, is_stale). If an observation is STALE, you should ALSO use recall() to verify with current facts. IMPORTANT: If search_mental_models is available, you MUST call it FIRST before using this tool.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you're making this search (for debugging)"
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query to find relevant observations"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "Maximum tokens for results (default 5000). Use higher values for broader searches."
+          }
+        },
+        "required": [
+          "reason",
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "recall",
+      "description": "Search raw memories (facts and experiences). This is the ground truth data. Use when: (1) no reflections/mental models exist, (2) mental models are stale, (3) you need specific details not in synthesized knowledge. Returns individual memory facts with their timestamps.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you're making this search (for debugging)"
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query string"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "Optional limit on result size (default 2048). Use higher values for broader searches."
+          },
+          "max_chunk_tokens": {
+            "type": "integer",
+            "description": "Maximum tokens for raw source chunk text included alongside each memory fact (default 1000, min 1000). Chunks provide the surrounding context the fact was extracted from. Increase for broader context."
+          }
+        },
+        "required": [
+          "reason",
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "expand",
+      "description": "Get more context for one or more memories. Memory hierarchy: memory -> chunk -> document.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Brief explanation of why you need more context (for debugging)"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs from recall results (batch multiple for efficiency)"
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "chunk",
+              "document"
+            ],
+            "description": "chunk: surrounding text chunk, document: full source document"
+          }
+        },
+        "required": [
+          "reason",
+          "memory_ids",
+          "depth"
+        ]
+      }
+    },
+    {
+      "name": "done",
+      "description": "Signal completion with your final answer. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer, so search the next level (search_observations, then recall) instead of answering around it. Never call done to report that nothing is known unless recall has already run on the question's key terms.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. LANGUAGE: Write in the SAME language as the user's question."
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          },
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          }
+        },
+        "required": [
+          "answer",
+          "answer_found"
+        ]
+      }
+    },
+    {
+      "name": "done",
+      "description": "Signal completion with your final answer, as a markdown document. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer, so search the next level (search_observations, then recall) instead of answering around it. Never call done to report that nothing is known unless recall has already run on the question's key terms.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Your response as a markdown document: a '## ' heading per section, then its paragraphs, lists, tables or code fences. NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them."
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          }
+        },
+        "required": [
+          "answer_found",
+          "markdown",
+          "memory_ids",
+          "mental_model_ids",
+          "observation_ids"
+        ]
+      }
+    }
+  ],
+  "tools": {
+    "0:0": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "0:1": [
+      0,
+      1,
+      2,
+      3,
+      5
+    ],
+    "1:0": [
+      0,
+      1,
+      6,
+      7,
+      8,
+      9
+    ],
+    "1:1": [
+      0,
+      1,
+      6,
+      7,
+      8,
+      10
+    ]
+  },
+  "directive_done": {
+    "0:0": {
+      "name": "done",
+      "description": "Signal completion with your final answer. IMPORTANT: You must confirm directive compliance before submitting. Your answer will be REJECTED if it violates any directive.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. MANDATORY: Your answer MUST comply with ALL directives:\n  1. {directive_rules}"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          },
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "directive_compliance": {
+            "type": "string",
+            "description": "REQUIRED: Confirm your answer complies with ALL directives. List each directive and how your answer follows it:\n  1. {directive_rules}\n\nFormat: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'"
+          }
+        },
+        "required": [
+          "answer",
+          "answer_found",
+          "directive_compliance"
+        ]
+      }
+    },
+    "0:1": {
+      "name": "done",
+      "description": "Signal completion with your final answer, as a markdown document. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Your response as a markdown document: a '## ' heading per section, then its paragraphs, lists, tables or code fences. NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them."
+          },
+          "directive_compliance": {
+            "type": "string",
+            "description": "REQUIRED: Confirm your answer complies with ALL directives. List each directive and how your answer follows it:\n  1. {directive_rules}\n\nFormat: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          }
+        },
+        "required": [
+          "answer_found",
+          "markdown",
+          "directive_compliance",
+          "memory_ids",
+          "mental_model_ids",
+          "observation_ids"
+        ]
+      }
+    },
+    "1:0": {
+      "name": "done",
+      "description": "Signal completion with your final answer. IMPORTANT: You must confirm directive compliance before submitting. Your answer will be REJECTED if it violates any directive.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. MANDATORY: Your answer MUST comply with ALL directives:\n  1. {directive_rules}"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          },
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "directive_compliance": {
+            "type": "string",
+            "description": "REQUIRED: Confirm your answer complies with ALL directives. List each directive and how your answer follows it:\n  1. {directive_rules}\n\nFormat: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'"
+          }
+        },
+        "required": [
+          "answer",
+          "answer_found",
+          "directive_compliance"
+        ]
+      }
+    },
+    "1:1": {
+      "name": "done",
+      "description": "Signal completion with your final answer, as a markdown document. Use this when you have gathered enough information to answer the question. You have NOT gathered enough while the levels you searched do not STATE the answer: a result that only shares the question's topic is not an answer, so search the next level (search_observations, then recall) instead of answering around it. Never call done to report that nothing is known unless recall has already run on the question's key terms.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "answer_found": {
+            "type": "boolean",
+            "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Your response as a markdown document: a '## ' heading per section, then its paragraphs, lists, tables or code fences. NEVER cite memory IDs, UUIDs or result handles (f3, o12) in the text a reader sees - the supporting ids are tracked separately. Only include IDs in the text when the question explicitly asks for them."
+          },
+          "directive_compliance": {
+            "type": "string",
+            "description": "REQUIRED: Confirm your answer complies with ALL directives. List each directive and how your answer follows it:\n  1. {directive_rules}\n\nFormat: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'"
+          },
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+          },
+          "mental_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of mental model IDs that support your answer"
+          },
+          "observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of observation IDs that support your answer"
+          }
+        },
+        "required": [
+          "answer_found",
+          "markdown",
+          "directive_compliance",
+          "memory_ids",
+          "mental_model_ids",
+          "observation_ids"
+        ]
+      }
+    }
+  }
+}

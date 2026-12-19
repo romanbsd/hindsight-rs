@@ -57,6 +57,36 @@ impl PgStore {
         get_bank_in(&mut conn, s, bank).await
     }
 
+    /// Read the bank profile consumed by prompts without decoding configuration
+    /// or the bank's operation and timestamp fields.
+    /// # Errors
+    /// Propagates database or row decoding errors.
+    pub async fn get_bank_profile(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Option<hs_core::config::BankProfile>> {
+        let mut conn = self.acquire().await?;
+        sqlx::query(&format!(
+            "SELECT bank_id,name,disposition,mission FROM {} WHERE bank_id=$1",
+            s.qualify("banks")
+        ))
+        .bind(bank)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(|row| {
+            Ok(hs_core::config::BankProfile {
+                bank_id: row.try_get("bank_id").map_err(db)?,
+                name: row.try_get("name").map_err(db)?,
+                disposition: json(row, "disposition")?,
+                mission: row.try_get("mission").map_err(db)?,
+            })
+        })
+        .transpose()
+    }
+
     /// Provision a memory bank once and report whether this call created it.
     ///
     /// # Errors

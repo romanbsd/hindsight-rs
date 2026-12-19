@@ -246,6 +246,38 @@ Group A6 — consolidation & observations (doc 08): `unconsolidated_units(bank, 
 
 Group A7 — mental models, pages, directives (doc 09).
 
+Reflect (doc 07) uses streaming `fold_search_reflect_mental_models` and
+`fold_reflect_pages_demand` for narrow, tag-filtered page payloads, without
+vectors or stored structured response content. `fold_reflect_pages` handles
+batches of up to four IDs eagerly. Longer direct reads use a read-only
+repeatable-read snapshot: the first four requested positions and texts up to
+32 KiB are eager. Eager rows and exhausted nonempty omissions are streamed.
+Other content is fetched while the consumer needs it in an adaptive four-,
+eight- or sixteen-page window; empty pages always retain their full contents. `reflect_tool_state` combines
+page eligibility and required freshness hints, skipping unavailable tools.
+`reflect_sources_bounded` loads visible fact payloads and distinct source
+prefixes in a read-only repeatable-read snapshot (usually three statements).
+For each source kind, the first eight distinct sources and texts no larger than
+1,024 bytes are probed eagerly. Later needed prefixes are fetched in ordered
+batches of up to eight. Once the token allowance is zero, no additional text
+reads are needed. It completes a needed source when its prefix cannot prove exact tokenizer
+coverage. Sources of at least 2 MiB with at most 1,000 tokens left and a
+tokenizer-safe cut may receive a single 262,144-character probe before the
+full-read fallback. Both initial and completion reads stream
+source rows directly into the shared snapshot, attaching prefix completeness to each distinct source and returning
+per-memory packed byte ranges over the shared snapshot. A completely tokenized
+source reuses its exact token count while it fits the remaining allowance.
+After every packed endpoint is known, unused text suffixes are released. The public bounded
+expansion view exposes packed text and source metadata;
+full-text completion can batch up to four eligible keys when the previous
+completion leaves more than half the remaining budget, excluding large
+sources from speculative full-text prefetch. Page folds, large source
+tokenization and large tool-result projection use the engine's bounded CPU workers when available, preserving
+snapshot and row order. Both the memory and its document must satisfy the scoped tag predicate, and chunks must
+match the visible document. Only document-depth expansion transfers document
+text (D-082, D-084).
+
+
 Group A8 — operations & webhooks (doc 10): `insert_operation`, `claim_batch(…)`,
 `complete/fail/cancel/retry`, `list_operations`, webhook CRUD + delivery rows.
 

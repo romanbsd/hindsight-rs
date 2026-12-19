@@ -69,8 +69,13 @@ pub(super) async fn assemble(
     filter: &RecallFilter,
     encoding: Encoding,
     cpu_slots: &Arc<tokio::sync::Semaphore>,
+    for_reflect: bool,
 ) -> Result<RecallResponse> {
     let mut response = empty(&request.include);
+    if for_reflect {
+        // Reflect only presents the entities on each fact, not the summary map.
+        response.entities = None;
+    }
     let (items, packed) =
         rank::pack_owned(items, encoding, size(request.max_tokens), cpu_slots).await?;
     let chunk_budget = request
@@ -100,10 +105,14 @@ pub(super) async fn assemble(
     };
     let attachment_base = attachment_base(bank);
     let mut remaining = chunk_budget;
-    let chunk_fetch = if wants_chunks && use_chunk_batches(&items, chunk_budget) {
-        ChunkFetch::Batched
-    } else {
-        ChunkFetch::Inline
+    let chunk_fetch = match (
+        wants_chunks && use_chunk_batches(&items, chunk_budget),
+        for_reflect,
+    ) {
+        (true, true) => ChunkFetch::BatchedText,
+        (true, false) => ChunkFetch::Batched,
+        (false, true) => ChunkFetch::InlineText,
+        (false, false) => ChunkFetch::Inline,
     };
     let mut select = request.include.source_facts.map(|options| {
         move |groups: &[&[MemoryId]], texts: SourceTexts<'_>| {
@@ -159,6 +168,8 @@ pub(super) async fn assemble(
         units,
         hydrated.sources,
         &attachment_base,
+        include.entities,
+        for_reflect,
     )?;
     Ok(response)
 }
@@ -242,6 +253,8 @@ fn build_results(
     mut units: HashMap<MemoryId, RecallHydratedUnit>,
     source_selection: Option<SourceSelection>,
     attachment_base: &str,
+    include_entities: bool,
+    for_reflect: bool,
 ) -> Result<()> {
     if let Some(SourceSelection { ids, truncated }) = source_selection {
         let result_ids: HashSet<_> = items.iter().map(|item| item.fused.id).collect();
@@ -264,7 +277,7 @@ fn build_results(
                 units.remove(&id)
             };
             if let Some(row) = row {
-                facts.insert(id, memory(row, attachment_base, None, false, false)?);
+                facts.insert(id, memory(row, attachment_base, None, false, false, false)?);
             }
         }
         response.source_facts = Some(facts);
@@ -288,9 +301,10 @@ fn build_results(
         response.results.push(memory(
             data,
             attachment_base,
-            Some(item.fused.scores),
-            response.entities.is_some(),
+            (!for_reflect).then_some(item.fused.scores),
+            include_entities,
             response.source_facts.is_some(),
+            true,
         )?);
     }
     Ok(())
@@ -302,39 +316,29 @@ fn memory(
     scores: Option<RecallScores>,
     entities: bool,
     source_facts: bool,
+    include_attachments: bool,
 ) -> Result<RecallResult> {
     let observation = data.fact_type == FactType::Observation;
     let fact = data
         .fact
         .ok_or_else(|| anyhow::anyhow!("Missing recall fact payload"))?;
-    Ok(RecallResult {
-        id: data.id,
-        text: fact.text,
-        fact_type: data.fact_type,
-        entities: (entities && !data.entities.is_empty()).then(|| {
-            data.entities
-                .into_iter()
-                .map(|e| e.canonical_name)
-                .collect()
-        }),
-        context: fact.context,
-        occurred_start: fact.occurred_start,
-        occurred_end: fact.occurred_end,
-        mentioned_at: fact.mentioned_at,
-        document_id: fact.document_id,
-        metadata: fact.metadata,
-        chunk_id: data.chunk_id,
-        tags: data.tags,
-        source_fact_ids: (source_facts && observation)
-            .then(|| data.source_memory_ids.unwrap_or_default()),
-        proof_count: if observation { fact.proof_count } else { None },
-        scores,
-        attachments: if scores.is_some() {
-            attachments(data.attachments, attachment_base, None)
-        } else {
-            Vec::new()
-        },
-    })
+    let proof_count = if observation { fact.proof_count } else { None };
+    let mut memory =
+        RecallResult::from_fact(data.id, data.fact_type, data.chunk_id, data.tags, fact);
+    memory.entities = (entities && !data.entities.is_empty()).then(|| {
+        data.entities
+            .into_iter()
+            .map(|e| e.canonical_name)
+            .collect()
+    });
+    memory.source_fact_ids =
+        (source_facts && observation).then(|| data.source_memory_ids.unwrap_or_default());
+    memory.proof_count = proof_count;
+    memory.scores = scores;
+    if include_attachments {
+        memory.attachments = attachments(data.attachments, attachment_base, None);
+    }
+    Ok(memory)
 }
 
 fn chunk_data(

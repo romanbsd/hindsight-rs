@@ -73,6 +73,7 @@ jobs:
       - run: cargo test --locked -p hs-store --lib -- --ignored
       - run: cargo test --locked -p hs-engine --test retain -- --ignored
       - run: cargo test --locked -p hs-engine --test recall -- --ignored --skip native_temporal_recall
+      - run: cargo test --locked -p hs-engine --test reflect -- --ignored
       - name: Compare baseline with the reference schema
         env:
           PG18_CONTAINER: ${{ job.services.postgres.id }}

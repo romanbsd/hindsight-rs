@@ -13,7 +13,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 use hs_core::{
     Error, RequestContext, Result,
     config::HindsightConfig,
-    types::{Budget, FactType},
+    types::{Budget, FactType, TagGroup, TagsMatch},
 };
 use hs_models::{
     dates::Text2Date,
@@ -33,7 +33,7 @@ pub(crate) struct RecallModels {
     reranker: OnceCell<Arc<dyn Reranker>>,
     dates: OnceCell<Text2Date>,
     decision: OnceCell<Option<DecisionReranker>>,
-    cpu_slots: Arc<Semaphore>,
+    pub(crate) cpu_slots: Arc<Semaphore>,
 }
 
 impl Default for RecallModels {
@@ -45,6 +45,34 @@ impl Default for RecallModels {
             decision: OnceCell::new(),
             cpu_slots: Arc::new(Semaphore::new(workers)),
         }
+    }
+}
+
+/// Resolved bank settings and visibility shared by a request's nested searches.
+pub(crate) struct RecallScope<'a> {
+    pub schema: &'a Schema<'a>,
+    pub bank: &'a str,
+    pub config: &'a HindsightConfig,
+    pub filter: &'a RecallFilter,
+    pub queries: Option<&'a crate::engine::QueryAnalysis>,
+}
+
+/// The request visibility fields shared by recall and reflect.
+pub(crate) fn requested_filter(
+    tags: Option<&[String]>,
+    mode: TagsMatch,
+    groups: Option<&[TagGroup]>,
+    updated_after: Option<Timestamp>,
+    updated_before: Option<Timestamp>,
+) -> RecallFilter {
+    RecallFilter {
+        tags: TagFilter {
+            tags: tags.unwrap_or_default().to_vec(),
+            mode,
+            groups: groups.unwrap_or_default().to_vec(),
+        },
+        updated_after,
+        updated_before,
     }
 }
 
@@ -69,41 +97,105 @@ impl MemoryEngine {
     async fn recall_inner(
         &self,
         bank: &str,
-        mut request: RecallRequest,
+        request: RecallRequest,
         ctx: &RequestContext,
     ) -> Result<RecallResponse> {
         let started = Instant::now();
         let schema = self.schema(ctx)?;
         let config = self.resolver.resolve(bank, ctx).await?;
         let params = Parameters::new(&request, &config)?;
-        if params.types.is_empty()
-            || !params
-                .query
-                .chars()
-                .any(|ch| ch.is_alphanumeric() || ch == '_')
-        {
+        if params.is_empty() {
             return Ok(response::empty(&request.include));
         }
-        let filter = self.recall_filter(&schema, bank, &request).await?;
+        let filter = self
+            .resolve_recall_filter(
+                &schema,
+                bank,
+                requested_filter(
+                    request.tags.as_deref(),
+                    request.tags_match,
+                    request.tag_groups.as_deref(),
+                    request.created_after,
+                    request.created_before,
+                ),
+            )
+            .await?;
+        self.recall_prepared(
+            RecallScope {
+                schema: &schema,
+                bank,
+                config: &config,
+                filter: &filter,
+                queries: None,
+            },
+            request,
+            params,
+            started,
+            false,
+        )
+        .await
+    }
+
+    /// Run nested reflect retrieval using its resolved scope and only the
+    /// recall payload fields needed for presentation and citations.
+    pub(crate) async fn recall_for_reflect(
+        &self,
+        scope: RecallScope<'_>,
+        request: RecallRequest,
+        types: Vec<FactType>,
+    ) -> Result<RecallResponse> {
+        let started = Instant::now();
+        let params = Parameters::with_types(&request, scope.config, Some(types))?;
+        if params.is_empty() {
+            return Ok(response::empty(&request.include));
+        }
+        self.recall_prepared(scope, request, params, started, true)
+            .await
+    }
+
+    async fn recall_prepared(
+        &self,
+        scope: RecallScope<'_>,
+        mut request: RecallRequest,
+        params: Parameters,
+        started: Instant,
+        for_reflect: bool,
+    ) -> Result<RecallResponse> {
+        let RecallScope {
+            schema,
+            bank,
+            config,
+            filter,
+            queries,
+        } = scope;
         let provided_embedding = request.query_embedding.take();
+        let analysis = if let Some(cache) = queries {
+            Some(cache.entry(&params.query).await)
+        } else {
+            None
+        };
         let embed = async {
             if let Some(vector) = provided_embedding {
-                Ok(vector)
+                Ok(Arc::new(vector))
+            } else if let Some(cache) = &analysis {
+                cache.embedding(self.embedder.as_ref(), &params.query).await
             } else {
-                self.embedder.embed_query(&params.query).await
+                self.embedder.embed_query(&params.query).await.map(Arc::new)
             }
         };
-        let (embedding, window) =
-            tokio::try_join!(embed, self.recall_window(&request, &params, &config))?;
+        let (embedding, window) = tokio::try_join!(
+            embed,
+            self.recall_window(&request, &params, config, analysis.as_deref())
+        )?;
         let prepared = started.elapsed();
         let rows = Search {
             store: &self.store,
-            schema: &schema,
+            schema,
             bank,
-            config: &config,
+            config,
             params: &params,
             embedding: &embedding,
-            filter: &filter,
+            filter,
             window,
         }
         .retrieve()
@@ -117,11 +209,11 @@ impl MemoryEngine {
             &params.boosts,
         );
         let mut items = self
-            .hydrate_candidates(&schema, bank, fused, &filter, params.chunk_hints)
+            .hydrate_candidates(schema, bank, fused, filter, params.chunk_hints)
             .await?;
         let hydrated = started.elapsed();
         let provider = self
-            .rank_recall(&schema, bank, &mut items, &params, &config, window)
+            .rank_recall(schema, bank, &mut items, &params, config, window)
             .await?;
         if params.prefer_observations {
             rank::prefer_observations(&mut items);
@@ -130,13 +222,14 @@ impl MemoryEngine {
         let ranked = started.elapsed();
         let mut result = response::assemble(
             &self.store,
-            &schema,
+            schema,
             bank,
             items,
             &request,
-            &filter,
+            filter,
             config.tokenizer_encoding,
             &self.recall_models.cpu_slots,
+            for_reflect,
         )
         .await?;
         let elapsed = started.elapsed();
@@ -197,21 +290,12 @@ impl MemoryEngine {
         Ok(items)
     }
 
-    async fn recall_filter(
+    pub(crate) async fn resolve_recall_filter(
         &self,
         schema: &Schema<'_>,
         bank: &str,
-        request: &RecallRequest,
+        mut filter: RecallFilter,
     ) -> Result<RecallFilter> {
-        let mut filter = RecallFilter {
-            tags: TagFilter {
-                tags: request.tags.clone().unwrap_or_default(),
-                mode: request.tags_match,
-                groups: request.tag_groups.clone().unwrap_or_default(),
-            },
-            updated_after: request.created_after,
-            updated_before: request.created_before,
-        };
         filter.tags.validate()?;
         if filter.tags.groups.iter().any(tags::needs_resolution) {
             let vocabulary = self.store.recall_tag_vocabulary(schema, bank).await?;
@@ -231,6 +315,7 @@ impl MemoryEngine {
         request: &RecallRequest,
         params: &Parameters,
         config: &HindsightConfig,
+        analysis_cache: Option<&crate::engine::QueryEntry>,
     ) -> Result<Option<TemporalWindow>> {
         if !config.enable_temporal_retrieval {
             return Ok(None);
@@ -247,10 +332,13 @@ impl MemoryEngine {
             .dates
             .get_or_try_init(Text2Date::from_environment)
             .await?;
-        let window = match model
-            .analyze(params.query.clone(), params.anchor_date, "UTC".into())
-            .await
-        {
+        let analyze = || model.analyze(params.query.clone(), params.anchor_date, "UTC".into());
+        let analysis = if let Some(cache) = analysis_cache {
+            cache.temporal(params.anchor_date, analyze).await
+        } else {
+            analyze().await
+        };
+        let window = match analysis {
             Ok(window) => window,
             Err(error) => {
                 tracing::warn!(%error,"Temporal query analysis failed; continuing without a window");
@@ -294,8 +382,24 @@ struct DecisionOptions {
 }
 
 impl Parameters {
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn is_empty(&self) -> bool {
+        self.types.is_empty()
+            || !self
+                .query
+                .chars()
+                .any(|ch| ch.is_alphanumeric() || ch == '_')
+    }
+
     fn new(request: &RecallRequest, config: &HindsightConfig) -> Result<Self> {
+        Self::with_types(request, config, None)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn with_types(
+        request: &RecallRequest,
+        config: &HindsightConfig,
+        types: Option<Vec<FactType>>,
+    ) -> Result<Self> {
         if request.query.trim().is_empty()
             || (request.tags.is_some() && request.tag_groups.is_some())
             || request.max_tokens < 0
@@ -307,7 +411,7 @@ impl Parameters {
             });
         }
         response::validate_include(&request.include)?;
-        let types = request_types(request)?;
+        let types = types.map_or_else(|| request_types(request), Ok)?;
         let floors = request.min_scores.unwrap_or_default();
         let reranking = if config.enable_reranking {
             request.reranking
@@ -452,6 +556,197 @@ fn validate_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Benchmark a fixed ranking snapshot only. Production requests may have
+    // different adaptive pools, ranking timestamps, and provider evaluations.
+    async fn benchmark_ranked_pool(
+        store: &hs_store::PgStore,
+        schema: &Schema<'_>,
+        config: &HindsightConfig,
+        params: &Parameters,
+        filter: &RecallFilter,
+    ) -> Vec<Ranked> {
+        let rows = Search {
+            store,
+            schema,
+            bank: "bank",
+            config,
+            params,
+            embedding: &[1., 0., 0.],
+            filter,
+            window: None,
+        }
+        .retrieve()
+        .await
+        .unwrap();
+        let (fused, _) = rank::fuse_and_trim(
+            rows,
+            false,
+            params.source_cap,
+            params.rerank_cap,
+            &params.boosts,
+        );
+        let ids: Vec<_> = fused.iter().map(|item| item.id).collect();
+        let mut data: HashMap<_, _> = store
+            .recall_units(schema, "bank", &ids, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|unit| (unit.id, unit))
+            .collect();
+        let mut items: Vec<_> = fused
+            .into_iter()
+            .filter_map(|fused| {
+                let unit = data.remove(&fused.id)?;
+                filter.matches_rank(&unit).then_some(Ranked { fused, unit })
+            })
+            .collect();
+        rank::apply_scores(
+            &mut items,
+            &rank::RankingOutput::Rrf,
+            params.now,
+            params.floors,
+            config,
+            None,
+            &params.boosts,
+        )
+        .unwrap();
+        items.truncate(params.top_limit);
+        items
+    }
+
+    async fn ranking_fixture(config: &HindsightConfig) -> (hs_store::PgStore, String) {
+        use hs_store::{BankDefaults, NewUnit, PgStore, Vector};
+        use uuid::Uuid;
+        let store = PgStore::connect(config).await.unwrap();
+        let name = format!("hs_reflect_rank_share_{}", Uuid::new_v4().simple());
+        let schema = Schema::new(&name).unwrap();
+        store.migrate(&schema).await.unwrap();
+        store.ensure_embedding_dimension(&schema, 3).await.unwrap();
+        store
+            .ensure_bank(&schema, "bank", &BankDefaults::default())
+            .await
+            .unwrap();
+        let facts: Vec<_> = (0..600u16)
+            .map(|n| {
+                let mut unit = NewUnit::new(
+                    format!("compiler evidence {n}. ").repeat(20),
+                    FactType::World,
+                );
+                unit.embedding = Some(Vector::from(vec![1., f32::from(n) / 100., 0.]));
+                unit
+            })
+            .collect();
+        store
+            .with_bank_commit(&schema, "bank", async |tx| {
+                store.insert_facts_batch(tx, &schema, "bank", &facts).await
+            })
+            .await
+            .unwrap();
+        (store, name)
+    }
+
+    #[tokio::test]
+    #[ignore = "release-mode PostgreSQL 18 fixed-snapshot recall-sharing benchmark"]
+    async fn benchmark_compatible_recall_ranking() {
+        let config = HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            db_pool_max_size: 8,
+            vector_index_min_rows: 0,
+            enable_reranking: false,
+            enable_text_search: false,
+            enable_graph_retrieval: false,
+            recency_alpha: 0.0,
+            ..Default::default()
+        };
+        let (store, name) = ranking_fixture(&config).await;
+        let schema = Schema::new(&name).unwrap();
+        let requests: Vec<_> = [1000, 2000, 4000, 8000]
+            .into_iter()
+            .map(|max_tokens| RecallRequest {
+                query: "compiler".into(),
+                max_tokens,
+                budget: Budget::Low,
+                types: Some(vec!["world".into()]),
+                query_timestamp: Some("2026-12-19T00:00:00Z".into()),
+                ..Default::default()
+            })
+            .collect();
+        let params: Vec<_> = requests
+            .iter()
+            .map(|req| Parameters::new(req, &config).unwrap())
+            .collect();
+        assert!(
+            params
+                .iter()
+                .all(|p| p.budget == params[0].budget && p.top_limit == params[0].top_limit)
+        );
+        let filter = RecallFilter::default();
+        let slots = Arc::new(Semaphore::new(4));
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..7 {
+            let mut outputs = Vec::new();
+            for index in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                let shared = if index == 1 {
+                    Some(benchmark_ranked_pool(&store, &schema, &config, &params[0], &filter).await)
+                } else {
+                    None
+                };
+                let results = futures_util::future::join_all(requests.iter().zip(&params).map(
+                    |(request, params)| {
+                        let (store, schema, config, filter, slots, shared) =
+                            (&store, &schema, &config, &filter, &slots, &shared);
+                        async move {
+                            let ranked = if let Some(shared) = shared {
+                                shared
+                                    .iter()
+                                    .map(|item| Ranked {
+                                        fused: item.fused.clone(),
+                                        unit: item.unit.clone(),
+                                    })
+                                    .collect()
+                            } else {
+                                benchmark_ranked_pool(store, schema, config, params, filter).await
+                            };
+                            response::assemble(
+                                store,
+                                schema,
+                                "bank",
+                                ranked,
+                                request,
+                                filter,
+                                config.tokenizer_encoding,
+                                slots,
+                                true,
+                            )
+                            .await
+                            .unwrap()
+                        }
+                    },
+                ))
+                .await;
+                times[index].push(start.elapsed());
+                outputs.push(serde_json::to_value(results).unwrap());
+            }
+            assert_eq!(outputs[0], outputs[1]);
+        }
+        for sample in &mut times {
+            sample.sort_unstable();
+        }
+        println!(
+            "fixed ranking 4 token budgets: independent {:?}, shared {:?}",
+            times[0][3], times[1][3]
+        );
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            hs_store::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn request_defaults_and_validation() {
