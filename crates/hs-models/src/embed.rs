@@ -94,7 +94,11 @@ pub async fn from_config(config: &HindsightConfig) -> Result<Arc<dyn Embedder>> 
     ))
 }
 
-pub(crate) fn check_vectors(vectors: &[Vec<f32>], inputs: usize, dimension: usize) -> Result<()> {
+/// Validate the count, dimension and finite coordinates of an embedding response.
+///
+/// # Errors
+/// Returns an upstream error if the response cannot represent the requested inputs.
+pub fn check_vectors(vectors: &[Vec<f32>], inputs: usize, dimension: usize) -> Result<()> {
     if vectors.len() != inputs {
         return Err(Error::Upstream(format!(
             "Embedding response contained {} vectors for {inputs} inputs",

@@ -15,6 +15,7 @@ pub type PgTx = Transaction<'static, Postgres>;
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
+    pub(crate) native_file_storage: bool,
     pub(crate) vector_index_min_rows: i64,
     pub(crate) text_search_language: String,
     pub(crate) entity_candidate_limit: i64,
@@ -140,6 +141,7 @@ impl PgStore {
         drop(conn);
         Ok(Self {
             pool,
+            native_file_storage: config.file_storage_type == "native",
             vector_index_min_rows: config.vector_index_min_rows,
             text_search_language: config.text_search_extension_native_language.clone(),
             entity_candidate_limit: config.retain_entity_resolution_max_candidates,

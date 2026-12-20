@@ -114,11 +114,11 @@ precomputes signature defaults, caches descriptions per server, and compiles
 a validator only on the first invocation of its tool and mode. Global and bank
 allowlists apply the same canonical names to listing and invocation.
 
-The current slice implements 38 multi-bank tools and 35 single-bank tools. Three
-curation tools (`update_memory`, `invalidate_memory`, `update_document`) depend on
-atomic re-embedding, graph rebuilding, archived-memory restoration and document
-scope changes specified in Doc 14. Those tools remain hidden until their shared
-engine services exist. Knowledge-bank and session tools are also staged for Doc 15.
+The current implementation exposes 41 multi-bank tools and 38 single-bank tools.
+The three Doc 14 curation tools (`update_memory`, `invalidate_memory`,
+`update_document`) use the same typed handlers, authorization, atomic re-embedding,
+graph maintenance, archive restoration and scope mutations as HTTP (D-104).
+Knowledge-bank and session tools are staged for Doc 15.
 The `/mcp/kb/{bank_id}/` service mounts and negotiates MCP with an empty tool
 catalog until that slice is available (D-100). The captured contracts cover the
 staged tools so their names and schemas are available for the later implementation.

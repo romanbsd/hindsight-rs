@@ -24,23 +24,6 @@ delete_knowledge_bank_operation
 list_knowledge_bank_tags
 search_knowledge_bank
 
-# Doc 14 document and memory management
-update_memory
-get_document_history
-update_document
-delete_documents
-import_bank_template
-export_bank_template
-export_documents_sync_removed
-import_documents
-export_documents
-export_bank_transfer
-import_bank_transfer
-clone_bank
-get_bank_attachment
-download_file
-file_retain
-
 # Doc 15 sessions
 append_session
 get_session

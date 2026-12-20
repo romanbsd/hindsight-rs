@@ -150,6 +150,12 @@ struct FactPayload<'a> {
     attachment_ids: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     proof_count: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consolidated_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consolidation_failed_at: Option<&'a str>,
 }
 
 /// Prepared fact identities and wire projections, borrowing their source rows.
@@ -191,6 +197,12 @@ impl EncodedFactBatch<'_> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Stable identities encoded for this batch, in insertion order.
+    #[must_use]
+    pub fn ids(&self) -> &[MemoryId] {
+        &self.ids
     }
 
     /// Whether this batch contains no rows.
@@ -250,6 +262,9 @@ impl<'a> FactBatch<'a> {
                 source_memory_ids: fact.source_memory_ids,
                 attachment_ids: fact.attachment_ids,
                 proof_count: None,
+                created_at: None,
+                consolidated_at: None,
+                consolidation_failed_at: None,
             }));
         }
         Self {
@@ -401,6 +416,43 @@ impl PgStore {
     ) -> Result<Vec<MemoryId>> {
         let rows: Vec<_> = facts.iter().map(FactWrite::from).collect();
         self.insert_fact_rows(tx, s, bank, &rows).await
+    }
+
+    /// Insert transferred facts and their original lifecycle values in the same write.
+    /// # Errors
+    /// Rejects invalid facts, misaligned lifecycle rows and database failures.
+    pub async fn insert_transfer_facts_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        units: &[NewUnit],
+        stamps: &[crate::transfer::RestoreLifecycle],
+        observations: bool,
+    ) -> Result<Vec<MemoryId>> {
+        if units.len() != stamps.len() {
+            return Err(Error::BadRequest(
+                "Transfer fact and lifecycle lengths differ".into(),
+            ));
+        }
+        let rows: Vec<_> = units.iter().map(FactWrite::from).collect();
+        let mut batch = if observations {
+            FactBatch::observations(&rows)?
+        } else {
+            FactBatch::new(&rows)
+        };
+        for (payload, stamp) in batch.payloads.iter_mut().zip(stamps) {
+            payload.0.created_at = stamp.created_at.as_deref();
+            payload.0.consolidated_at = stamp.consolidated_at.as_deref();
+            payload.0.consolidation_failed_at = stamp.consolidation_failed_at.as_deref();
+            if stamp.proof_count.is_some() {
+                payload.0.proof_count = stamp.proof_count;
+            }
+        }
+        let entities: Vec<_> = rows.iter().map(|row| row.entity_ids).collect();
+        self.insert_prepared_fact_batch(tx, s, bank, &batch, &entities)
+            .await?;
+        Ok(batch.ids)
     }
 
     /// Insert borrowed facts through the same validated batch path.
@@ -853,7 +905,7 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
            CROSS JOIN LATERAL jsonb_to_record(u.payload) r(shared_index bigint, text text,
              event_date timestamptz, occurred_start timestamptz, occurred_end timestamptz, mentioned_at timestamptz,
              fact_type text, chunk_id text, tags varchar[], source_memory_ids uuid[],
-             text_signals text, attachment_ids text[], proof_count integer)
+             text_signals text, attachment_ids text[], proof_count integer, created_at timestamptz, consolidated_at timestamptz, consolidation_failed_at timestamptz)
            JOIN shared f ON f.position=r.shared_index
          ), links AS (
            SELECT * FROM unnest($7::uuid[], $8::uuid[]) AS link(unit_id, entity_id)
@@ -875,10 +927,10 @@ fn insert_facts_sql(s: &Schema<'_>) -> String {
          ), inserted AS (
            INSERT INTO {units} (id, bank_id, document_id, text, embedding, context, event_date,
              occurred_start, occurred_end, mentioned_at, fact_type, metadata, chunk_id, tags,
-             source_memory_ids, observation_scopes, text_signals, attachment_ids, search_vector, proof_count)
+             source_memory_ids, observation_scopes, text_signals, attachment_ids, search_vector, proof_count, created_at, consolidated_at, consolidation_failed_at)
            SELECT r.id, $1, r.document_id, r.text, r.embedding, r.context, r.event_date,
              r.occurred_start, r.occurred_end, r.mentioned_at, r.fact_type, r.metadata, r.chunk_id, r.tags,
-             r.source_memory_ids, r.observation_scopes, r.text_signals, r.attachment_ids, {vector}, coalesce(r.proof_count,1)
+             r.source_memory_ids, r.observation_scopes, r.text_signals, r.attachment_ids, {vector}, coalesce(r.proof_count,1),coalesce(r.created_at,now()),r.consolidated_at,CASE WHEN r.consolidated_at IS NULL THEN r.consolidation_failed_at END
            FROM records r CROSS JOIN validation WHERE validation.problem IS NULL
            RETURNING id
          ), postings AS (
@@ -910,6 +962,33 @@ pub(crate) async fn get_units_in(
     rows.iter().map(decode_unit).collect()
 }
 
+pub(crate) const ARCHIVE_UNIT_FIELDS: &[&str] = &[
+    "bank_id",
+    "document_id",
+    "text",
+    "context",
+    "event_date",
+    "occurred_start",
+    "occurred_end",
+    "mentioned_at",
+    "fact_type",
+    "metadata",
+    "created_at",
+    "updated_at",
+    "chunk_id",
+    "tags",
+    "proof_count",
+    "source_memory_ids",
+    "consolidated_at",
+    "observation_scopes",
+    "text_signals",
+    "consolidation_failed_at",
+    "edited_at",
+    "attachment_ids",
+    "consolidation_outage_failures",
+    "consolidation_outage_at",
+];
+
 pub(crate) async fn archive_units(
     conn: &mut PgConnection,
     s: &Schema<'_>,
@@ -921,32 +1000,7 @@ pub(crate) async fn archive_units(
     let units = s.qualify("memory_units");
     let entity = s.qualify("unit_entities");
     let links = s.qualify("memory_links");
-    let fields = [
-        "bank_id",
-        "document_id",
-        "text",
-        "context",
-        "event_date",
-        "occurred_start",
-        "occurred_end",
-        "mentioned_at",
-        "fact_type",
-        "metadata",
-        "created_at",
-        "updated_at",
-        "chunk_id",
-        "tags",
-        "proof_count",
-        "source_memory_ids",
-        "consolidated_at",
-        "observation_scopes",
-        "text_signals",
-        "consolidation_failed_at",
-        "edited_at",
-        "attachment_ids",
-        "consolidation_outage_failures",
-        "consolidation_outage_at",
-    ];
+    let fields = ARCHIVE_UNIT_FIELDS;
     let columns = fields.join(", ");
     let snapshot = format!("m.{}", fields.join(", m."));
     let refresh = format!("EXCLUDED.{}", fields.join(", EXCLUDED."));

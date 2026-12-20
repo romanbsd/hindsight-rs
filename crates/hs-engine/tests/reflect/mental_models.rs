@@ -789,7 +789,8 @@ async fn assert_queued_delta_uses_deferred_grounding(
         .await
         .unwrap();
     assert!(
-        matches!(result,QueuedMentalModelRefresh::Completed{result} if result.outcome==RefreshOutcome::ContentWritten)
+        matches!(&result,QueuedMentalModelRefresh::Completed{result} if result.outcome==RefreshOutcome::ContentWritten),
+        "{result:?}"
     );
     let updated = store
         .get_mental_model(&s, "bank", "compiler")

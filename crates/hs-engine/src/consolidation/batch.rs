@@ -50,6 +50,30 @@ struct EncodedWrites {
     entities: Vec<Vec<hs_core::types::EntityId>>,
     create_count: u64,
     update_count: u64,
+    history: Vec<hs_store::ObservationHistoryChange>,
+}
+
+fn prepared_write_bytes(writes: &[PreparedWrite]) -> usize {
+    writes
+        .iter()
+        .map(|write| {
+            let unit = &write.unit;
+            unit.text
+                .len()
+                .saturating_add(
+                    unit.embedding
+                        .as_ref()
+                        .map_or(0, |vector| std::mem::size_of_val(vector.as_slice())),
+                )
+                .saturating_add(std::mem::size_of_val(unit.source_memory_ids.as_slice()))
+                .saturating_add(
+                    unit.tags
+                        .iter()
+                        .map(String::len)
+                        .fold(0usize, usize::saturating_add),
+                )
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 fn encode_writes(
@@ -80,15 +104,32 @@ fn encode_writes(
     let encoded_updates = store
         .encode_observation_rewrites(bank, &rewrites, history_limit)?
         .into_owned();
+    let mut history = Vec::with_capacity(creates.len() + updates.len());
+    let mut entities = Vec::with_capacity(creates.len());
+    for (write, id) in creates.into_iter().zip(encoded_creates.ids()) {
+        history.push(hs_store::ObservationHistoryChange {
+            id: *id,
+            sources: write.unit.source_memory_ids,
+            kind: hs_store::ObservationHistoryKind::Created,
+        });
+        entities.push(write.unit.entity_ids);
+    }
+    for write in updates {
+        if let Some(id) = write.target {
+            history.push(hs_store::ObservationHistoryChange {
+                id,
+                sources: write.unit.source_memory_ids,
+                kind: hs_store::ObservationHistoryKind::Updated,
+            });
+        }
+    }
     Ok(EncodedWrites {
         creates: encoded_creates,
         updates: encoded_updates,
-        entities: creates
-            .into_iter()
-            .map(|write| write.unit.entity_ids)
-            .collect(),
+        entities,
         create_count,
         update_count,
+        history,
     })
 }
 
@@ -599,26 +640,7 @@ impl Run<'_> {
             deleted,
             reset,
         } = prepared;
-        let bytes = writes
-            .iter()
-            .map(|write| {
-                let unit = &write.unit;
-                unit.text
-                    .len()
-                    .saturating_add(
-                        unit.embedding
-                            .as_ref()
-                            .map_or(0, |vector| std::mem::size_of_val(vector.as_slice())),
-                    )
-                    .saturating_add(std::mem::size_of_val(unit.source_memory_ids.as_slice()))
-                    .saturating_add(
-                        unit.tags
-                            .iter()
-                            .map(String::len)
-                            .fold(0usize, usize::saturating_add),
-                    )
-            })
-            .fold(0usize, usize::saturating_add);
+        let bytes = prepared_write_bytes(&writes);
         let store = self.engine.store.clone();
         let bank = self.bank.to_owned();
         let history_limit = self
@@ -631,10 +653,21 @@ impl Run<'_> {
             entities,
             create_count,
             update_count,
+            mut history,
         } = hs_core::cpu::bounded_cpu_if_large(&self.engine.cpu_slots, bytes, move || {
             encode_writes(&store, &bank, writes, history_limit)
         })
         .await??;
+        for observation in observations
+            .iter()
+            .filter(|observation| deleted.contains(&observation.id))
+        {
+            history.push(hs_store::ObservationHistoryChange {
+                id: observation.id,
+                sources: observation.source_memory_ids.clone().unwrap_or_default(),
+                kind: hs_store::ObservationHistoryKind::Removed,
+            });
+        }
         let entities: Vec<_> = entities.iter().map(Vec::as_slice).collect();
         let capacity = (!tags.is_empty() && settings.max_observations_per_scope >= 0)
             .then_some((tags, settings.max_observations_per_scope));
@@ -664,6 +697,14 @@ impl Run<'_> {
                     updated: update_count,
                     ..RoundDelta::default()
                 };
+                PgStore::append_consolidation_document_events_in(
+                    tx,
+                    self.schema,
+                    self.bank,
+                    self.operation,
+                    &history,
+                )
+                .await?;
                 if !reset.is_empty() {
                     PgStore::reset_consolidation_in(tx, self.schema, self.bank, &reset).await?;
                 }

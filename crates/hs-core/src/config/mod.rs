@@ -57,6 +57,19 @@ pub enum EntityLabels {
     List(Vec<Value>),
     Object(JsonObject),
 }
+impl EntityLabels {
+    /// Return the label attribute definitions in either supported configuration form.
+    #[must_use]
+    pub fn groups(&self) -> &[Value] {
+        match self {
+            Self::List(groups) => groups,
+            Self::Object(object) => object
+                .get("attributes")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice),
+        }
+    }
+}
 
 // The field is present even when its value is null. Omitted fields keep their default.
 fn deserialize_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(

@@ -490,6 +490,34 @@ impl Server {
                 memory::get_memory,
                 path!("memory_id", take_id(&mut args, "memory_id")?)
             ),
+            ToolId::UpdateMemory | ToolId::InvalidateMemory => {
+                let resource = take_id(&mut args, "memory_id")?;
+                if id == ToolId::InvalidateMemory {
+                    let restore = args
+                        .remove("restore")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    args.insert(
+                        "state".into(),
+                        json!(if restore { "valid" } else { "invalidated" }),
+                    );
+                }
+                local_body!(
+                    UPDATE_MEMORY,
+                    memory::update_memory,
+                    path!("memory_id", resource)
+                )
+                .0
+            }
+            ToolId::UpdateDocument => {
+                let resource = take_id(&mut args, "document_id")?;
+                let _ = local_body!(
+                    UPDATE_DOCUMENT,
+                    documents::update,
+                    path!("document_id", resource.clone())
+                );
+                json!({"status":"updated","document_id":resource})
+            }
             ToolId::ListDocuments => {
                 return ToolOutput::serialize(
                     &query!(LIST_DOCUMENTS, documents::list, path!()),

@@ -785,13 +785,20 @@ async fn maintenance_reaps_crashed_worker_and_prunes_expired_operations() {
         .await
         .unwrap();
     let expired = Uuid::new_v4();
+    let expired_export = Uuid::new_v4();
+    let archive = engine
+        .store_bank_file("bank", b"export fixture".to_vec(), "archive.zip", &ctx)
+        .await
+        .unwrap();
     let stranded = Uuid::new_v4();
     let table = schema.qualify("async_operations");
     // The unsupported task belongs to a later slice. It should be recovered to
     // pending but must not be consumed by this worker's dispatcher.
     sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,updated_at,completed_at) VALUES($1,'bank','retain','completed','{{}}',now()-interval '2 days',now()-interval '2 days')"))
         .bind(expired).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,worker_id,claimed_at) VALUES($1,'bank','file_convert_retain','processing','{{}}','hs-rs:crashed-fixture',now()-interval '2 days')"))
+    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,result_metadata,updated_at,completed_at) VALUES($1,'bank','export_documents','completed','{{}}',$2,now()-interval '2 days',now()-interval '2 days')"))
+        .bind(expired_export).bind(json!({"storage_key": archive})).execute(store.pool()).await.unwrap();
+    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,worker_id,claimed_at) VALUES($1,'bank','future_fixture_task','processing','{{}}','hs-rs:crashed-fixture',now()-interval '2 days')"))
         .bind(stranded).execute(store.pool()).await.unwrap();
     assert!(
         store
@@ -814,7 +821,16 @@ async fn maintenance_reaps_crashed_worker_and_prunes_expired_operations() {
                     .await
                     .unwrap()
                     .unwrap();
-                if dead.is_none() && recovered.status == OperationStatus::Pending {
+                let export = store
+                    .get_operation(&schema, "bank", expired_export)
+                    .await
+                    .unwrap();
+                let blob = store.get_file(&schema, &archive).await.unwrap();
+                if dead.is_none()
+                    && export.is_none()
+                    && blob.is_none()
+                    && recovered.status == OperationStatus::Pending
+                {
                     assert_eq!(recovered.retry_count, 1);
                     assert!(recovered.worker_id.is_none());
                     break;

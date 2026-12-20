@@ -481,6 +481,24 @@ impl PgStore {
         tags: &[String],
         source: Option<OperationId>,
     ) -> Result<()> {
+        self.queue_retain_events_batch_in(tx, s, bank, &[(document, tags)], source)
+            .await
+    }
+
+    /// Persist the existing retain event pair for each transferred document.
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn queue_retain_events_batch_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        documents: &[(&str, &[String])],
+        source: Option<OperationId>,
+    ) -> Result<()> {
+        if documents.is_empty() {
+            return Ok(());
+        }
         let names = ["retain.extract_and_embed", "retain.completed"];
         let recipients = self
             .matching_webhook_recipients(tx, s, bank, &names)
@@ -488,23 +506,36 @@ impl PgStore {
         if recipients.values().all(Vec::is_empty) {
             return Ok(());
         }
-        let at = hs_core::time::utc_now();
-        let count: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {} WHERE bank_id=$1 AND document_id=$2",
-            s.qualify("memory_units")
-        ))
-        .bind(bank)
-        .bind(document)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db)?;
-        let data =
-            serde_json::json!({"document_id":document,"tags":tags,"memory_unit_count":count});
-        let events = names.map(|name| WebhookEvent::new(name, &data));
-        let tasks = delivery_tasks(bank, &events, &recipients, source, at)
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+        let ids: Vec<_> = documents.iter().map(|(id, _)| *id).collect();
+        let counts:std::collections::HashMap<String,i64>=sqlx::query_as::<_,(String,i64)>(&format!("SELECT document_id,count(*) FROM {} WHERE bank_id=$1 AND document_id=ANY($2) GROUP BY document_id",s.qualify("memory_units"))).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?.into_iter().collect();
+        let mut tasks = Vec::new();
+        let mut bytes = 0usize;
+        for (document, tags) in documents {
+            let count = counts.get(*document).copied().unwrap_or(0);
+            let data =
+                serde_json::json!({"document_id":document,"tags":tags,"memory_unit_count":count});
+            let at = hs_core::time::utc_now();
+            let mut remaining = 4 * 1024 * 1024;
+            let cost = if hs_core::cpu::charge_value(&mut remaining, &data) {
+                (4 * 1024 * 1024 - remaining).saturating_add(512)
+            } else {
+                4 * 1024 * 1024
+            };
+            for name in names {
+                let event = WebhookEvent::new(name, &data);
+                for task in event_delivery_tasks(bank, &event, &recipients[name], source, at) {
+                    if !tasks.is_empty()
+                        && (tasks.len() >= 512 || bytes.saturating_add(cost) > 4 * 1024 * 1024)
+                    {
+                        Self::insert_operations_in(tx, s, bank, &tasks).await?;
+                        tasks.clear();
+                        bytes = 0;
+                    }
+                    tasks.push(task);
+                    bytes = bytes.saturating_add(cost);
+                }
+            }
+        }
         Self::insert_operations_in(tx, s, bank, &tasks).await?;
         Ok(())
     }

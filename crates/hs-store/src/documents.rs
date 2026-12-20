@@ -10,8 +10,18 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{
     Page, Paged, PgStore, PgTx, Schema, db,
     tags::TagFilter,
-    types::{moment, optional_json},
+    types::{moment, optional_json, to_pg_time},
 };
+
+/// SQL for the units reached directly or through legacy chunk references.
+/// Callers provide a trusted projection, a `selected(id)` relation and bind
+/// the bank as `$1`. `UNION` ensures units reached both ways are counted once.
+pub(crate) fn affected_document_units_sql(s: &Schema<'_>, projection: &str) -> String {
+    let units = s.qualify("memory_units");
+    let chunks = s.qualify("chunks");
+    format!("SELECT {projection} FROM selected d JOIN {units} m ON m.document_id=d.id WHERE m.bank_id=$1
+        UNION SELECT {projection} FROM selected d JOIN {chunks} c ON c.bank_id=$1 AND c.document_id=d.id JOIN {units} m ON m.bank_id=$1 AND m.chunk_id=c.chunk_id")
+}
 
 /// Filters for document listing.
 #[derive(Clone, Debug, Default)]
@@ -104,7 +114,7 @@ impl PgStore {
         s: &Schema<'_>,
         doc: &Document,
     ) -> Result<Document> {
-        decode_document(&Self::write_document_in(tx, s, doc, "*").await?)
+        decode_document(&Self::write_document_in(tx, s, doc, None, "*").await?)
     }
 
     /// Write only once per retain plan and return its small version.
@@ -116,32 +126,124 @@ impl PgStore {
         s: &Schema<'_>,
         doc: &Document,
     ) -> Result<DocumentVersion> {
-        let row = Self::write_document_in(tx, s, doc, "content_hash, updated_at").await?;
+        let row = Self::write_document_in(tx, s, doc, None, "content_hash, updated_at").await?;
         decode_version(&row)
+    }
+
+    /// Write the imported document header and its original creation timestamp together.
+    /// # Errors
+    /// Propagates database or timestamp conversion errors.
+    pub async fn write_transfer_document_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        doc: &Document,
+    ) -> Result<()> {
+        Self::write_document_in(tx, s, doc, Some(doc.created_at), "id").await?;
+        Ok(())
+    }
+
+    /// Write a bounded transfer batch with its original header timestamps and chunk identities.
+    /// # Errors
+    /// Rejects cross-bank rows and chunk identity collisions, or propagates storage errors.
+    pub async fn write_transfer_documents_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        docs: &[Document],
+        chunks: &[Chunk],
+    ) -> Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = docs.iter().map(|doc| doc.id.as_str()).collect();
+        let targets: HashSet<_> = ids.iter().copied().collect();
+        if targets.len() != docs.len() || docs.iter().any(|doc| doc.bank_id != bank) {
+            return Err(Error::BadRequest("Invalid transfer document scope".into()));
+        }
+        let mut keys = HashSet::new();
+        if chunks.iter().any(|chunk| {
+            chunk.bank_id != bank
+                || !targets.contains(chunk.document_id.as_str())
+                || chunk.chunk_index < 0
+                || chunk.chunk_id != format!("{bank}_{}_{}", chunk.document_id, chunk.chunk_index)
+                || !keys.insert(chunk.chunk_id.as_str())
+        }) {
+            return Err(Error::BadRequest(
+                "Invalid or duplicate document chunk".into(),
+            ));
+        }
+        let table = s.qualify("documents");
+        let created = docs
+            .iter()
+            .map(|doc| to_pg_time(doc.created_at))
+            .collect::<Result<Vec<_>>>()?;
+        let mut query = QueryBuilder::new(format!(
+            "INSERT INTO {table} AS d(id,bank_id,original_text,content_hash,retain_params,tags,created_at) "
+        ));
+        query.push_values(docs.iter().zip(created), |mut row, (doc, created)| {
+            row.push_bind(&doc.id)
+                .push_bind(bank)
+                .push_bind(doc.original_text.as_deref())
+                .push_bind(doc.content_hash.as_deref())
+                .push_bind(doc.retain_params.as_ref())
+                .push_bind(&doc.tags)
+                .push_bind(created);
+        });
+        query.push(" ON CONFLICT(id,bank_id) DO UPDATE SET original_text=EXCLUDED.original_text,content_hash=EXCLUDED.content_hash,retain_params=EXCLUDED.retain_params,tags=EXCLUDED.tags,file_storage_key=NULL,file_original_name=NULL,file_content_type=NULL,updated_at=clock_timestamp(),created_at=EXCLUDED.created_at");
+        query.build().execute(&mut **tx).await.map_err(db)?;
+        let chunk_table = s.qualify("chunks");
+        if !chunks.is_empty() {
+            let chunk_ids: Vec<_> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+            let documents: Vec<_> = chunks.iter().map(|c| c.document_id.as_str()).collect();
+            let positions: Vec<_> = chunks.iter().map(|c| c.chunk_index).collect();
+            let texts: Vec<_> = chunks.iter().map(|c| c.chunk_text.as_str()).collect();
+            let hashes: Vec<_> = chunks.iter().map(|c| c.content_hash.as_deref()).collect();
+            let updated=sqlx::query(&format!("INSERT INTO {chunk_table} AS current(bank_id,document_id,chunk_id,chunk_index,chunk_text,content_hash) SELECT $1,document,id,position,text,hash FROM unnest($2::text[],$3::text[],$4::int[],$5::text[],$6::text[]) u(document,id,position,text,hash) ON CONFLICT(chunk_id) DO UPDATE SET chunk_text=EXCLUDED.chunk_text,content_hash=EXCLUDED.content_hash WHERE current.bank_id=EXCLUDED.bank_id AND current.document_id=EXCLUDED.document_id"))
+                .bind(bank).bind(documents).bind(chunk_ids).bind(positions).bind(texts).bind(hashes).execute(&mut **tx).await.map_err(db)?.rows_affected();
+            if usize::try_from(updated).ok() != Some(chunks.len()) {
+                return Err(Error::Conflict(
+                    "Chunk identity collides with a different document".into(),
+                ));
+            }
+        }
+        let kept: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_id.as_str()).collect();
+        sqlx::query(&format!("DELETE FROM {chunk_table} WHERE bank_id=$1 AND document_id=ANY($2) AND NOT(chunk_id=ANY($3))")).bind(bank).bind(&ids).bind(kept).execute(&mut **tx).await.map_err(db)?;
+        sqlx::query(&format!(
+            "UPDATE {table} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=ANY($2)"
+        ))
+        .bind(bank)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
     }
 
     async fn write_document_in(
         tx: &mut PgTx,
         s: &Schema<'_>,
         doc: &Document,
+        created_at: Option<Timestamp>,
         projection: &str,
     ) -> Result<PgRow> {
         let table = s.qualify("documents");
         sqlx::query(&format!(
-            "INSERT INTO {table}
+            "INSERT INTO {table} AS d
              (id, bank_id, original_text, content_hash, retain_params, tags,
-              file_storage_key, file_original_name, file_content_type)
-             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 WHERE EXISTS (SELECT 1 FROM {} WHERE bank_id = $2)
+              file_storage_key, file_original_name, file_content_type, created_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,coalesce($10,now()) WHERE EXISTS (SELECT 1 FROM {} WHERE bank_id = $2)
              ON CONFLICT (id, bank_id) DO UPDATE SET
               original_text=EXCLUDED.original_text, content_hash=EXCLUDED.content_hash,
               retain_params=EXCLUDED.retain_params, tags=EXCLUDED.tags,
               file_storage_key=EXCLUDED.file_storage_key, file_original_name=EXCLUDED.file_original_name,
-              file_content_type=EXCLUDED.file_content_type, updated_at=clock_timestamp()
+              file_content_type=EXCLUDED.file_content_type, updated_at=clock_timestamp(),
+              created_at=coalesce($10,d.created_at)
              RETURNING {projection}", s.qualify("banks"),
         ))
         .bind(&doc.id).bind(&doc.bank_id).bind(&doc.original_text).bind(&doc.content_hash)
         .bind(doc.retain_params.as_ref().map(Json)).bind(&doc.tags)
         .bind(&doc.file_storage_key).bind(&doc.file_original_name).bind(&doc.file_content_type)
+        .bind(created_at.map(crate::to_pg_time).transpose()?)
         .fetch_optional(&mut **tx).await.map_err(db)?
         .ok_or_else(|| Error::NotFound("Bank does not exist".into()))
     }
@@ -356,7 +458,9 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<(u64, Vec<MemoryId>)> {
-        self.delete_documents_scoped(s, bank, ids, None).await
+        self.delete_documents_scoped(s, bank, ids, None, false)
+            .await
+            .map(|(deleted, affected, _)| (deleted, affected))
     }
 
     /// Authorize and delete a document under the same bank commit lock.
@@ -369,10 +473,26 @@ impl PgStore {
         id: &str,
         ctx: &hs_core::RequestContext,
     ) -> Result<Option<Vec<MemoryId>>> {
-        let (deleted, affected) = self
-            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx))
+        let (deleted, affected, _) = self
+            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), false)
             .await?;
         Ok((deleted > 0).then_some(affected))
+    }
+
+    /// Delete a visible document and return its retired cloud file keys from the same commit.
+    /// # Errors
+    /// Returns scope or storage errors.
+    pub async fn delete_document_counted_with_files(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        ctx: &hs_core::RequestContext,
+    ) -> Result<(Option<Vec<MemoryId>>, Vec<String>)> {
+        let (deleted, affected, keys) = self
+            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), true)
+            .await?;
+        Ok(((deleted > 0).then_some(affected), keys))
     }
 
     async fn delete_documents_scoped(
@@ -381,44 +501,28 @@ impl PgStore {
         bank: &str,
         ids: &[String],
         ctx: Option<&hs_core::RequestContext>,
-    ) -> Result<(u64, Vec<MemoryId>)> {
+        collect_cloud_files: bool,
+    ) -> Result<(u64, Vec<MemoryId>, Vec<String>)> {
         if ids.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok((0, Vec::new(), Vec::new()));
         }
-        let (deleted, affected) = self
+        let (deleted, affected, keys) = self
             .with_bank_commit(s, bank, async |tx| {
                 if let Some(ctx) = ctx {
                     for id in ids {
                         if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
-                            return Ok((0, Vec::new()));
+                            return Ok((0, Vec::new(), Vec::new()));
                         }
                     }
                 }
-                let units = s.qualify("memory_units");
-                let chunks = s.qualify("chunks");
-                let docs = s.qualify("documents");
-                let affected = sqlx::query_scalar(&format!(
-                    "SELECT m.id FROM {units} m WHERE m.bank_id = $1 AND
-                 (m.document_id = ANY($2) OR m.chunk_id IN (SELECT chunk_id FROM {chunks}
-                  WHERE bank_id = $1 AND document_id = ANY($2))) ORDER BY m.id",
-                ))
-                .bind(bank)
-                .bind(ids)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(db)?;
-                Self::queue_graph_victims_in(tx, s, bank, &affected).await?;
-                crate::retain::invalidate_retain_observations(tx, s, bank, &affected).await?;
-                let deleted = sqlx::query(&format!(
-                    "DELETE FROM {docs} WHERE bank_id = $1 AND id = ANY($2)"
-                ))
-                .bind(bank)
-                .bind(ids)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?
-                .rows_affected();
-                Ok((deleted, affected))
+                let affected = Self::affected_document_units_in(tx, s, bank, ids).await?;
+                let keys = if collect_cloud_files && !self.native_file_storage {
+                    Self::document_file_keys_in(tx, s, bank, ids).await?
+                } else {
+                    Vec::new()
+                };
+                let deleted = Self::delete_document_ids_in(tx, s, bank, ids, &affected).await?;
+                Ok((deleted, affected, keys))
             })
             .await?;
         if !affected.is_empty()
@@ -426,7 +530,67 @@ impl PgStore {
         {
             tracing::warn!(%error, "Could not queue mental models after document deletion");
         }
-        Ok((deleted, affected))
+        Ok((deleted, affected, keys))
+    }
+
+    pub(crate) async fn affected_document_units_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[String],
+    ) -> Result<Vec<MemoryId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let affected = affected_document_units_sql(s, "m.id");
+        sqlx::query_scalar(&format!(
+            "WITH selected AS (SELECT unnest($2::text[]) AS id) {affected} ORDER BY id"
+        ))
+        .bind(bank)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)
+    }
+
+    pub(crate) async fn delete_document_ids_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[String],
+        affected: &[MemoryId],
+    ) -> Result<u64> {
+        Self::delete_document_ids_with_stale_in(tx, s, bank, ids, affected, None).await
+    }
+
+    pub(crate) async fn delete_document_ids_with_stale_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[String],
+        affected: &[MemoryId],
+        stale: Option<&[MemoryId]>,
+    ) -> Result<u64> {
+        Self::queue_graph_victims_in(tx, s, bank, affected).await?;
+        if let Some(stale) = stale {
+            crate::retain::invalidate_known_observations(tx, s, bank, stale).await?;
+        } else {
+            crate::retain::invalidate_retain_observations(tx, s, bank, affected).await?;
+        }
+        Self::delete_document_attachments_in(tx, s, bank, ids).await?;
+        let docs = s.qualify("documents");
+        let files = s.qualify("file_storage");
+        sqlx::query(&format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1 AND id=ANY($2)) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.file_storage_key=f.storage_key AND (d.bank_id<>$1 OR NOT(d.id=ANY($2))))"))
+            .bind(bank).bind(ids).execute(&mut **tx).await.map_err(db)?;
+        Ok(sqlx::query(&format!(
+            "DELETE FROM {docs} WHERE bank_id=$1 AND id=ANY($2)"
+        ))
+        .bind(bank)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?
+        .rows_affected())
     }
 
     /// Check a document and its existing memories against trusted scope under the bank lock.
@@ -461,21 +625,16 @@ impl PgStore {
         // Read visibility is decided by PostgreSQL. Only the union of
         // written tags needs to cross the wire for glob authorization.
         let mut query = QueryBuilder::new(format!(
-            "WITH affected AS (SELECT m.tags FROM {} m WHERE m.bank_id=",
-            s.qualify("memory_units")
+            "WITH selected AS (SELECT id FROM {} WHERE bank_id=",
+            s.qualify("documents")
         ));
         query
             .push_bind(bank)
-            .push(" AND (m.document_id=")
+            .push(" AND id=")
             .push_bind(id)
-            .push(format!(
-                " OR m.chunk_id IN (SELECT chunk_id FROM {} WHERE bank_id=",
-                s.qualify("chunks")
-            ))
-            .push_bind(bank)
-            .push(" AND document_id=")
-            .push_bind(id)
-            .push("))) SELECT ");
+            .push("), affected AS (")
+            .push(affected_document_units_sql(s, "m.tags"))
+            .push(") SELECT ");
         if ctx.has_read_scope() {
             query.push("NOT EXISTS(SELECT 1 FROM affected WHERE NOT (TRUE");
             TagFilter::push_groups_sql(&ctx.tag_scope, &mut query, "tags")?;

@@ -41,6 +41,10 @@ pub(crate) fn register(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::LIST_MEMORIES, list_memories);
     routes.post("/v1/default/banks/{bank_id}/memories/get", get_memories);
     routes.endpoint(&crate::contract::endpoints::GET_MEMORY, get_memory);
+    routes.endpoint(
+        &crate::contract::endpoints::UPDATE_MEMORY,
+        local(update_memory),
+    );
     routes.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/history",
         history,
@@ -328,10 +332,19 @@ struct IdList {
 
 async fn lookup(s: &AppState, path: &BankPath, ids: &[Uuid]) -> ApiResult<BTreeMap<Uuid, Value>> {
     path.require_bank()?;
+    let schema = s.schema(&path.ctx)?;
     let mut read = s
         .store
-        .lookup_memories_scoped(&s.schema(&path.ctx)?, &path.bank, ids, &path.scope())
+        .lookup_memories_scoped(&schema, &path.bank, ids, &path.scope())
         .await?;
+    let visible_ids: Vec<_> = read.items.iter().map(|(id, _, _)| *id).collect();
+    let mut attachments = if visible_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        s.store
+            .attachments_for_memories(&schema, &path.bank, &visible_ids, &path.ctx.tag_scope)
+            .await?
+    };
     for source in read.sources.values_mut() {
         iso_fields(source, &["occurred_start", "mentioned_at"]);
     }
@@ -340,6 +353,9 @@ async fn lookup(s: &AppState, path: &BankPath, ids: &[Uuid]) -> ApiResult<BTreeM
         .into_iter()
         .map(|(id, sources, item)| {
             let mut item = detail_item(item);
+            if let Some(rows) = attachments.remove(&id.to_string()) {
+                item["attachments"] = json!(crate::files::attachment_payloads(&path.bank, rows));
+            }
             let related = sources
                 .iter()
                 .filter_map(|id| read.sources.get(id))
@@ -384,6 +400,19 @@ pub(crate) async fn get_memory(State(s): State<Arc<AppState>>, path: BankPath) -
         missing(&format!("Memory unit '{id}' not found"))
     })?))
 }
+pub(crate) async fn update_memory(
+    State(s): State<Arc<AppState>>,
+    path: BankPath,
+    ApiJson(changes): ApiJson<hs_engine::retain::MemoryPatch>,
+) -> Payload {
+    path.require_bank()?;
+    let id = memory_id(path.name("memory_id")?)?;
+    s.engine
+        .curate_memory(&path.bank, id, &changes, &path.ctx)
+        .await?;
+    get_memory(State(s), path).await
+}
+
 async fn history(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = memory_id(path.name("memory_id")?)?;
     path.require_bank()?;

@@ -40,15 +40,29 @@ enum TaskKind {
     Retain,
     VectorMaintenance,
     Webhook,
+    FileRetain,
+    DeleteDocuments,
+    DocumentExport,
+    DocumentImport,
+    BankExport,
+    BankImport,
+    BankClone,
 }
 impl TaskKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 13] = [
         Self::Consolidation,
         Self::GraphMaintenance,
         Self::MentalModelRefresh,
         Self::Retain,
         Self::VectorMaintenance,
         Self::Webhook,
+        Self::FileRetain,
+        Self::DeleteDocuments,
+        Self::DocumentExport,
+        Self::DocumentImport,
+        Self::BankExport,
+        Self::BankImport,
+        Self::BankClone,
     ];
     const fn index(self) -> usize {
         self as usize
@@ -61,6 +75,13 @@ impl TaskKind {
             Self::Retain => &["retain", "batch_retain"],
             Self::VectorMaintenance => &["vector_index_maintenance"],
             Self::Webhook => &["webhook_delivery"],
+            Self::FileRetain => &["file_convert_retain"],
+            Self::DeleteDocuments => &["delete_documents"],
+            Self::DocumentExport => &["export_documents"],
+            Self::DocumentImport => &["import_documents"],
+            Self::BankExport => &["export_bank"],
+            Self::BankImport => &["import_bank"],
+            Self::BankClone => &["clone_bank"],
         }
     }
     fn parse(wire: &str) -> Option<Self> {
@@ -70,11 +91,18 @@ impl TaskKind {
     }
     fn timeout(self, config: &HindsightConfig) -> Option<Duration> {
         let seconds = match self {
-            Self::Retain => config.retain_wall_timeout,
+            Self::Retain | Self::FileRetain => config.retain_wall_timeout,
             Self::Consolidation => config.consolidation_wall_timeout,
             Self::MentalModelRefresh => config.reflect_wall_timeout,
             Self::Webhook => 600,
-            Self::VectorMaintenance | Self::GraphMaintenance => 7200,
+            Self::VectorMaintenance
+            | Self::GraphMaintenance
+            | Self::DeleteDocuments
+            | Self::DocumentExport
+            | Self::DocumentImport
+            | Self::BankExport
+            | Self::BankImport
+            | Self::BankClone => 7200,
         };
         u64::try_from(seconds)
             .ok()
@@ -799,7 +827,10 @@ async fn execute_claim(
         ..RequestContext::internal(name)
     };
     let mut authorization = Ok(());
-    if !matches!(kind, TaskKind::MentalModelRefresh | TaskKind::Retain) {
+    if !matches!(
+        kind,
+        TaskKind::MentalModelRefresh | TaskKind::Retain | TaskKind::FileRetain
+    ) {
         authorization = hs_core::QueuedAuthorization::restore(op.task_payload.as_ref(), &mut ctx);
     }
     let execution = Box::pin(async {
@@ -896,6 +927,19 @@ async fn dispatch(
                     }))
                 }
             }
+        }
+        TaskKind::FileRetain => {
+            Transition::completed(&Box::pin(engine.run_queued_file_retain(bank, op, ctx)).await?)
+        }
+        TaskKind::DeleteDocuments => {
+            Transition::completed(&engine.run_queued_delete_documents(bank, op, ctx).await?)
+        }
+        TaskKind::DocumentExport
+        | TaskKind::DocumentImport
+        | TaskKind::BankExport
+        | TaskKind::BankImport
+        | TaskKind::BankClone => {
+            Transition::completed(&Box::pin(engine.run_queued_transfer(bank, op, ctx)).await?)
         }
         TaskKind::Webhook => webhook::deliver(sender, engine, schema, op, ctx).await,
         TaskKind::VectorMaintenance => Transition::completed(
@@ -1006,13 +1050,19 @@ mod tests {
         );
     }
 
+    fn slots(first: [usize; 6]) -> SlotCounts {
+        let mut counts = SlotCounts::default();
+        counts[..first.len()].copy_from_slice(&first);
+        counts
+    }
+
     #[test]
     fn reservations_preserve_capacity_for_other_job_types() {
         let limits = SlotLimits {
             total: 10,
-            reservations: [2, 0, 0, 1, 0, 0],
+            reservations: slots([2, 0, 0, 1, 0, 0]),
         };
-        let counts = [3, 0, 0, 0, 0, 2];
+        let counts = slots([3, 0, 0, 0, 0, 2]);
         let slots = limits.available(&counts);
         assert_eq!(slots.total, 5);
         assert_eq!(slots.shared, 4);
@@ -1030,14 +1080,14 @@ mod tests {
         ];
         let limits = SlotLimits {
             total: 3,
-            reservations: [1, 0, 0, 1, 0, 0],
+            reservations: slots([1, 0, 0, 1, 0, 0]),
         };
-        let shared_busy = limits.available(&[0, 0, 0, 1, 0, 1]);
+        let shared_busy = limits.available(&slots([0, 0, 0, 1, 0, 1]));
         assert_eq!(shared_busy.shared, 0);
         assert_eq!(shared_busy.probe_types(&all).as_ref(), ["consolidation"]);
-        let shared_free = limits.available(&[0, 0, 0, 1, 0, 0]);
+        let shared_free = limits.available(&slots([0, 0, 0, 1, 0, 0]));
         assert_eq!(shared_free.probe_types(&all).as_ref(), all);
-        let full = limits.available(&[1, 0, 0, 1, 0, 1]);
+        let full = limits.available(&slots([1, 0, 0, 1, 0, 1]));
         assert_eq!(full.total, 0);
         assert_eq!(full.probe_types(&all).as_ref(), [] as [&str; 0]);
     }

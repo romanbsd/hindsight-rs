@@ -389,20 +389,10 @@ fn attachments(
 }
 
 fn attachment_base(bank: &str) -> String {
-    format!("/v1/default/banks/{}/attachments/", path_segment(bank))
-}
-
-fn path_segment(value: &str) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            result.push(char::from(byte));
-        } else {
-            let _ = write!(result, "%{byte:02X}");
-        }
-    }
-    result
+    format!(
+        "/v1/default/banks/{}/attachments/",
+        crate::files::key_segment(bank)
+    )
 }
 
 fn select_sources<'a>(

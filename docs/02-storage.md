@@ -68,6 +68,7 @@ foreign key to `banks`; bank deletion handles them explicitly. Summary:
 | `knowledge_pages` | folder/page tree (`kind` folder\|page, `mental_model_id`) | doc 09 |
 | `directives` | hard rules for reflect | |
 | `async_operations` | task queue + status (`pending/processing/completed/failed/cancelled`), `task_payload` jsonb, `worker_id`, `claimed_at`, `retry_count`, `next_retry_at`, `serialization_key`, `result_metadata` | doc 10 |
+| `document_delete_runs`, `document_delete_targets`, `document_delete_evidence` | Native operation-scoped bulk-delete selection, progress and distinct evidence (D-104), cascade with the owning operation | doc 14 |
 | `webhooks` | per-bank or global (bank_id NULL) subscriptions; `http_config` jsonb | doc 10 |
 | `audit_log`, `llm_requests` | observability rows | doc 16 |
 | `bank_stats_cache` | cached counters | |
@@ -158,6 +159,10 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   the read savings, write overhead and index sizes. Migration 0007 adds a partial
   bank/model index for ranked knowledge-page lookup (D-098). Doc 12 records
   the bounded lookup and index measurements.
+  Migration 0008 adds operation-scoped bulk-document-delete recovery state (D-104).
+  Delete progress, remaining target IDs and distinct evidence commit with each
+  deletion batch. Evidence and target rows are released at completion; deleting
+  the operation also removes its checkpoint. Doc 14 records the write cost.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
   where appropriate. The baseline deliberately fails on conflicts with an unrecognized

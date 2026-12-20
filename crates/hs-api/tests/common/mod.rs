@@ -37,6 +37,8 @@ impl Embedder for EmbeddingFixture {
 pub struct Fixture {
     pub router: Router,
     pub store: Arc<PgStore>,
+    #[allow(dead_code)] // Shared fixtures expose the engine for worker-driven tests.
+    pub engine: Arc<MemoryEngine>,
     pub schema: String,
     state: Arc<hs_api::AppState>,
 }
@@ -54,6 +56,14 @@ pub async fn fixture_with_extensions(
     configure: impl FnOnce(&mut HindsightConfig),
     extensions: hs_engine::ext::ExtensionSet,
 ) -> Fixture {
+    fixture_with_embedder(configure, extensions, Arc::new(EmbeddingFixture)).await
+}
+
+pub async fn fixture_with_embedder(
+    configure: impl FnOnce(&mut HindsightConfig),
+    extensions: hs_engine::ext::ExtensionSet,
+    embedder: Arc<dyn Embedder>,
+) -> Fixture {
     let mut config: HindsightConfig =
         serde_json::from_value(json!({"llm":{"provider":"none"},"reranker_provider":"none"}))
             .unwrap();
@@ -66,15 +76,12 @@ pub async fn fixture_with_extensions(
     let store = Arc::new(PgStore::connect(&config).await.unwrap());
     let schema = Schema::new(&config.database_schema).unwrap();
     store.migrate(&schema).await.unwrap();
-    store.ensure_embedding_dimension(&schema, 3).await.unwrap();
+    store
+        .ensure_embedding_dimension(&schema, embedder.dimension())
+        .await
+        .unwrap();
     let engine = Arc::new(
-        MemoryEngine::with_extensions(
-            store.clone(),
-            config.clone(),
-            Arc::new(EmbeddingFixture),
-            extensions,
-        )
-        .unwrap(),
+        MemoryEngine::with_extensions(store.clone(), config.clone(), embedder, extensions).unwrap(),
     );
     engine.initialize_tenants().await.unwrap();
     let state = hs_api::AppState::new(
@@ -88,6 +95,7 @@ pub async fn fixture_with_extensions(
     Fixture {
         router: hs_api::router(state.clone()).unwrap(),
         store,
+        engine,
         schema: config.database_schema.clone(),
         state,
     }

@@ -136,6 +136,18 @@ pub(crate) mod endpoints {
         None,
         StatusCode::OK,
     );
+    pub(crate) static UPDATE_MEMORY: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories/{memory_id}",
+        Method::PATCH,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static UPDATE_DOCUMENT: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/documents/{document_id}",
+        Method::PATCH,
+        None,
+        StatusCode::OK,
+    );
     pub(crate) static LIST_TAGS: Endpoint = Endpoint::new(
         "/v1/default/banks/{bank_id}/tags",
         Method::GET,
@@ -316,6 +328,37 @@ impl Routes {
         self.admissions.insert(path, lane);
     }
 
+    /// Register a wildcard capture under its `OpenAPI` parameter spelling.
+    pub fn get_path<H, T>(&mut self, spec_path: &'static str, route_path: &'static str, handler: H)
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        assert!(operation(spec_path, "get").is_some());
+        self.router = std::mem::take(&mut self.router).route(route_path, routing::get(handler));
+        self.operations.insert((spec_path, "get"));
+    }
+
+    /// Multipart handlers enforce their own aggregate byte limits.
+    pub fn post_multipart<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+        lane: Option<AdmissionLane>,
+    ) where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.add(
+            path,
+            "post",
+            routing::post(handler).layer(axum::extract::DefaultBodyLimit::disable()),
+        );
+        if let Some(lane) = lane {
+            self.admissions.insert(path, lane);
+        }
+    }
+
     pub fn endpoint<H, T>(&mut self, endpoint: &'static Endpoint, handler: H)
     where
         H: Handler<T, Arc<AppState>>,
@@ -425,7 +468,17 @@ pub(crate) struct OperationPolicy {
 
 impl OperationPolicy {
     pub fn new(name: &'static str, write_default: bool) -> Self {
-        let (write, creates, scope, precheck) = match name {
+        let precheck = match name {
+            "create_mental_model" => Some("mental_model_create"),
+            "dry_run_extract_memories" => Some("dry_run_extract"),
+            "file_retain" => Some("files_retain"),
+            "recall" | "recall_memories" => Some("recall"),
+            "reflect" => Some("reflect"),
+            "refresh_mental_model" => Some("mental_model_refresh"),
+            "retain" | "retain_memories" | "sync_retain" => Some("retain"),
+            _ => None,
+        };
+        let (write, creates, scope) = match name {
             "clear_memory_observations"
             | "clear_mental_model"
             | "delete_directive"
@@ -434,36 +487,35 @@ impl OperationPolicy {
             | "delete_mental_model"
             | "delete_page_node"
             | "reprocess_document"
+            | "update_document"
+            | "update_memory"
+            | "invalidate_memory"
             | "update_directive"
             | "update_knowledge_node"
             | "update_mental_model"
-            | "update_page_node" => (write_default, false, ScopedAccess::Write, None),
+            | "update_page_node"
+            | "refresh_mental_model" => (write_default, false, ScopedAccess::Write),
             "create_bank" | "create_or_update_bank" => {
-                (write_default, true, ScopedAccess::Unrestricted, None)
+                (write_default, true, ScopedAccess::Unrestricted)
             }
             "create_directive"
             | "create_knowledge_folder"
             | "create_knowledge_page"
             | "create_page"
-            | "create_page_folder" => (write_default, true, ScopedAccess::Write, None),
-            "create_mental_model" => (
-                write_default,
-                true,
-                ScopedAccess::Write,
-                Some("mental_model_create"),
-            ),
-            "dry_run_extract_memories" => (
-                false,
-                false,
-                ScopedAccess::Unrestricted,
-                Some("dry_run_extract"),
-            ),
+            | "create_page_folder"
+            | "create_mental_model"
+            | "file_retain"
+            | "retain"
+            | "retain_memories"
+            | "sync_retain" => (write_default, true, ScopedAccess::Write),
             "dry_run_refresh_mental_model"
             | "export_knowledge_base"
             | "export_pages"
             | "get_chunk"
             | "get_directive"
             | "get_document"
+            | "get_document_history"
+            | "get_bank_attachment"
             | "get_entity"
             | "get_entity_graph"
             | "get_graph"
@@ -488,27 +540,23 @@ impl OperationPolicy {
             | "list_tags"
             | "search_knowledge_base"
             | "search_mental_models"
-            | "search_pages" => (false, false, ScopedAccess::Read, None),
-            "file_retain" => (
-                write_default,
-                false,
-                ScopedAccess::Unrestricted,
-                Some("files_retain"),
-            ),
-            "get_bank" | "get_bank_stats" | "get_operation" | "list_operations"
-            | "preview_prompt" => (false, false, ScopedAccess::Unrestricted, None),
-            "recall" | "recall_memories" => (false, false, ScopedAccess::Read, Some("recall")),
-            "reflect" => (false, false, ScopedAccess::Read, Some("reflect")),
-            "refresh_mental_model" => (
-                write_default,
-                false,
-                ScopedAccess::Write,
-                Some("mental_model_refresh"),
-            ),
-            "retain" | "retain_memories" | "sync_retain" => {
-                (write_default, true, ScopedAccess::Write, Some("retain"))
-            }
-            _ => (write_default, false, ScopedAccess::Unrestricted, None),
+            | "search_pages"
+            | "recall"
+            | "recall_memories"
+            | "reflect" => (false, false, ScopedAccess::Read),
+            "export_documents"
+            | "export_bank_transfer"
+            | "export_bank_template"
+            | "export_documents_sync_removed"
+            | "clone_bank"
+            | "get_bank"
+            | "get_bank_stats"
+            | "get_operation"
+            | "list_operations"
+            | "preview_prompt"
+            | "dry_run_extract_memories" => (false, false, ScopedAccess::Unrestricted),
+            "import_documents" | "import_bank_template" => (true, true, ScopedAccess::Unrestricted),
+            _ => (write_default, false, ScopedAccess::Unrestricted),
         };
         Self {
             name,
@@ -535,6 +583,19 @@ pub(crate) struct Operation {
     pub(crate) body_fields: Option<&'static serde_json::Map<String, Value>>,
     pub(crate) required_body_fields: Vec<&'static str>,
     pub(crate) body_required: bool,
+}
+
+impl Operation {
+    // D-104: accept the documented native curation extensions in addition to
+    // the pinned Python request schema.
+    pub(crate) fn accepts_native_body_field(&self, field: &str) -> bool {
+        matches!(
+            (self.policy.name, field),
+            ("update_memory", "tags")
+                | ("update_document", "metadata" | "context")
+                | ("delete_documents", "start_date" | "end_date")
+        )
+    }
 }
 type MethodIndex = BTreeMap<&'static str, Operation>;
 static OPERATIONS: OnceLock<BTreeMap<&'static str, MethodIndex>> = OnceLock::new();

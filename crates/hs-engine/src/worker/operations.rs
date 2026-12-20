@@ -116,12 +116,19 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
         let schema = self.schema(&ctx)?;
-        match self
+        let (outcome, key) = self
             .store
-            .delete_terminal_operation(&schema, bank, id)
-            .await?
-        {
-            DeleteOperationOutcome::Deleted => Ok(true),
+            .delete_terminal_operation_with_archive(&schema, bank, id)
+            .await?;
+        match outcome {
+            DeleteOperationOutcome::Deleted => {
+                if let Some(key) = key
+                    && let Err(error) = self.delete_bank_file(bank, &key, &ctx).await
+                {
+                    tracing::warn!(%error,"Could not delete operation export archive");
+                }
+                Ok(true)
+            }
             DeleteOperationOutcome::Missing => Ok(false),
             DeleteOperationOutcome::Protected => Err(Error::Conflict(
                 "Operation is active or belongs to an active batch".into(),

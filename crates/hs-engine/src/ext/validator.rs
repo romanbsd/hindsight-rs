@@ -298,6 +298,9 @@ impl MemoryEngine {
         let canonical = match operation {
             "retain_memories" | "sync_retain" => "retain",
             "recall_memories" => "recall",
+            "invalidate_memory" => "update_memory",
+            "export_bank_transfer" => "export_documents",
+            "import_bank_transfer" => "import_documents",
             other => other,
         };
         if ctx
@@ -353,6 +356,27 @@ impl MemoryEngine {
             }
         }
         Ok(())
+    }
+
+    /// Apply a write gate for an engine operation whose transport has not already resolved access.
+    pub(crate) async fn authorize_document_mutation(
+        &self,
+        bank: &str,
+        operation: &str,
+        ctx: &mut RequestContext,
+    ) -> Result<()> {
+        if ctx.internal {
+            return Ok(());
+        }
+        let schema = self.schema(ctx)?;
+        if ctx
+            .resolved_access
+            .as_ref()
+            .is_some_and(|resolved| resolved.covers(ctx, schema.as_str(), bank, operation))
+        {
+            return Ok(());
+        }
+        self.authorize_bank(bank, operation, true, false, ctx).await
     }
 
     /// Invoke the model-specific read gate before fetching its contents.

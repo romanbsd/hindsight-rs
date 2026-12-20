@@ -1,12 +1,16 @@
 //! Retain source items, extract facts and commit them to the bank.
 
+mod attachments;
 mod chunk;
+mod curation;
 mod defense;
 mod dry_run;
 mod entities;
 mod extract;
 mod normalize;
 mod plan;
+mod transfer_bridge;
+pub(crate) use transfer_bridge::{PreparedTransferDocument, transfer_date};
 mod types;
 mod validation;
 
@@ -46,11 +50,12 @@ use self::{
     plan::{DocumentInput, Plan, PlannedChunk},
     types::{Item, QueuedItemRef, QueuedTask, clean, merge_usage, positive},
 };
+pub use curation::MemoryPatch;
 pub use dry_run::{DryRunExtractRequest, DryRunExtractionResult, ExtractedFact, ExtractionChunk};
 pub use extract::ChunkPrompt;
 pub use types::{
-    Content, ContentBlock, EntityInput, RetainItem, RetainOptions, RetainOutcome, TimestampArg,
-    UpdateMode,
+    AttachmentSource, Content, ContentBlock, EntityInput, RetainItem, RetainOptions, RetainOutcome,
+    TimestampArg, UpdateMode,
 };
 
 /// The rendered retain prompts and output schema for one extraction request.
@@ -123,7 +128,19 @@ impl MemoryEngine {
             .validate_retain_input(bank, items, &opts, &mut ctx)
             .await?;
         let result = self.retain(bank, items, &opts, &ctx, None, config).await;
-        if let (Some(validator), Ok(response)) = (self.validator(), &result)
+        if let Ok(response) = &result {
+            self.notify_retain_completed(bank, &ctx, response).await;
+        }
+        result
+    }
+
+    async fn notify_retain_completed(
+        &self,
+        bank: &str,
+        ctx: &RequestContext,
+        response: &RetainOutcome,
+    ) {
+        if let Some(validator) = self.validator()
             && !ctx.sub_operation
         {
             self.post(|| {
@@ -146,7 +163,6 @@ impl MemoryEngine {
             })
             .await;
         }
-        result
     }
 
     /// Enqueue an explicit re-extraction of the document in its FIFO sequence.
@@ -296,16 +312,13 @@ impl MemoryEngine {
             return Ok(result);
         }
         let bank_config = self.retain_config(bank, &scoped, config).await?;
-        let groups = self
-            .screen_retain_groups(groups, &request, &bank_config)
+        let (groups, attachments) = self
+            .canonicalize_and_screen_groups(groups, &request, &bank_config)
             .await?;
         let document_tags = opts
             .document_tags
-            .iter()
-            .flatten()
-            .cloned()
-            .map(clean)
-            .collect::<Vec<_>>();
+            .as_ref()
+            .map_or_else(Vec::new, |tags| tags.iter().cloned().map(clean).collect());
         let now = Timestamp::now();
         let prepared = prepare_items(
             groups,
@@ -343,6 +356,7 @@ impl MemoryEngine {
                 bank_identity,
                 operation,
                 ctx: &scoped,
+                attachments: attachments.get(id).map_or(&[][..], Vec::as_slice),
             };
             if let Some(progress) = &checkpoint
                 && progress.facts_committed_document_ids.contains(id)
@@ -391,6 +405,50 @@ impl MemoryEngine {
             return Ok((Some(bank.internal_id), None));
         }
         Ok((None, None))
+    }
+
+    /// Replay a completed file retain from durable fact IDs, without consulting source text.
+    /// The legacy or incomplete checkpoint path still uses the original retain recovery.
+    pub(crate) async fn replay_completed_file_retain(
+        &self,
+        bank: &str,
+        item: RetainItem,
+        opts: &RetainOptions,
+        ctx: &RequestContext,
+    ) -> Result<Option<RetainOutcome>> {
+        // A user-facing validator may inspect or enrich the original body.
+        if !ctx.internal && !ctx.sub_operation && self.validator().is_some() {
+            return Ok(None);
+        }
+        let mut ctx = self.context(ctx);
+        ctx.check_cancelled()?;
+        validate_bank(bank)?;
+        let items = self
+            .validate_retain_input(bank, vec![item], opts, &mut ctx)
+            .await?;
+        let schema = self.schema(&ctx)?;
+        let request = RetainRequestScope {
+            schema: &schema,
+            bank,
+            operation: opts.operation_id.or(ctx.operation_id),
+            ctx: &ctx,
+        };
+        let groups = group_items(items)?;
+        let (_, checkpoint) = self.retain_bank_state(&request, false).await?;
+        let mut response = RetainOutcome {
+            unit_ids: vec![Vec::new(); 1],
+            processed_content_tokens: Some(0),
+            ..RetainOutcome::default()
+        };
+        if self
+            .try_replay_completed(&request, &groups, checkpoint.as_ref(), &mut response)
+            .await?
+        {
+            self.notify_retain_completed(bank, &ctx, &response).await;
+            Ok(Some(response))
+        } else {
+            Ok(None)
+        }
     }
 
     // Current queued retains carry one complete document. A durable completed
@@ -530,11 +588,19 @@ impl MemoryEngine {
                     prior.retain_params == plan.document.retain_params
                         && prior.tags == plan.document.tags
                 });
+            let attachments = self.attachment_reader(scope, &plan).await?;
             let result = if streaming {
-                self.stream_document(scope, &plan, position).await
+                self.stream_document(scope, &plan, attachments.as_ref(), position)
+                    .await
             } else {
                 let prepared = self
-                    .prepare(scope, &plan, &plan.windows, position + plan.recovered)
+                    .prepare(
+                        scope,
+                        &plan,
+                        attachments.as_ref(),
+                        &plan.windows,
+                        position + plan.recovered,
+                    )
                     .await?;
                 let mut outcome = Committed::new(scope.input.items.len(), &plan);
                 let window = CommitWindow {
@@ -561,6 +627,7 @@ impl MemoryEngine {
         &self,
         scope: &CommitScope<'_>,
         plan: &Plan,
+        attachments: Option<&attachments::AttachmentReader<'_>>,
         position: usize,
     ) -> Result<Committed> {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<(Range<usize>, Prepared)>(1);
@@ -569,7 +636,13 @@ impl MemoryEngine {
             for range in &plan.windows {
                 let permit = sender.reserve().await.map_err(|_| Error::Cancelled)?;
                 let prepared = self
-                    .prepare(scope, plan, std::slice::from_ref(range), offset)
+                    .prepare(
+                        scope,
+                        plan,
+                        attachments,
+                        std::slice::from_ref(range),
+                        offset,
+                    )
                     .await?;
                 offset += prepared.facts.len();
                 permit.send((range.clone(), prepared));
@@ -631,6 +704,7 @@ impl MemoryEngine {
         &self,
         scope: &CommitScope<'_>,
         plan: &Plan,
+        attachments: Option<&attachments::AttachmentReader<'_>>,
         windows: &[Range<usize>],
         position: usize,
     ) -> Result<Prepared> {
@@ -640,8 +714,12 @@ impl MemoryEngine {
         let maximum_bytes = positive(first.retain_memory_budget_mb, "RETAIN_MEMORY_BUDGET_MB")?
             .saturating_mul(1024 * 1024);
         let width = self.embedder.dimension();
-        let budget = MemoryBudget::new(maximum_bytes);
+        let budget =
+            MemoryBudget::new(maximum_bytes.saturating_sub(
+                attachments.map_or(0, attachments::AttachmentReader::reserved_bytes),
+            ));
         let extractor = Extractor {
+            attachments,
             model: &self.models.retain,
             permits: &self.llm_slots,
             ctx: scope.ctx,
@@ -833,7 +911,7 @@ impl MemoryEngine {
         let new_ids = batch.ids();
         let encoded = self.store.encode_fact_batch(bank, &batch)?;
         let links = build_links(&prepared.facts, new_ids, &neighbors, within);
-        let (part, ann) = self
+        let (part, ann, removed_files) = self
             .store
             .with_bank_commit(schema, bank, async |tx| {
                 scope.ctx.check_cancelled()?;
@@ -843,7 +921,15 @@ impl MemoryEngine {
                 {
                     return Err(Error::NotFound("Document not found".into()));
                 }
-                let version = persist_document(tx, scope, plan, &window).await?;
+                let (version, removed_observations) =
+                    persist_document(tx, scope, plan, &window).await?;
+                let observations_removed = if scope.operation.is_some() {
+                    hs_store::ObservationIdSample::of(removed_observations)
+                } else {
+                    hs_store::ObservationIdSample::default()
+                };
+                self.commit_attachments_in(tx, schema, scope.attachments)
+                    .await?;
                 let reclassified = persist_chunks(tx, scope, plan, &window).await?;
                 let entity_ids = entities.apply(&self.store, tx, schema, bank).await?;
                 let entity_rows: Vec<_> = entity_ids.iter().map(Vec::as_slice).collect();
@@ -874,8 +960,16 @@ impl MemoryEngine {
                     new_ids,
                     version,
                     mutated,
+                    observations_removed,
                 };
                 let ann = persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
+                let removed_files = if window.final_part
+                    && (plan.prior.is_some() || !scope.attachments.is_empty())
+                {
+                    PgStore::prune_document_attachments_in(tx, schema, bank, input.id).await?
+                } else {
+                    Vec::new()
+                };
                 if window.final_part {
                     self.store
                         .queue_retain_events_in(
@@ -888,9 +982,11 @@ impl MemoryEngine {
                         )
                         .await?;
                 }
-                Ok((part, ann))
+                Ok((part, ann, removed_files))
             })
             .await?;
+        self.cleanup_unreferenced_files(bank, &removed_files, scope.ctx)
+            .await;
         let PartCommit {
             version, mutated, ..
         } = part;
@@ -1014,7 +1110,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
         config: Option<&Arc<HindsightConfig>>,
     ) -> Result<Vec<OperationId>> {
-        let work = self
+        let (work, attachments) = self
             .prepare_async_retain(bank, items, opts, ctx, config)
             .await?;
         if work.is_empty() {
@@ -1023,11 +1119,14 @@ impl MemoryEngine {
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
         self.store
-            .ensure_bank(&schema, bank, &BankDefaults::default())
-            .await?;
-        self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 scoped.check_cancelled()?;
+                self.store
+                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                    .await?;
+                for data in attachments.values() {
+                    self.commit_attachments_in(tx, &schema, data).await?;
+                }
                 PgStore::insert_operations_in(tx, &schema, bank, &work).await
             })
             .await
@@ -1075,7 +1174,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<(OperationId, Option<u64>)> {
         let parent = opts.operation_id.unwrap_or_else(Uuid::new_v4);
-        let work = self
+        let (work, attachments) = self
             .prepare_async_retain(bank, items, opts, ctx, None)
             .await?;
         if work.is_empty() {
@@ -1092,7 +1191,16 @@ impl MemoryEngine {
                 self.store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
-                PgStore::insert_batch_retain_receipt_in(tx, &schema, bank, parent, &work).await
+                let count =
+                    PgStore::insert_batch_retain_receipt_in(tx, &schema, bank, parent, &work)
+                        .await?;
+                // A parent replay does not accept fresh children or attachments.
+                if PgStore::operation_exists_in(tx, &schema, bank, work[0].id).await? {
+                    for data in attachments.values() {
+                        self.commit_attachments_in(tx, &schema, data).await?;
+                    }
+                }
+                Ok(count)
             })
             .await?;
         Ok((parent, count))
@@ -1105,11 +1213,11 @@ impl MemoryEngine {
         mut opts: RetainOptions,
         ctx: &RequestContext,
         config: Option<&Arc<HindsightConfig>>,
-    ) -> Result<Vec<NewOperation>> {
+    ) -> Result<(Vec<NewOperation>, attachments::AttachmentBatch)> {
         ctx.check_cancelled()?;
         validate_bank(bank)?;
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), attachments::AttachmentBatch::new()));
         }
         let mut scoped = self.context(ctx);
         let items = self
@@ -1118,8 +1226,8 @@ impl MemoryEngine {
         let schema = self.schema(&scoped)?;
         let config = self.retain_config(bank, &scoped, config).await?;
         positive(config.retain_batch_tokens, "RETAIN_BATCH_TOKENS")?;
-        let groups = self
-            .screen_retain_groups(
+        let (groups, mut pending_attachments) = self
+            .canonicalize_and_screen_groups(
                 group_items(items)?,
                 &RetainRequestScope {
                     schema: &schema,
@@ -1139,6 +1247,7 @@ impl MemoryEngine {
         let mut configs = HashMap::new();
         let mut checked_labels = HashSet::new();
         let mut work = Vec::with_capacity(groups.len());
+        let mut attachments = attachments::AttachmentBatch::new();
         for (id, items) in groups {
             let mut batch = Vec::with_capacity(items.len());
             for (_, item) in items {
@@ -1163,8 +1272,11 @@ impl MemoryEngine {
             }
             // D-069: keep each document intact. The worker partitions extraction internally.
             work.push(queued(bank, &id, &batch, &opts, &scoped)?);
+            if let Some(data) = pending_attachments.remove(&id) {
+                attachments.insert(id, data);
+            }
         }
-        Ok(work)
+        Ok((work, attachments))
     }
 
     /// Execute a queued Doc 05 retain with the worker's request context.
@@ -1227,6 +1339,7 @@ struct RetainRequestScope<'a> {
 }
 
 struct CommitScope<'a> {
+    attachments: &'a [attachments::AttachmentData],
     schema: &'a Schema<'a>,
     input: &'a DocumentInput<'a>,
     bank_identity: Uuid,
@@ -1388,15 +1501,7 @@ impl PreparedFact {
         let item = &input.items[self.item];
         let tags = validation::fact_tags(item, &self.fact);
         let fact = &self.fact;
-        let text_signals = (!fact.entities.is_empty()).then(|| {
-            Cow::Owned(
-                fact.entities
-                    .iter()
-                    .map(|entity| entity.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        });
+        let text_signals = fact.text_signals().map(Cow::Owned);
         FactWrite {
             document_id: Some(input.id),
             text: &fact.text,
@@ -1497,7 +1602,7 @@ async fn persist_document(
     scope: &CommitScope<'_>,
     plan: &Plan,
     window: &CommitWindow<'_>,
-) -> Result<DocumentVersion> {
+) -> Result<(DocumentVersion, Vec<MemoryId>)> {
     let schema = scope.schema;
     let input = scope.input;
     let bank = input.bank;
@@ -1512,12 +1617,13 @@ async fn persist_document(
     .await?;
     PgStore::require_worker_claim_in(tx, schema, bank, scope.ctx.worker_claim.as_ref()).await?;
     PgStore::queue_graph_victims_in(tx, schema, bank, window.remove).await?;
-    PgStore::remove_retain_facts_in(tx, schema, bank, window.remove).await?;
-    if window.write_document {
+    let removed = PgStore::remove_retain_facts_in(tx, schema, bank, window.remove).await?;
+    let version = if window.write_document {
         PgStore::upsert_retain_document_in(tx, schema, &plan.document).await
     } else {
         PgStore::touch_retain_document_in(tx, schema, bank, input.id).await
-    }
+    }?;
+    Ok((version, removed))
 }
 
 async fn persist_chunks(
@@ -1581,6 +1687,7 @@ struct PartCommit<'a> {
     new_ids: &'a [MemoryId],
     version: DocumentVersion,
     mutated: bool,
+    observations_removed: hs_store::ObservationIdSample,
 }
 
 async fn persist_checkpoint(
@@ -1593,6 +1700,24 @@ async fn persist_checkpoint(
 ) -> Result<Option<RetainAnnCheckpoint>> {
     let input = scope.input;
     let written = outcome.written + outcome.recovered + part.new_ids.len();
+    if let Some(operation) = scope.operation {
+        let kind = if input.reprocess.is_some() {
+            "reprocess"
+        } else if input
+            .items
+            .first()
+            .is_some_and(|item| item.input.update_mode == Some(UpdateMode::Append))
+        {
+            "append"
+        } else {
+            "retain"
+        };
+        let mut event = hs_store::DocumentEvent::new(input.id, kind);
+        event.facts_added = part.new_ids.len();
+        event.facts_removed = window.remove.len();
+        event.observations_removed = part.observations_removed.clone();
+        PgStore::append_document_event_in(tx, scope.schema, input.bank, operation, &event).await?;
+    }
     if window.final_part {
         let completed = RetainCompleted {
             unit_ids: &outcome.unit_ids,
@@ -1796,8 +1921,8 @@ async fn within_batch(
     .await?
 }
 
-fn build_links(
-    facts: &[PreparedFact],
+fn build_links<'a>(
+    facts: impl IntoIterator<Item = &'a PreparedFact>,
     ids: &[MemoryId],
     neighbors: &[RetainNeighbor],
     within: Vec<(usize, usize, f64)>,
@@ -1822,7 +1947,7 @@ fn build_links(
         }
     }
     let mut times = [Vec::new(), Vec::new()];
-    for (index, fact) in facts.iter().enumerate() {
+    for (index, fact) in facts.into_iter().enumerate() {
         if let Some(at) = fact.dates.start.or(fact.dates.mentioned).or(fact.dates.at) {
             times[usize::from(fact.fact.kind == FactType::Experience)].push((at, index));
         }
@@ -1915,8 +2040,22 @@ fn shift(at: Option<Timestamp>, offset: SignedDuration) -> Result<Option<Timesta
 }
 
 fn augment(fact: &Fact, dates: &FactDates, zone: &TimeZone) -> String {
+    augment_text(
+        &fact.text,
+        fact.entities.iter().map(|entity| entity.text.as_str()),
+        dates,
+        zone,
+    )
+}
+
+fn augment_text<'a>(
+    source: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    dates: &FactDates,
+    zone: &TimeZone,
+) -> String {
     use std::fmt::Write;
-    let mut text = fact.text.clone();
+    let mut text = source.to_owned();
     if let Some(date) = dates.start.or(dates.mentioned) {
         let date = format_readable_date(&date.to_zoned_datetime(zone.clone()));
         if let Some(end) = dates.end.filter(|end| Some(*end) != dates.start) {
@@ -1929,15 +2068,15 @@ fn augment(fact: &Fact, dates: &FactDates, zone: &TimeZone) -> String {
             let _ = write!(text, " (happened in {date})");
         }
     }
-    if !fact.entities.is_empty() {
-        let entities = fact
-            .entities
-            .iter()
-            .map(|entity| entity.text.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let _ = write!(text, " [{}]", entities.join(", "));
+    let mut entities = names.into_iter().collect::<BTreeSet<_>>().into_iter();
+    if let Some(first) = entities.next() {
+        text.push_str(" [");
+        text.push_str(first);
+        for entity in entities {
+            text.push_str(", ");
+            text.push_str(entity);
+        }
+        text.push(']');
     }
     text
 }

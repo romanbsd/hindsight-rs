@@ -1,8 +1,11 @@
 //! Read-only extraction using the retain pipeline's chunking and model normalization.
 
 use super::{
-    ChunkPrompt, Content, Extractor, Item, MemoryBudget, MemoryEngine, RetainItem, RetainProfile,
-    TimestampArg, item_zone, merge_usage, plan, positive, sanitize_item,
+    AttachmentSource, ChunkPrompt, Content, ContentBlock, Extractor, Item, MemoryBudget,
+    MemoryEngine, RetainItem, RetainProfile, TimestampArg,
+    attachments::{AttachmentData, AttachmentReader, canonicalize},
+    chunk::placeholders,
+    item_zone, merge_usage, plan, positive, sanitize_item,
 };
 use hs_core::{
     Error, RequestContext, Result,
@@ -11,7 +14,10 @@ use hs_core::{
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Request-scoped extraction overrides. These never change the bank's configuration.
 #[derive(Debug, Deserialize, Serialize)]
@@ -38,7 +44,15 @@ pub struct ExtractedFact {
     pub occurred_end: Option<String>,
     pub entities: Vec<String>,
     pub chunk_index: usize,
-    pub attachments: Vec<serde_json::Value>,
+    pub attachments: Vec<ExtractedFactAttachment>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExtractedFactAttachment {
+    pub block_index: usize,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub media_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,17 +126,57 @@ impl DryRunExtractRequest {
 }
 
 impl MemoryEngine {
+    fn prepare_dry_run_content(
+        &self,
+        bank: &str,
+        request: &mut DryRunExtractRequest,
+        ctx: &RequestContext,
+    ) -> Result<(Vec<AttachmentData>, Vec<ExtractedFactAttachment>)> {
+        let mut occurrences = Vec::new();
+        if let Content::Blocks(blocks) = &request.content {
+            for (block_index, block) in blocks.iter().enumerate() {
+                let (kind, source) = match block {
+                    ContentBlock::Image { source } => ("image", source),
+                    ContentBlock::File { source, .. } => ("file", source),
+                    ContentBlock::Text { .. } => continue,
+                };
+                let AttachmentSource::Base64 { media_type, .. } = source;
+                occurrences.push(ExtractedFactAttachment {
+                    block_index,
+                    kind,
+                    media_type: media_type.clone(),
+                });
+            }
+        }
+        if !occurrences.is_empty() {
+            self.require_attachment_vision()?;
+        }
+        let mut pending = BTreeMap::new();
+        let content = std::mem::replace(&mut request.content, Content::Text(String::new()));
+        request.content = Content::Text(canonicalize(
+            content,
+            &self.config,
+            &self.schema(ctx)?,
+            bank,
+            "dry-run",
+            &BTreeSet::new(),
+            &mut pending,
+        )?);
+        Ok((pending.into_values().collect(), occurrences))
+    }
+
     /// Extract facts without embeddings, entity resolution, or persistence.
     /// # Errors
     /// Invalid options, provider failures and cancellation are propagated.
     pub async fn extract_dry_run(
         &self,
         bank: &str,
-        request: DryRunExtractRequest,
+        mut request: DryRunExtractRequest,
         ctx: &RequestContext,
     ) -> Result<DryRunExtractionResult> {
         let ctx = self.context(ctx);
         let base = self.resolver.resolve(bank, &ctx).await?;
+        let (attachments, occurrences) = self.prepare_dry_run_content(bank, &mut request, &ctx)?;
         let (config, input) = request.prepare(&base, self.models.retain.model().is_none())?;
         let zone = item_zone(&config, &input.timestamp)?;
         let at = input.timestamp.resolve(Timestamp::now(), &zone)?;
@@ -141,7 +195,19 @@ impl MemoryEngine {
         for chunk in &chunks {
             budget.charge(chunk.len())?;
         }
+        let reader = (!attachments.is_empty()).then(|| AttachmentReader {
+            engine: self,
+            bank,
+            ctx: &ctx,
+            fresh: attachments
+                .iter()
+                .map(|item| (item.record.short_id.as_str(), item))
+                .collect(),
+            stored: BTreeMap::new(),
+            cache: super::attachments::AttachmentBlobCache::default(),
+        });
         let extractor = Extractor {
+            attachments: reader.as_ref(),
             model: &self.models.retain,
             permits: &self.llm_slots,
             ctx: &ctx,
@@ -149,6 +215,7 @@ impl MemoryEngine {
             cpu_slots: &self.cpu_slots,
         };
         let mut result = DryRunExtractionResult::default();
+        let mut occurrence_cursor = 0usize;
         for (index, text) in chunks.iter().enumerate() {
             ctx.check_cancelled()?;
             let prompt = ChunkPrompt {
@@ -163,8 +230,12 @@ impl MemoryEngine {
             };
             let (facts, usage, mut reservation) = extractor.extract(&prompt, &items, 0, at).await?;
             merge_usage(&mut result.usage, usage);
+            let chunk_occurrences = occurrences
+                .get(occurrence_cursor..occurrence_cursor + placeholders(text).count())
+                .ok_or_else(|| Error::BadRequest("Invalid attachment chunk boundaries".into()))?;
+            occurrence_cursor += chunk_occurrences.len();
             result.chunks.push(ExtractionChunk {
-                text: text.clone(),
+                text: render_occurrences(text, chunk_occurrences),
                 fact_count: facts.len(),
             });
             for fact in facts {
@@ -182,10 +253,34 @@ impl MemoryEngine {
                         .map(|entity| entity.text)
                         .collect(),
                     chunk_index: index,
-                    attachments: Vec::new(),
+                    attachments: fact
+                        .attachment_positions
+                        .iter()
+                        .filter_map(|index| chunk_occurrences.get(*index).cloned())
+                        .collect(),
                 });
             }
         }
         Ok(result)
     }
+}
+
+fn render_occurrences(text: &str, occurrences: &[ExtractedFactAttachment]) -> String {
+    use std::fmt::Write;
+    if occurrences.is_empty() {
+        return text.to_owned();
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    for ((offset, placeholder, _), occurrence) in placeholders(text).zip(occurrences) {
+        result.push_str(&text[cursor..offset]);
+        let _ = write!(
+            result,
+            "[Block #{}: {} ({})]",
+            occurrence.block_index, occurrence.kind, occurrence.media_type
+        );
+        cursor = offset + placeholder.len();
+    }
+    result.push_str(&text[cursor..]);
+    result
 }

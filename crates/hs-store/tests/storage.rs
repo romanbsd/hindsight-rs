@@ -95,6 +95,500 @@ fn chunk(bank: &str, document: &str) -> Chunk {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+#[allow(clippy::too_many_lines)] // All failures and successful normalization exercise one shared document.
+async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
+    use hs_store::DocumentPatch;
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "bank").await;
+    store
+        .upsert_document(&s, &document("bank", "doc"))
+        .await
+        .unwrap();
+    let chunk = chunk("bank", "doc");
+    store
+        .replace_chunks(&s, "bank", "doc", std::slice::from_ref(&chunk))
+        .await
+        .unwrap();
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    let units = s.qualify("memory_units");
+    // The first fact reaches the document twice. The second reaches it only
+    // through a legacy chunk reference, so both authorization and update must include it.
+    sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes) VALUES ($1,'bank','doc',$3,'direct','world',ARRAY['tea'],'null'::jsonb),($2,'bank',NULL,$3,'legacy','world',ARRAY['private'],NULL)"))
+        .bind(ids[0]).bind(ids[1]).bind(&chunk.chunk_id).execute(store.pool()).await.unwrap();
+    let patch = DocumentPatch {
+        metadata: Some([("reviewed".into(), "yes".into())].into_iter().collect()),
+        ..Default::default()
+    };
+    let ctx = RequestContext {
+        tag_scope: vec![TagGroup::Leaf {
+            tags: vec!["tea".into()],
+            r#match: TagsMatch::AllStrict,
+            resolve: TagResolution::Exact,
+        }]
+        .into(),
+        write_tag_scope: Some(vec!["tea".into()].into()),
+        ..Default::default()
+    };
+    let config = HindsightConfig::default();
+    assert!(matches!(
+        store
+            .patch_document(&s, "bank", "doc", &patch, &config, &ctx)
+            .await,
+        Err(Error::Forbidden(_))
+    ));
+    sqlx::query(&format!(
+        "UPDATE {units} SET tags=ARRAY['tea'],observation_scopes=$2 WHERE id=$1"
+    ))
+    .bind(ids[1])
+    .bind(json!([["forbidden"]]))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .patch_document(&s, "bank", "doc", &patch, &config, &ctx)
+            .await,
+        Err(Error::Forbidden(_))
+    ));
+    sqlx::query(&format!(
+        "UPDATE {units} SET observation_scopes=$2 WHERE id=$1"
+    ))
+    .bind(ids[1])
+    .bind(json!("invalid_mode"))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .patch_document(&s, "bank", "doc", &patch, &config, &ctx)
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+    sqlx::query(&format!(
+        "UPDATE {units} SET observation_scopes=$2 WHERE id=$1"
+    ))
+    .bind(ids[1])
+    .bind(json!("\"combined\""))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        store
+            .patch_document(&s, "bank", "doc", &patch, &config, &ctx)
+            .await
+            .unwrap()
+    );
+    let mut before = store.get_units(&s, "bank", &ids).await.unwrap();
+    assert_eq!(before.len(), 2);
+    for unit in &before {
+        assert_eq!(unit.metadata["reviewed"], "yes");
+    }
+    assert_eq!(
+        before
+            .iter()
+            .find(|unit| unit.id == ids[0])
+            .unwrap()
+            .observation_scopes,
+        None
+    );
+    assert_eq!(
+        before
+            .iter()
+            .find(|unit| unit.id == ids[1])
+            .unwrap()
+            .observation_scopes,
+        Some(json!("combined"))
+    );
+    assert!(
+        store
+            .patch_document(&s, "bank", "doc", &patch, &config, &ctx)
+            .await
+            .unwrap()
+    );
+    let mut after = store.get_units(&s, "bank", &ids).await.unwrap();
+    before.sort_by_key(|unit| unit.id);
+    after.sort_by_key(|unit| unit.id);
+    assert_eq!(
+        before, after,
+        "metadata equality must not change a fact's version or consolidation state"
+    );
+    clean(&store, &s).await;
+}
+
+async fn seed_delete_resume_fixture(store: &PgStore, s: &Schema<'_>) {
+    for id in ["delete-a", "delete-b", "keep"] {
+        store
+            .upsert_document(s, &document("bank", id))
+            .await
+            .unwrap();
+    }
+    let first = chunk("bank", "delete-a");
+    store
+        .replace_chunks(s, "bank", "delete-a", std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    let ids = [
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let units = s.qualify("memory_units");
+    sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) VALUES ($1,'bank','delete-a',$5,'a','world'),($2,'bank',NULL,$5,'legacy','world'),($3,'bank','delete-b',NULL,'b','world'),($4,'bank','keep',NULL,'keep','world')"))
+        .bind(ids[0]).bind(ids[1]).bind(ids[2]).bind(ids[3]).bind(&first.chunk_id).execute(store.pool()).await.unwrap();
+    for sources in [
+        vec![ids[0], ids[2], ids[3]],
+        vec![ids[1], ids[3]],
+        vec![ids[2], ids[3]],
+    ] {
+        sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) VALUES ('bank','derived','observation',$1)")).bind(sources).execute(store.pool()).await.unwrap();
+    }
+}
+async fn delete_claim(store: &PgStore, s: &Schema<'_>, worker: &str) -> hs_core::WorkerClaim {
+    let row = store
+        .claim_batch(s, worker, &["delete_documents".into()], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    hs_core::WorkerClaim {
+        operation_id: row.operation_id,
+        worker_id: worker.into(),
+        claimed_at: row.claimed_at.unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+#[allow(clippy::too_many_lines)] // Verify the full persisted claim lifecycle and operation cascade.
+async fn bulk_delete_retries_keep_frozen_selection_and_distinct_progress() {
+    use hs_store::{DocumentDeleteCounts, DocumentSelector, OperationOutcome};
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "bank").await;
+    seed_delete_resume_fixture(&store, &s).await;
+    let selector = DocumentSelector {
+        id_prefix: Some("delete-".into()),
+        ..Default::default()
+    };
+    let expected = store
+        .preview_document_delete(&s, "bank", &selector)
+        .await
+        .unwrap();
+    assert_eq!(
+        expected,
+        DocumentDeleteCounts {
+            documents: 2,
+            memory_units: 3,
+            observations: 3,
+            sources_requeued: 1
+        }
+    );
+    let operation = Uuid::new_v4();
+    store
+        .insert_operation(
+            &s,
+            "bank",
+            &NewOperation {
+                id: operation,
+                operation_type: "delete_documents".into(),
+                payload: json!({"selector":selector}),
+                serialization_key: Some("delete_documents".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let claim = delete_claim(&store, &s, "delete-before-retry").await;
+    let old_ctx = RequestContext {
+        worker_claim: Some(claim),
+        ..Default::default()
+    };
+    let first = store
+        .advance_document_delete(&s, "bank", operation, &selector, 1, &old_ctx)
+        .await
+        .unwrap();
+    assert_eq!(first.selected, 2);
+    assert_eq!(
+        first.counts,
+        DocumentDeleteCounts {
+            documents: 1,
+            memory_units: 2,
+            observations: 2,
+            sources_requeued: 2
+        }
+    );
+    assert!(first.pending);
+    assert!(matches!(
+        store
+            .finish_document_delete(&s, "bank", operation, true, &old_ctx)
+            .await,
+        Err(Error::Replan)
+    ));
+    let op = store
+        .get_operation(&s, "bank", operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.result_metadata["sources_requeued"], 2);
+    assert!(store.cancel_operation(&s, "bank", operation).await.unwrap());
+    assert!(matches!(
+        store
+            .advance_document_delete(&s, "bank", operation, &selector, 1, &old_ctx)
+            .await,
+        Err(Error::Cancelled)
+    ));
+    // A matching document recreated after an already committed batch and a
+    // newly matching document are outside the durable original target list.
+    for id in ["delete-a", "delete-c"] {
+        store
+            .upsert_document(&s, &document("bank", id))
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .retry_operation_now(&s, "bank", operation)
+            .await
+            .unwrap()
+    );
+    let claim = delete_claim(&store, &s, "delete-after-retry").await;
+    let ctx = RequestContext {
+        worker_claim: Some(claim.clone()),
+        ..Default::default()
+    };
+    let progress = store
+        .advance_document_delete(&s, "bank", operation, &selector, 100, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(progress.counts, expected);
+    assert_eq!(progress.selected, 2);
+    assert!(!progress.pending && !progress.finalized);
+    let receipt = store
+        .finish_document_delete(&s, "bank", operation, true, &ctx)
+        .await
+        .unwrap();
+    assert!(receipt.finalized);
+    let repeated = store
+        .finish_document_delete(&s, "bank", operation, true, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(repeated.counts, receipt.counts);
+    let consolidation_count: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM {} WHERE bank_id='bank' AND operation_type='consolidation'",
+        s.qualify("async_operations")
+    ))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(consolidation_count, 1);
+    let replay = store
+        .advance_document_delete(&s, "bank", operation, &selector, 100, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(replay.counts, expected);
+    assert!(replay.finalized);
+    for id in ["delete-a", "delete-c", "keep"] {
+        assert!(store.get_document(&s, "bank", id).await.unwrap().is_some());
+    }
+    assert!(
+        store
+            .get_document(&s, "bank", "delete-b")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .finish_owned_claim(
+                &s,
+                "bank",
+                &claim,
+                OperationOutcome::Completed(JsonObject::new()),
+                JsonObject::new()
+            )
+            .await
+            .unwrap()
+    );
+    let completed = store
+        .advance_document_delete(
+            &s,
+            "bank",
+            operation,
+            &selector,
+            100,
+            &RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(completed.finalized);
+    assert_eq!(completed.counts, expected);
+    assert_eq!(
+        store
+            .delete_terminal_operation(&s, "bank", operation)
+            .await
+            .unwrap(),
+        hs_store::DeleteOperationOutcome::Deleted
+    );
+    assert_delete_checkpoint_empty(&store, &s, operation).await;
+    let empty_operation = Uuid::new_v4();
+    let empty_selector = DocumentSelector {
+        document_ids: Some(vec!["not-present".into()]),
+        ..Default::default()
+    };
+    store
+        .insert_operation(
+            &s,
+            "bank",
+            &NewOperation {
+                id: empty_operation,
+                operation_type: "delete_documents".into(),
+                payload: json!({"selector":empty_selector}),
+                serialization_key: Some("delete_documents".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let empty_ctx = RequestContext {
+        worker_claim: Some(delete_claim(&store, &s, "delete-empty").await),
+        ..Default::default()
+    };
+    let empty = store
+        .advance_document_delete(
+            &s,
+            "bank",
+            empty_operation,
+            &empty_selector,
+            100,
+            &empty_ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.counts, DocumentDeleteCounts::default());
+    assert_eq!(empty.selected, 0);
+    assert!(!empty.pending);
+    let receipt = store
+        .finish_document_delete(&s, "bank", empty_operation, true, &empty_ctx)
+        .await
+        .unwrap();
+    assert!(receipt.finalized);
+    assert_eq!(receipt.counts, empty.counts);
+    clean(&store, &s).await;
+}
+
+async fn assert_delete_checkpoint_empty(store: &PgStore, s: &Schema<'_>, operation: Uuid) {
+    for table in [
+        "document_delete_runs",
+        "document_delete_targets",
+        "document_delete_evidence",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {} WHERE operation_id=$1",
+            s.qualify(table)
+        ))
+        .bind(operation)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn bulk_delete_checkpoint_rejects_other_task_claims_and_cascades_partial_pruning() {
+    use hs_store::{DeleteOperationOutcome, DocumentSelector};
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "bank").await;
+    seed_delete_resume_fixture(&store, &s).await;
+    let selector = DocumentSelector {
+        id_prefix: Some("delete-".into()),
+        ..Default::default()
+    };
+    let wrong = Uuid::new_v4();
+    store
+        .insert_operation(
+            &s,
+            "bank",
+            &NewOperation {
+                id: wrong,
+                operation_type: "retain".into(),
+                payload: json!({"type":"retain"}),
+                serialization_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let claim = store
+        .claim_batch(&s, "retain-worker", &["retain".into()], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let ctx = RequestContext {
+        worker_claim: Some(hs_core::WorkerClaim {
+            operation_id: wrong,
+            worker_id: "retain-worker".into(),
+            claimed_at: claim.claimed_at.unwrap(),
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store
+            .advance_document_delete(&s, "bank", wrong, &selector, 1, &ctx)
+            .await,
+        Err(Error::Cancelled)
+    ));
+    assert_delete_checkpoint_empty(&store, &s, wrong).await;
+    let operation = Uuid::new_v4();
+    store
+        .insert_operation(
+            &s,
+            "bank",
+            &NewOperation {
+                id: operation,
+                operation_type: "delete_documents".into(),
+                payload: json!({"type":"delete_documents"}),
+                serialization_key: Some("delete_documents".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let ctx = RequestContext {
+        worker_claim: Some(delete_claim(&store, &s, "delete-worker").await),
+        ..Default::default()
+    };
+    let step = store
+        .advance_document_delete(&s, "bank", operation, &selector, 1, &ctx)
+        .await
+        .unwrap();
+    assert!(step.pending);
+    for table in ["document_delete_targets", "document_delete_evidence"] {
+        let rows: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {} WHERE operation_id=$1",
+            s.qualify(table)
+        ))
+        .bind(operation)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(rows > 0);
+    }
+    assert!(store.cancel_operation(&s, "bank", operation).await.unwrap());
+    assert_eq!(
+        store
+            .delete_terminal_operation(&s, "bank", operation)
+            .await
+            .unwrap(),
+        DeleteOperationOutcome::Deleted
+    );
+    assert_delete_checkpoint_empty(&store, &s, operation).await;
+    clean(&store, &s).await;
+}
+
 async fn verify_worker_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
     let ledger = schema.qualify("_sqlx_migrations");
     // Replay the migration from a version-3 index layout, preserving imported rows.
@@ -3344,5 +3838,297 @@ async fn scoped_detail_respects_hidden_live_precedence_and_visible_sources() {
         .await
         .unwrap();
     assert_eq!(unrestricted.items[0].2["text"], "live");
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18"]
+#[allow(clippy::too_many_lines)] // One fixture verifies the rollback and cross-bank isolation of export cleanup.
+async fn native_operation_file_deletion_is_atomic_and_scoped() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "archive").await;
+    bank(&store, &schema, "other").await;
+    let operations = schema.qualify("async_operations");
+    let files = schema.qualify("file_storage");
+    let operation = Uuid::new_v4();
+    let key = format!(
+        "{}exports/{operation}/archive.zip",
+        hs_store::file_key_prefix(&schema, "archive")
+    );
+    let other_key = format!(
+        "{}exports/{operation}/archive.zip",
+        hs_store::file_key_prefix(&schema, "other")
+    );
+    store
+        .put_file(&schema, "archive", &key, b"archive")
+        .await
+        .unwrap();
+    store
+        .put_file(&schema, "other", &other_key, b"other archive")
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata)
+        VALUES($1,'archive','export_documents','completed',$2)"
+    ))
+    .bind(operation)
+    .bind(json!({"storage_key":key}))
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // Force the blob deletion to fail. The operation and blob must both survive the rollback.
+    let fail = schema.qualify("reject_fixture_file_delete");
+    sqlx::query(&format!(
+        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'fixture file deletion failure'; END $$"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON {files}
+        FOR EACH ROW EXECUTE FUNCTION {fail}()"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        store
+            .delete_terminal_operation_with_archive(&schema, "archive", operation)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .get_operation(&schema, "archive", operation)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store.get_file(&schema, &key).await.unwrap().as_deref(),
+        Some(b"archive".as_slice())
+    );
+    sqlx::query(&format!("DROP TRIGGER fail_delete ON {files}"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let (outcome, cloud_key) = store
+        .delete_terminal_operation_with_archive(&schema, "archive", operation)
+        .await
+        .unwrap();
+    assert_eq!(outcome, hs_store::DeleteOperationOutcome::Deleted);
+    assert!(cloud_key.is_none());
+    assert!(store.get_file(&schema, &key).await.unwrap().is_none());
+
+    let operation = Uuid::new_v4();
+    sqlx::query(&format!(
+        "INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata)
+        VALUES($1,'archive','export_documents','completed',$2)"
+    ))
+    .bind(operation)
+    .bind(json!({"storage_key":other_key}))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .delete_terminal_operation(&schema, "archive", operation)
+            .await
+            .unwrap(),
+        hs_store::DeleteOperationOutcome::Deleted
+    );
+    assert_eq!(
+        store
+            .get_file(&schema, &other_key)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"other archive".as_slice())
+    );
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18"]
+async fn conversion_checkpoint_is_private_and_removed_with_operation_or_bank() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "bank").await;
+    let operations = schema.qualify("async_operations");
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let third = Uuid::new_v4();
+    let key = |operation| hs_store::file_conversion_checkpoint_key(&schema, "bank", operation);
+    for operation in [first, second, third] {
+        let checkpoint = key(operation);
+        store
+            .put_file(&schema, "bank", &checkpoint, b"converted text")
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata,updated_at)
+            VALUES($1,'bank','file_convert_retain','failed',$2,now()-interval '2 days')"))
+            .bind(operation)
+            .bind(json!({"file_conversion_checkpoint":checkpoint,"parser":"markitdown"}))
+            .execute(store.pool()).await.unwrap();
+    }
+    let view = store
+        .get_operation_view(&schema, "bank", first, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.result_metadata["parser"], "markitdown");
+    assert!(
+        !view
+            .result_metadata
+            .contains_key("file_conversion_checkpoint")
+    );
+    let (view, _) = store
+        .operation_http_detail(&schema, "bank", first, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !view
+            .result_metadata
+            .contains_key("file_conversion_checkpoint")
+    );
+    assert_eq!(
+        store
+            .delete_terminal_operation(&schema, "bank", first)
+            .await
+            .unwrap(),
+        hs_store::DeleteOperationOutcome::Deleted
+    );
+    assert!(
+        store
+            .get_file(&schema, &key(first))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Select one remaining terminal operation by age, leaving the other for bank deletion.
+    sqlx::query(&format!(
+        "UPDATE {operations} SET updated_at=now() WHERE operation_id=$1"
+    ))
+    .bind(third)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .delete_expired_rows(
+                &schema,
+                RetentionTable::Operations,
+                utc_now() - jiff::SignedDuration::from_secs(86400),
+                100
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .get_file(&schema, &key(second))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_file(&schema, &key(third))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"converted text".as_slice())
+    );
+    store.delete_bank(&schema, "bank").await.unwrap();
+    assert!(
+        store
+            .get_file(&schema, &key(third))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18 with pgvector"]
+async fn transfer_insert_preserves_creation_times_and_duplicate_model() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let bank_id = "transfer-times";
+    bank(&store, &schema, bank_id).await;
+    let archived: jiff::Timestamp = "2020-02-03T04:05:06Z".parse().unwrap();
+    let mut doc = document(bank_id, "normal");
+    doc.created_at = archived;
+    let ordinary = store.upsert_document(&schema, &doc).await.unwrap();
+    assert!(ordinary.created_at > archived);
+    assert_eq!(
+        store
+            .upsert_document(&schema, &doc)
+            .await
+            .unwrap()
+            .created_at,
+        ordinary.created_at
+    );
+    let mut model = mental_model(bank_id);
+    model.created_at = archived;
+    store
+        .with_bank_commit(&schema, bank_id, async |tx| {
+            PgStore::write_transfer_document_in(tx, &schema, &doc).await?;
+            assert!(PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_document(&schema, bank_id, &doc.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .created_at,
+        archived
+    );
+    let original_content = model.content.clone();
+    model.content = "duplicate input".into();
+    model.created_at = utc_now();
+    assert!(
+        !store
+            .with_bank_commit(&schema, bank_id, async |tx| {
+                PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await
+            })
+            .await
+            .unwrap()
+    );
+    let retained = store
+        .get_mental_model(&schema, bank_id, &model.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.created_at, archived);
+    assert_eq!(retained.content, original_content);
+    doc.id = "imported".into();
+    store
+        .with_bank_commit(&schema, bank_id, async |tx| {
+            PgStore::write_transfer_document_in(tx, &schema, &doc).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_document(&schema, bank_id, &doc.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .created_at,
+        archived
+    );
     clean(&store, &schema).await;
 }

@@ -2,9 +2,13 @@
 
 mod banks;
 mod consolidation;
+mod curation;
 mod discovery;
+mod document_history;
+mod document_mutations;
 mod documents;
 mod entities;
+mod files;
 mod graph_maintenance;
 mod mental_models;
 mod migrations;
@@ -19,6 +23,7 @@ mod retain;
 mod schema;
 pub mod tags;
 mod text_search;
+pub mod transfer;
 mod types;
 mod units;
 mod vectors;
@@ -34,9 +39,21 @@ pub use consolidation::{
     ConsolidationProbe, ConsolidationSearch, ConsolidationTask, ConsolidationTwinProbe,
     ConsolidationUnit,
 };
+pub use curation::{CurationSnapshot, CurationUnit, CurationValues};
 pub use discovery::{BankWork, CronModel};
+pub use document_history::{
+    DocumentEvent, DocumentHistory, ObservationHistoryChange, ObservationHistoryKind,
+    ObservationIdSample,
+};
+pub use document_mutations::{
+    DocumentDeleteCounts, DocumentDeleteProgress, DocumentPatch, DocumentSelector,
+};
 pub use documents::{ChunkWrite, DocumentListFilter, DocumentVersion, RetainChunk};
 pub use entities::{Cooccurrence, EntityCandidate, EntityGraph, NewEntity, RetainEntityCandidate};
+pub use files::{
+    AttachmentWriteState, DocumentFileFields, StoredAttachment, file_conversion_checkpoint_key,
+    file_key_prefix, file_key_segment, validate_file_read_sizes, validate_scoped_file_key,
+};
 pub use mental_models::{
     ClaimedRefresh, CronRefreshCandidate, MentalModelCommit, MentalModelSnapshot,
     MentalModelSnapshotQuery, RefreshCommitOutcome, RefreshTask, mental_model_citations,

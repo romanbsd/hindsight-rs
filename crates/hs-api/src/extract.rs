@@ -233,12 +233,13 @@ impl<T: DeserializeOwned> ApiJson<T> {
         op: Option<&contract::Operation>,
         ignored: Option<Ignored>,
     ) -> ApiResult<Self> {
-        if let Some(props) = op.and_then(|op| op.body_fields)
+        if let Some(op) = op
+            && let Some(props) = op.body_fields
             && let Some(fields) = value.as_object_mut()
         {
             let mut unknown = Vec::new();
             fields.retain(|key, _| {
-                let known = props.contains_key(key);
+                let known = props.contains_key(key) || op.accepts_native_body_field(key);
                 if !known && ignored.is_some() {
                     unknown.push(key.clone());
                 }
@@ -247,15 +248,13 @@ impl<T: DeserializeOwned> ApiJson<T> {
             if let Some(ignored) = ignored {
                 ignored.keys(unknown);
             }
-            if let Some(op) = op {
-                for field in &op.required_body_fields {
-                    if !fields.contains_key(*field) {
-                        return Err(validation(
-                            json!(["body", field]),
-                            "Field required",
-                            "missing",
-                        ));
-                    }
+            for field in &op.required_body_fields {
+                if !fields.contains_key(*field) {
+                    return Err(validation(
+                        json!(["body", field]),
+                        "Field required",
+                        "missing",
+                    ));
                 }
             }
         }

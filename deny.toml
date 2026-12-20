@@ -5,6 +5,9 @@ ignore = [
     # ptr_hash exports FxHash, but tk-encode's perfect-hash tables instantiate NoHash.
     # Remove when ptr_hash drops the unused dependency.
     { id = "RUSTSEC-2025-0057", reason = "Transitive fxhash is an unused alternate hasher in the tokenizer's ptr_hash dependency" },
+    # object_store 0.14.3 (the current Apache release) requires chrono for its cloud API.
+    # This RustSec entry is informational, with no patched chrono release. Remove once object_store migrates.
+    { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained-only advisory for chrono, required transitively by the maintained object_store cloud backend" },
 ]
 
 [licenses]

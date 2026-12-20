@@ -6,7 +6,13 @@ use sqlx::{Connection, PgConnection, QueryBuilder, types::Json};
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
-use crate::{PgStore, Schema, db, to_pg_time};
+use crate::{
+    PgStore, Schema, db,
+    operations::{
+        RETIRED_OPERATION_FILES, RetiredOperationFiles, remove_native_operation_files_in,
+    },
+    to_pg_time,
+};
 
 /// Audit data selected by the transport's logging policy.
 #[derive(Clone, Serialize)]
@@ -497,14 +503,20 @@ impl PgStore {
         if !(1..=10_000).contains(&limit) {
             return Err(Error::BadRequest("Invalid retention batch size".into()));
         }
+        if table == RetentionTable::Operations {
+            return u64::try_from(
+                self.prune_operations_with_archives(s, cutoff, limit)
+                    .await?
+                    .len(),
+            )
+            .map_err(anyhow::Error::from)
+            .map_err(Error::from);
+        }
         let name = s.qualify(table.name());
-        let sql = match table {
-            RetentionTable::AuditLog | RetentionTable::LlmRequests => format!(
-                "DELETE FROM {name} WHERE id IN (SELECT id FROM {name} WHERE started_at < $1
-                 ORDER BY started_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)",
-            ),
-            RetentionTable::Operations => prune_operations(&name),
-        };
+        let sql = format!(
+            "DELETE FROM {name} WHERE id IN (SELECT id FROM {name} WHERE started_at < $1
+             ORDER BY started_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)"
+        );
         let mut conn = self.acquire().await?;
         Ok(sqlx::query(&sql)
             .bind(to_pg_time(cutoff)?)
@@ -513,6 +525,43 @@ impl PgStore {
             .await
             .map_err(db)?
             .rows_affected())
+    }
+    /// Prune terminal operations and native files atomically, returning cloud export keys.
+    /// # Errors
+    /// Rejects invalid limits and propagates storage errors.
+    pub async fn prune_operations_with_archives(
+        &self,
+        s: &Schema<'_>,
+        cutoff: Timestamp,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        if !(1..=10_000).contains(&limit) {
+            return Err(Error::BadRequest("Invalid retention batch size".into()));
+        }
+        let sql = format!(
+            "{} RETURNING {RETIRED_OPERATION_FILES}",
+            prune_operations(&s.qualify("async_operations"))
+        );
+        let mut tx = self.pool().begin().await.map_err(db)?;
+        let rows: Vec<RetiredOperationFiles> = sqlx::query_as(&sql)
+            .bind(to_pg_time(cutoff)?)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+        remove_native_operation_files_in(&mut tx, s, &rows).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let key = if self.native_file_storage {
+                    None
+                } else {
+                    row.export_key
+                };
+                (row.bank_id, key)
+            })
+            .collect())
     }
 }
 

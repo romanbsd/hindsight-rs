@@ -19,6 +19,10 @@ pub(super) struct EntityPlan {
 }
 
 impl EntityPlan {
+    pub(super) fn names(&self) -> &[String] {
+        &self.names
+    }
+
     /// Intern exact spellings in first-mention order. PostgreSQL still owns
     /// case folding and combines labels for equivalent database identities.
     fn intern<N: Eq + std::hash::Hash + Into<String>>(canonical: Vec<Vec<(N, bool)>>) -> Self {
@@ -56,70 +60,11 @@ impl EntityPlan {
         config: &HindsightConfig,
         slots: &Arc<Semaphore>,
     ) -> Result<Self> {
-        let names: HashSet<_> = facts
-            .iter()
-            .flat_map(|(mentions, _)| *mentions)
-            .filter(|name| name.resolve && !name.label)
-            .map(|name| name.text.as_str())
-            .collect();
-        let names: Vec<_> = names.into_iter().map(str::to_owned).collect();
-        let exact: HashMap<_, _> = store
-            .retain_exact_names(s, bank, &names)
-            .await?
-            .into_iter()
-            .collect();
-        let unresolved: Vec<_> = names
-            .into_iter()
-            .filter(|name| !exact.contains_key(name))
-            .collect();
-        if unresolved.is_empty() {
-            return Ok(Self::exact_plan(facts, &exact));
-        }
-        let candidates = store
-            .find_retain_entity_candidates(
-                s,
-                bank,
-                &unresolved,
-                similarity_setting(config.entity_trgm_similarity_threshold),
-            )
-            .await?;
-        let candidate_inputs: HashSet<_> = candidates
-            .iter()
-            .filter(|candidate| candidate.similarity < 1.0)
-            .map(|candidate| candidate.input.as_str())
-            .collect();
-        let context_names: HashSet<_> = facts
-            .iter()
-            .filter(|(mentions, _)| {
-                mentions
-                    .iter()
-                    .any(|mention| candidate_inputs.contains(mention.text.as_str()))
-            })
-            .flat_map(|(mentions, _)| *mentions)
-            .map(|mention| mention.text.as_str())
-            .collect();
-        let ids: HashSet<_> = candidates
-            .iter()
-            .filter(|candidate| candidate.similarity < 1.0)
-            .map(|candidate| candidate.id)
-            .collect();
-        let rows = store
-            .retain_context_neighbors(
-                s,
-                bank,
-                &ids.into_iter().collect::<Vec<_>>(),
-                &context_names
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            )
-            .await?;
-        let mut cooccurrences: EntityNeighbors = HashMap::new();
-        for (id, name, degree) in rows {
-            cooccurrences.entry(id).or_default().insert(
-                name.to_lowercase(),
-                1.0 / f64::from(u32::try_from(degree).unwrap_or(u32::MAX).max(1)).sqrt(),
-            );
+        let lookup = EntityLookup::read(store, s, bank, &[facts], config).await?;
+        if lookup.candidates.is_empty()
+            && fact_names(facts).all(|name| lookup.exact.contains_key(name))
+        {
+            return Ok(Self::exact_plan(facts, &lookup.exact));
         }
         let mentions = facts
             .iter()
@@ -132,12 +77,74 @@ impl EntityPlan {
                 &mentions,
                 minimum,
                 cluster_minimum,
-                &candidates,
-                &exact,
-                &cooccurrences,
+                &lookup.candidates,
+                &lookup.exact,
+                &lookup.cooccurrences,
             ))
         })
         .await
+    }
+
+    /// Share bank reads across documents while keeping each document's candidate
+    /// set and clustering independent.
+    pub(super) async fn read_many(
+        store: &PgStore,
+        s: &Schema<'_>,
+        bank: &str,
+        documents: &[Vec<MentionFact<'_>>],
+        config: &HindsightConfig,
+        slots: &Arc<Semaphore>,
+    ) -> Result<Vec<Self>> {
+        let mut plans = Vec::with_capacity(documents.len());
+        let mut rest = documents;
+        while !rest.is_empty() {
+            // Bound the lookup union. A single oversized document still uses
+            // its normal single-document lookup.
+            let mut count = 0;
+            let mut mentions = 0_usize;
+            for document in rest.iter().take(128) {
+                mentions =
+                    mentions.saturating_add(document.iter().map(|(names, _)| names.len()).sum());
+                if mentions > 1024 && count > 0 {
+                    break;
+                }
+                count += 1;
+            }
+            let (batch, remaining) = rest.split_at(count);
+            rest = remaining;
+            let batch: Vec<_> = batch.iter().map(Vec::as_slice).collect();
+            let lookup = EntityLookup::read(store, s, bank, &batch, config).await?;
+            if batch
+                .iter()
+                .flat_map(|facts| fact_names(facts))
+                .all(|name| lookup.exact.contains_key(name))
+            {
+                plans.extend(
+                    batch
+                        .iter()
+                        .map(|facts| Self::exact_plan(facts, &lookup.exact)),
+                );
+                continue;
+            }
+            let owned: Vec<Vec<_>> = batch
+                .iter()
+                .map(|facts| {
+                    facts
+                        .iter()
+                        .map(|(mentions, at)| (mentions.to_vec(), *at))
+                        .collect()
+                })
+                .collect();
+            let minimum = config.entity_merge_min_similarity;
+            let cluster_minimum = config.entity_intrabatch_merge_similarity;
+            plans.extend(
+                hs_core::cpu::bounded_cpu(slots, move || {
+                    lookup.resolve_documents(&owned, minimum, cluster_minimum)
+                })
+                .await?,
+            );
+        }
+        Ok(plans)
     }
 
     fn exact_plan(
@@ -162,6 +169,56 @@ impl EntityPlan {
                 })
                 .collect(),
         )
+    }
+
+    /// Apply independently resolved transfer plans together. All transferred
+    /// mentions are regular; if another caller provides labels, retain the
+    /// original document-by-document creation precedence.
+    pub(super) async fn apply_many(
+        plans: Vec<Self>,
+        store: &PgStore,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Vec<Vec<EntityId>>> {
+        if plans
+            .iter()
+            .any(|plan| plan.labels.iter().any(|label| *label))
+        {
+            let mut ids = Vec::new();
+            for plan in plans {
+                ids.extend(plan.apply(store, tx, s, bank).await?);
+            }
+            return Ok(ids);
+        }
+        let mut names = IndexMap::new();
+        let mut facts = Vec::new();
+        for plan in plans {
+            let indices: Vec<_> = plan
+                .names
+                .into_iter()
+                .map(|name| {
+                    let entry = names.entry(name);
+                    let index = entry.index();
+                    entry.or_insert(());
+                    index
+                })
+                .collect();
+            facts.extend(
+                plan.facts
+                    .into_iter()
+                    .map(|fact| fact.into_iter().map(|index| indices[index]).collect()),
+            );
+        }
+        let names: Vec<_> = names.into_keys().collect();
+        let labels = vec![false; names.len()];
+        Self {
+            names,
+            labels,
+            facts,
+        }
+        .apply(store, tx, s, bank)
+        .await
     }
 
     pub(super) async fn apply(
@@ -227,14 +284,162 @@ fn increment<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, i32>, key: K) -> R
     Ok(())
 }
 
+type MentionFact<'a> = (&'a [Mention], Option<Timestamp>);
+type MentionFacts<'a> = [MentionFact<'a>];
+type OwnedMentionFact = (Vec<Mention>, Option<Timestamp>);
+
+fn fact_names<'a>(facts: &'a MentionFacts<'a>) -> impl Iterator<Item = &'a str> {
+    facts
+        .iter()
+        .flat_map(|(mentions, _)| *mentions)
+        .filter(|name| name.resolve && !name.label)
+        .map(|name| name.text.as_str())
+}
+
+struct EntityLookup {
+    exact: HashMap<String, String>,
+    candidates: Vec<RetainEntityCandidate>,
+    cooccurrences: EntityNeighbors,
+}
+
+impl EntityLookup {
+    async fn read(
+        store: &PgStore,
+        s: &Schema<'_>,
+        bank: &str,
+        documents: &[&MentionFacts<'_>],
+        config: &HindsightConfig,
+    ) -> Result<Self> {
+        let names: HashSet<_> = documents
+            .iter()
+            .flat_map(|facts| fact_names(facts))
+            .collect();
+        let names: Vec<_> = names.into_iter().map(str::to_owned).collect();
+        let exact: HashMap<_, _> = store
+            .retain_exact_names(s, bank, &names)
+            .await?
+            .into_iter()
+            .collect();
+        let unresolved: Vec<_> = names
+            .into_iter()
+            .filter(|name| !exact.contains_key(name))
+            .collect();
+        if unresolved.is_empty() {
+            return Ok(Self {
+                exact,
+                candidates: Vec::new(),
+                cooccurrences: HashMap::new(),
+            });
+        }
+        let candidates = store
+            .find_retain_entity_candidates(
+                s,
+                bank,
+                &unresolved,
+                similarity_setting(config.entity_trgm_similarity_threshold),
+            )
+            .await?;
+        let candidate_inputs: HashSet<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.similarity < 1.0)
+            .map(|candidate| candidate.input.as_str())
+            .collect();
+        let context_names: HashSet<_> = documents
+            .iter()
+            .flat_map(|facts| facts.iter())
+            .filter(|(mentions, _)| {
+                mentions
+                    .iter()
+                    .any(|mention| candidate_inputs.contains(mention.text.as_str()))
+            })
+            .flat_map(|(mentions, _)| *mentions)
+            .map(|mention| mention.text.as_str())
+            .collect();
+        let ids: HashSet<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.similarity < 1.0)
+            .map(|candidate| candidate.id)
+            .collect();
+        let rows = store
+            .retain_context_neighbors(
+                s,
+                bank,
+                &ids.into_iter().collect::<Vec<_>>(),
+                &context_names
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+        let mut cooccurrences: EntityNeighbors = HashMap::new();
+        for (id, name, degree) in rows {
+            cooccurrences.entry(id).or_default().insert(
+                name.to_lowercase(),
+                1.0 / f64::from(u32::try_from(degree).unwrap_or(u32::MAX).max(1)).sqrt(),
+            );
+        }
+        Ok(Self {
+            exact,
+            candidates,
+            cooccurrences,
+        })
+    }
+
+    fn resolve_documents(
+        &self,
+        documents: &[Vec<OwnedMentionFact>],
+        minimum: f64,
+        cluster_minimum: f64,
+    ) -> Vec<EntityPlan> {
+        let mut by_name = HashMap::<&str, Vec<&RetainEntityCandidate>>::new();
+        for candidate in &self.candidates {
+            by_name.entry(&candidate.input).or_default().push(candidate);
+        }
+        documents
+            .iter()
+            .map(|facts| {
+                let borrowed: Vec<_> = facts
+                    .iter()
+                    .map(|(mentions, at)| (mentions.as_slice(), *at))
+                    .collect();
+                let names: HashSet<_> = fact_names(&borrowed).collect();
+                if names.iter().all(|name| self.exact.contains_key(*name)) {
+                    return EntityPlan::exact_plan(&borrowed, &self.exact);
+                }
+                let exact = names
+                    .iter()
+                    .filter_map(|name| {
+                        self.exact
+                            .get(*name)
+                            .map(|canonical| ((*name).to_owned(), canonical.clone()))
+                    })
+                    .collect();
+                // Unrelated exact names or fuzzy candidates must not suppress new
+                // aliases in another document's cluster.
+                let candidates = names
+                    .iter()
+                    .flat_map(|name| by_name.get(name).into_iter().flatten().copied());
+                EntityPlan::intern(resolve_names(
+                    facts,
+                    minimum,
+                    cluster_minimum,
+                    candidates,
+                    &exact,
+                    &self.cooccurrences,
+                ))
+            })
+            .collect()
+    }
+}
+
 // Candidate -> nearby name -> inverse square root of the partner's full degree.
 type EntityNeighbors = HashMap<EntityId, HashMap<String, f64>>;
 
-fn resolve_names(
+fn resolve_names<'a>(
     facts: &[(Vec<Mention>, Option<Timestamp>)],
     minimum: f64,
     cluster_minimum: f64,
-    candidates: &[RetainEntityCandidate],
+    candidates: impl IntoIterator<Item = &'a RetainEntityCandidate>,
     exact: &HashMap<String, String>,
     cooccurrences: &EntityNeighbors,
 ) -> Vec<Vec<(String, bool)>> {
@@ -605,5 +810,123 @@ mod tests {
         assert!(compatible("Boeing 737 MAX", "Boeing 737 MAX 8"));
         assert!(compatible("Acme Corp", "Acme Corporation"));
         assert_eq!(trigrams(" test! "), trigrams("test"));
+    }
+}
+
+#[cfg(test)]
+mod transfer_benchmark {
+    use super::*;
+    use serde_json::json;
+    use std::time::Instant;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "release benchmark, disposable PostgreSQL 18"]
+    #[allow(clippy::too_many_lines)] // Keep the paired fixture and exact plan comparison together.
+    async fn benchmark_transfer_pass2_batched_entity_lookup() {
+        let mut config: HindsightConfig =
+            serde_json::from_value(json!({"llm":{"provider":"none"}})).unwrap();
+        config.database_url = Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap());
+        config.db_pool_min_size = 0;
+        config.database_schema = format!("transfer_entities_{}", Uuid::new_v4().simple());
+        let s = Schema::new(&config.database_schema).unwrap();
+        let store = PgStore::connect(&config).await.unwrap();
+        store.migrate(&s).await.unwrap();
+        store.ensure_embedding_dimension(&s, 3).await.unwrap();
+        let bank = "lookup-bench";
+        store
+            .ensure_bank(&s, bank, &hs_store::BankDefaults::default())
+            .await
+            .unwrap();
+        let entities = s.qualify("entities");
+        sqlx::query(&format!("INSERT INTO {entities}(bank_id,canonical_name,last_seen) SELECT $1,n,'2025-01-02'::timestamptz FROM unnest($2::text[]) n"))
+            .bind(bank).bind(["Acme Corporation","Ada","Boeing 737 MAX 8","Acme Corporation West","Bob Jones"]).execute(store.pool()).await.unwrap();
+        sqlx::query(&format!("INSERT INTO {}(entity_id_1,entity_id_2)
+            SELECT least(a.id,b.id),greatest(a.id,b.id) FROM {entities} a,{entities} b WHERE a.bank_id=$1 AND b.bank_id=$1 AND a.canonical_name='Acme Corporation' AND b.canonical_name='Ada'",
+            s.qualify("entity_cooccurrences")))
+            .bind(bank).execute(store.pool()).await.unwrap();
+        let now: Timestamp = "2025-01-02T00:00:00Z".parse().unwrap();
+        let mention = |text: &str| Mention {
+            text: text.into(),
+            label: false,
+            resolve: true,
+        };
+        let owned: Vec<_> = (0..256)
+            .map(|i| {
+                let peers = match i % 4 {
+                    0 => ["Acme Corp", "Ada", "Novelton"],
+                    1 => ["Acme Corp", "Bob Jones", "Novelton Park"],
+                    2 => ["Boeing 737 MAX", "Acme Corporation West", "Novelton"],
+                    _ => ["ADA", "Bob Jones", "Acme Corporation"],
+                };
+                vec![
+                    (
+                        peers.into_iter().map(mention).collect::<Vec<_>>(),
+                        Some(now),
+                    ),
+                    (vec![mention("Novelton Park"), mention("Novelton")], None),
+                ]
+            })
+            .collect();
+        let docs: Vec<Vec<_>> = owned
+            .iter()
+            .map(|facts| {
+                facts
+                    .iter()
+                    .map(|(names, at)| (names.as_slice(), *at))
+                    .collect()
+            })
+            .collect();
+        let slots = Arc::new(Semaphore::new(2));
+        let mut expected = None;
+        let mut baseline = Vec::new();
+        let mut batched = Vec::new();
+        for round in 0..4 {
+            for old in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                let plans = if old {
+                    let mut plans = Vec::new();
+                    for facts in &docs {
+                        plans.push(
+                            EntityPlan::read(&store, &s, bank, facts, &config, &slots)
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    plans
+                } else {
+                    EntityPlan::read_many(&store, &s, bank, &docs, &config, &slots)
+                        .await
+                        .unwrap()
+                };
+                let elapsed = start.elapsed();
+                let actual = plans
+                    .into_iter()
+                    .map(|plan| (plan.names, plan.labels, plan.facts))
+                    .collect::<Vec<_>>();
+                assert_eq!(&actual, expected.get_or_insert_with(|| actual.clone()));
+                if round > 0 {
+                    if old {
+                        baseline.push(elapsed);
+                    } else {
+                        batched.push(elapsed);
+                    }
+                }
+            }
+        }
+        baseline.sort_unstable();
+        batched.sort_unstable();
+        println!(
+            "TRANSFER pass2 #12 256 docs with exact/fuzzy/unmatched/context mentions: {:?} -> {:?}, identical plans",
+            baseline[1], batched[1]
+        );
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            hs_store::quote_ident(s.as_str())
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store.pool().close().await;
     }
 }

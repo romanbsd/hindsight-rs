@@ -184,18 +184,34 @@ async fn retention(
         let schema = Schema::new(&name)?;
         for (table, cutoff) in policies {
             ctx.check_cancelled()?;
-            if let Err(error) = engine
-                .store
-                .delete_expired_rows(
-                    &schema,
-                    table,
-                    cutoff,
-                    config.operation_cleanup_batch_size.clamp(1, 10000),
-                )
-                .await
-                && !missing_relation(&error)
-            {
-                return Err(error);
+            let limit = config.operation_cleanup_batch_size.clamp(1, 10000);
+            let result = if table == hs_store::RetentionTable::Operations {
+                engine
+                    .store
+                    .prune_operations_with_archives(&schema, cutoff, limit)
+                    .await
+                    .map(|rows| {
+                        rows.into_iter()
+                            .filter_map(|(bank, key)| key.map(|key| (bank, key)))
+                            .collect::<Vec<_>>()
+                    })
+            } else {
+                engine
+                    .store
+                    .delete_expired_rows(&schema, table, cutoff, limit)
+                    .await
+                    .map(|_| Vec::new())
+            };
+            match result {
+                Ok(archives) => {
+                    for (bank, key) in archives {
+                        if let Err(error) = engine.delete_bank_file(&bank, &key, &ctx).await {
+                            tracing::warn!(%error,"Could not remove expired export archive");
+                        }
+                    }
+                }
+                Err(error) if missing_relation(&error) => {}
+                Err(error) => return Err(error),
             }
         }
         if multiple {

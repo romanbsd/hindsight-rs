@@ -1,6 +1,32 @@
 // Defaults and names follow hindsight_api/config.py. The bank block is its override allowlist.
 config_fields! {
     static_fields {
+        enable_file_upload_api: bool = true, "ENABLE_FILE_UPLOAD_API", "Enable the file upload and asynchronous retain API.";
+        enable_document_export_api: bool = true, "ENABLE_DOCUMENT_EXPORT_API", "Allow document and bank archive exports.";
+        enable_document_import_api: bool = true, "ENABLE_DOCUMENT_IMPORT_API", "Allow document and bank archive imports.";
+        file_delete_after_retain: bool = true, "FILE_DELETE_AFTER_RETAIN", "Delete source-file bytes following successful retain.";
+        file_conversion_max_batch_size: i64 = 10, "FILE_CONVERSION_MAX_BATCH_SIZE", "Maximum uploaded files per request.";
+        file_conversion_max_batch_size_mb: i64 = 100, "FILE_CONVERSION_MAX_BATCH_SIZE_MB", "Maximum combined upload size in MiB.";
+        file_storage_type: String = "native".into(), "FILE_STORAGE_TYPE", "File storage backend: native, s3, gcs, azure.";
+        file_storage_s3_bucket: Option<String> = None, "FILE_STORAGE_S3_BUCKET", "S3 bucket name.";
+        file_storage_s3_region: Option<String> = None, "FILE_STORAGE_S3_REGION", "S3 region.";
+        file_storage_s3_endpoint: Option<String> = None, "FILE_STORAGE_S3_ENDPOINT", "S3-compatible endpoint.";
+        file_storage_s3_access_key_id: Option<String> = None, "FILE_STORAGE_S3_ACCESS_KEY_ID", "S3 access key ID.";
+        file_storage_s3_secret_access_key: Option<String> = None, "FILE_STORAGE_S3_SECRET_ACCESS_KEY", "S3 secret access key.";
+        file_storage_gcs_bucket: Option<String> = None, "FILE_STORAGE_GCS_BUCKET", "Google Cloud Storage bucket.";
+        file_storage_gcs_service_account_key: Option<String> = None, "FILE_STORAGE_GCS_SERVICE_ACCOUNT_KEY", "Google service-account JSON credentials.";
+        file_storage_azure_container: Option<String> = None, "FILE_STORAGE_AZURE_CONTAINER", "Azure Blob Storage container.";
+        file_storage_azure_account_name: Option<String> = None, "FILE_STORAGE_AZURE_ACCOUNT_NAME", "Azure storage account name.";
+        file_storage_azure_account_key: Option<String> = None, "FILE_STORAGE_AZURE_ACCOUNT_KEY", "Azure storage account key.";
+        file_parser: Vec<String> = vec!["markitdown".into()], "FILE_PARSER", "Ordered fallback chain of file parser names.";
+        file_parser_allowlist: Option<Vec<String>> = None, "FILE_PARSER_ALLOWLIST", "Client-requestable parser names, all registered when unset.";
+        file_parser_iris_token: Option<String> = None, "FILE_PARSER_IRIS_TOKEN", "Iris API token.";
+        file_parser_iris_org_id: Option<String> = None, "FILE_PARSER_IRIS_ORG_ID", "Iris organization ID.";
+        file_parser_llama_parse_api_key: Option<String> = None, "FILE_PARSER_LLAMA_PARSE_API_KEY", "`LlamaParse` API key.";
+        file_parser_markitdown_ocr_enabled: bool = false, "FILE_PARSER_MARKITDOWN_OCR_ENABLED", "Enable vision model OCR for image files.";
+        file_parser_markitdown_ocr_prompt: String = "You are a precise OCR transcription engine.\n\nTranscribe only the visible text in the image. Do not describe the image, summarize it, translate it, infer missing content, or add commentary. Preserve the original language, wording, numbers, punctuation, capitalization, and reading order. Reconstruct headings, lists, key-value fields, stamps, and tables as clean Markdown when the layout is clear. If text is unreadable or uncertain, write [unclear] for that span. Return only the extracted Markdown.".into(), "FILE_PARSER_MARKITDOWN_OCR_PROMPT", "Prompt for image OCR.";
+        retain_attachment_max_size_mb: i64 = 20, "RETAIN_ATTACHMENT_MAX_SIZE_MB", "Maximum decoded size of an inline attachment in MiB.";
+        retain_attachment_max_count: i64 = 50, "RETAIN_ATTACHMENT_MAX_COUNT", "Maximum number of inline attachments per retain item.";
         database_backend: String = "postgresql".into(), "DATABASE_BACKEND", "Database backend. Rust supports PostgreSQL.";
         database_url: Option<String> = None, "DATABASE_URL", "PostgreSQL connection URL for server and worker startup.";
         read_database_url: Option<String> = None, "READ_DATABASE_URL", "Optional read-replica PostgreSQL URL.";

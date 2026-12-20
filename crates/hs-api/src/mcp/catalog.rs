@@ -70,6 +70,9 @@ tool_ids! {
     SearchPages => "search_pages",
     SyncRetain => "sync_retain",
     UpdateBank => "update_bank",
+    UpdateMemory => "update_memory",
+    InvalidateMemory => "invalidate_memory",
+    UpdateDocument => "update_document",
     UpdateMentalModel => "update_mental_model",
     UpdatePageNode => "update_page_node",
 }
@@ -406,8 +409,8 @@ mod tests {
         assert!(recall.arguments(JsonObject::new()).is_err());
         assert!(definition(Mode::Single, ToolId::ListBanks).is_none());
         assert!(definition(Mode::Knowledge, ToolId::Recall).is_none());
-        assert_eq!(tools(Mode::Multi).count(), 38);
-        assert_eq!(tools(Mode::Single).count(), 35);
+        assert_eq!(tools(Mode::Multi).count(), 41);
+        assert_eq!(tools(Mode::Single).count(), 38);
     }
 }
 

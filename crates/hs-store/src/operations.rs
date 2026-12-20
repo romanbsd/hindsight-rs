@@ -13,6 +13,52 @@ use crate::{
     types::{json, moment, optional_json, optional_moment},
 };
 
+/// Metadata required to remove terminal operations' native files in the same transaction.
+#[derive(sqlx::FromRow)]
+pub(crate) struct RetiredOperationFiles {
+    pub(crate) bank_id: String,
+    operation_id: OperationId,
+    pub(crate) export_key: Option<String>,
+    file_conversion: bool,
+}
+
+pub(crate) const RETIRED_OPERATION_FILES: &str = "bank_id,operation_id,
+    CASE WHEN operation_type IN ('export_documents','export_bank') THEN result_metadata->>'storage_key' END AS export_key,
+    operation_type='file_convert_retain' AS file_conversion";
+
+pub(crate) async fn remove_native_operation_files_in(
+    tx: &mut PgTx,
+    s: &Schema<'_>,
+    rows: &[RetiredOperationFiles],
+) -> Result<()> {
+    let mut keys = Vec::new();
+    for row in rows {
+        if let Some(key) = &row.export_key
+            && crate::validate_scoped_file_key(s, &row.bank_id, key).is_ok()
+        {
+            keys.push(key.clone());
+        }
+        if row.file_conversion {
+            keys.push(crate::file_conversion_checkpoint_key(
+                s,
+                &row.bank_id,
+                row.operation_id,
+            ));
+        }
+    }
+    if !keys.is_empty() {
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE storage_key=ANY($1)",
+            s.qualify("file_storage")
+        ))
+        .bind(keys)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// Public operation fields. Task payloads can contain credentials in legacy rows
 /// and are never returned through the operations service.
 #[derive(Debug, Clone, Serialize)]
@@ -31,9 +77,9 @@ pub struct OperationView {
 }
 fn view_fields(expose_body: bool) -> String {
     let metadata = if expose_body {
-        "result_metadata"
+        "result_metadata - 'file_conversion_checkpoint' AS result_metadata"
     } else {
-        "CASE WHEN operation_type='webhook_delivery' THEN result_metadata - 'last_response_body' ELSE result_metadata END AS result_metadata"
+        "CASE WHEN operation_type='webhook_delivery' THEN result_metadata - 'last_response_body' ELSE result_metadata - 'file_conversion_checkpoint' END AS result_metadata"
     };
     format!("{VIEW_COLUMNS},{metadata}")
 }
@@ -44,15 +90,16 @@ fn view_fields(expose_body: bool) -> String {
 const VIEW_COLUMNS: &str = "operation_id,operation_type,status,created_at,updated_at,claimed_at,completed_at,error_message,retry_count,next_retry_at";
 const LEGACY_HTTP_METADATA: &str = "jsonb_strip_nulls(jsonb_build_object(
     'items_count',CASE WHEN operation_type='retain' AND jsonb_typeof(task_payload->'contents')='array' THEN jsonb_array_length(task_payload->'contents') END,
-    'document_id',CASE WHEN operation_type='retain' THEN serialization_key END,
+    'document_id',CASE WHEN operation_type IN ('retain','file_convert_retain') THEN serialization_key END,
+    'original_filename',CASE WHEN operation_type='file_convert_retain' THEN task_payload->>'original_filename' END,
     'mental_model_id',CASE WHEN operation_type='refresh_mental_model' THEN task_payload->>'mental_model_id' END
 ))";
 
 fn http_view_fields(expose_body: bool) -> String {
     let metadata = if expose_body {
-        "result_metadata"
+        "result_metadata - 'file_conversion_checkpoint'"
     } else {
-        "CASE WHEN operation_type='webhook_delivery' THEN result_metadata - 'last_response_body' ELSE result_metadata END"
+        "CASE WHEN operation_type='webhook_delivery' THEN result_metadata - 'last_response_body' ELSE result_metadata - 'file_conversion_checkpoint' END"
     };
     format!("{VIEW_COLUMNS},{LEGACY_HTTP_METADATA} || ({metadata}) AS result_metadata")
 }
@@ -396,7 +443,7 @@ impl PgStore {
                 updated_at=clock_timestamp()
                 WHERE bank_id=$1 AND operation_id=$2 AND worker_id=$3 AND status='processing'
                 AND ($9::timestamptz IS NULL OR claimed_at=$9)
-                AND NOT ($4='completed' AND operation_type IN ('retain','batch_retain') AND coalesce(result_metadata->'retain_ann_pending','{{}}'::jsonb) <> '{{}}'::jsonb)
+                AND NOT ($4='completed' AND operation_type IN ('retain','batch_retain','file_convert_retain') AND coalesce(result_metadata->'retain_ann_pending','{{}}'::jsonb) <> '{{}}'::jsonb)
                 RETURNING result_metadata->>'parent_operation_id'"))
                 .bind(bank).bind(id).bind(worker).bind(status).bind(Json(metadata)).bind(message).bind(retry_at).bind(consume).bind(expected).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(parent)=parent else { return Ok(false) };
@@ -571,16 +618,31 @@ impl PgStore {
         bank: &str,
         id: OperationId,
     ) -> Result<DeleteOperationOutcome> {
-        self.with_bank_commit(s, bank, async |tx| {
-            let table = s.qualify("async_operations");
-            let deleted = sqlx::query(&format!("DELETE FROM {table} o WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.status IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM {table} p WHERE p.bank_id=o.bank_id AND p.operation_id::text=o.result_metadata->>'parent_operation_id' AND p.status IN ('pending','processing'))"))
-                .bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?.rows_affected()>0;
-            if deleted {
-                return Ok(DeleteOperationOutcome::Deleted);
+        self.delete_terminal_operation_with_archive(s, bank, id)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Delete a terminal operation and its native files, returning any cloud export key.
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn delete_terminal_operation_with_archive(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: OperationId,
+    ) -> Result<(DeleteOperationOutcome, Option<String>)> {
+        self.with_bank_commit(s,bank,async |tx| {
+            let table=s.qualify("async_operations");
+            let deleted:Option<RetiredOperationFiles>=sqlx::query_as(&format!("DELETE FROM {table} o WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.status IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM {table} p WHERE p.bank_id=o.bank_id AND p.operation_id::text=o.result_metadata->>'parent_operation_id' AND p.status IN ('pending','processing')) RETURNING {RETIRED_OPERATION_FILES}"))
+                .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+            if let Some(row)=deleted {
+                remove_native_operation_files_in(tx,s,std::slice::from_ref(&row)).await?;
+                let key=if self.native_file_storage { None } else { row.export_key };
+                return Ok((DeleteOperationOutcome::Deleted,key));
             }
-            let exists: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2)"))
-                .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
-            Ok(if exists { DeleteOperationOutcome::Protected } else { DeleteOperationOutcome::Missing })
+            let exists:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2)" )).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+            Ok((if exists { DeleteOperationOutcome::Protected } else { DeleteOperationOutcome::Missing },None))
         }).await
     }
 

@@ -251,6 +251,8 @@ fn routes() -> Routes {
     routes.get("/metrics", metrics);
     crate::banks::register(&mut routes);
     crate::dry_run::register(&mut routes);
+    crate::files::register(&mut routes);
+    crate::transfer::register(&mut routes);
     crate::memory::register(&mut routes);
     crate::models::register(&mut routes);
     crate::operations::register(&mut routes);

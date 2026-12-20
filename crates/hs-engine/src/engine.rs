@@ -16,6 +16,8 @@ pub(crate) use hs_core::cpu::{CPU_WORK_BYTES, bounded_cpu};
 /// The shared bank engine. Later pipeline slices use the same model registry and store.
 pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
+    pub(crate) file_storage: tokio::sync::OnceCell<Option<Arc<dyn object_store::ObjectStore>>>,
+    pub(crate) file_parser_client: OnceCell<reqwest::Client>,
     pub(crate) tenants: crate::ext::TenantRuntime,
     pub(crate) defense: Arc<dyn crate::ext::MemoryDefense>,
     pub(crate) validator: Option<Arc<dyn crate::ext::OperationValidator>>,
@@ -114,6 +116,8 @@ impl MemoryEngine {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let cpu_slots = Arc::new(Semaphore::new(workers));
         Ok(Self {
+            file_storage: tokio::sync::OnceCell::new(),
+            file_parser_client: OnceCell::new(),
             store,
             tenants,
             defense: extensions

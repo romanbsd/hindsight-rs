@@ -1,9 +1,12 @@
 //! Hindsight memory engine.
 
 pub mod consolidation;
+pub mod documents;
 mod engine;
 pub mod ext;
+pub mod files;
 mod llm_health;
+pub mod transfer;
 pub use llm_health::LlmOperationHealth;
 pub mod mental_models;
 pub mod prompts;

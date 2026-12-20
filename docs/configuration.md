@@ -8,6 +8,32 @@ Environment variables override values in `.env`, followed by the compiled defaul
 
 | Environment variable | Field | Type | Default | Description |
 |---|---|---|---|---|
+| `HINDSIGHT_API_ENABLE_FILE_UPLOAD_API` | `enable_file_upload_api` | `bool` | `true` | Enable the file upload and asynchronous retain API. |
+| `HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API` | `enable_document_export_api` | `bool` | `true` | Allow document and bank archive exports. |
+| `HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API` | `enable_document_import_api` | `bool` | `true` | Allow document and bank archive imports. |
+| `HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN` | `file_delete_after_retain` | `bool` | `true` | Delete source-file bytes following successful retain. |
+| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE` | `file_conversion_max_batch_size` | `i64` | `10` | Maximum uploaded files per request. |
+| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` | `file_conversion_max_batch_size_mb` | `i64` | `100` | Maximum combined upload size in MiB. |
+| `HINDSIGHT_API_FILE_STORAGE_TYPE` | `file_storage_type` | `String` | `"native"` | File storage backend: native, s3, gcs, azure. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_BUCKET` | `file_storage_s3_bucket` | `Option<String>` | Unset | S3 bucket name. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_REGION` | `file_storage_s3_region` | `Option<String>` | Unset | S3 region. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_ENDPOINT` | `file_storage_s3_endpoint` | `Option<String>` | Unset | S3-compatible endpoint. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_ACCESS_KEY_ID` | `file_storage_s3_access_key_id` | `Option<String>` | Unset | S3 access key ID. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_SECRET_ACCESS_KEY` | `file_storage_s3_secret_access_key` | `Option<String>` | Unset | S3 secret access key. |
+| `HINDSIGHT_API_FILE_STORAGE_GCS_BUCKET` | `file_storage_gcs_bucket` | `Option<String>` | Unset | Google Cloud Storage bucket. |
+| `HINDSIGHT_API_FILE_STORAGE_GCS_SERVICE_ACCOUNT_KEY` | `file_storage_gcs_service_account_key` | `Option<String>` | Unset | Google service-account JSON credentials. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_CONTAINER` | `file_storage_azure_container` | `Option<String>` | Unset | Azure Blob Storage container. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_NAME` | `file_storage_azure_account_name` | `Option<String>` | Unset | Azure storage account name. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_KEY` | `file_storage_azure_account_key` | `Option<String>` | Unset | Azure storage account key. |
+| `HINDSIGHT_API_FILE_PARSER` | `file_parser` | `Vec<String>` | `["markitdown"]` | Ordered fallback chain of file parser names. |
+| `HINDSIGHT_API_FILE_PARSER_ALLOWLIST` | `file_parser_allowlist` | `Option<Vec<String>>` | Unset | Client-requestable parser names, all registered when unset. |
+| `HINDSIGHT_API_FILE_PARSER_IRIS_TOKEN` | `file_parser_iris_token` | `Option<String>` | Unset | Iris API token. |
+| `HINDSIGHT_API_FILE_PARSER_IRIS_ORG_ID` | `file_parser_iris_org_id` | `Option<String>` | Unset | Iris organization ID. |
+| `HINDSIGHT_API_FILE_PARSER_LLAMA_PARSE_API_KEY` | `file_parser_llama_parse_api_key` | `Option<String>` | Unset | `LlamaParse` API key. |
+| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_ENABLED` | `file_parser_markitdown_ocr_enabled` | `bool` | `false` | Enable vision model OCR for image files. |
+| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_PROMPT` | `file_parser_markitdown_ocr_prompt` | `String` | `"You are a precise OCR transcription engine.\n\nTranscribe only the visible text in the image. Do not describe the image, summarize it, translate it, infer missing content, or add commentary. Preserve the original language, wording, numbers, punctuation, capitalization, and reading order. Reconstruct headings, lists, key-value fields, stamps, and tables as clean Markdown when the layout is clear. If text is unreadable or uncertain, write [unclear] for that span. Return only the extracted Markdown."` | Prompt for image OCR. |
+| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_SIZE_MB` | `retain_attachment_max_size_mb` | `i64` | `20` | Maximum decoded size of an inline attachment in MiB. |
+| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_COUNT` | `retain_attachment_max_count` | `i64` | `50` | Maximum number of inline attachments per retain item. |
 | `HINDSIGHT_API_DATABASE_BACKEND` | `database_backend` | `String` | `"postgresql"` | Database backend. Rust supports PostgreSQL. |
 | `HINDSIGHT_API_DATABASE_URL` | `database_url` | `Option<String>` | Unset | PostgreSQL connection URL for server and worker startup. |
 | `HINDSIGHT_API_READ_DATABASE_URL` | `read_database_url` | `Option<String>` | Unset | Optional read-replica PostgreSQL URL. |

@@ -340,6 +340,13 @@ impl PgStore {
         .await
     }
 
+    /// Collect file keys belonging to a bank before deleting it.
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn bank_file_keys(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
+        sqlx::query_scalar(&format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations"))).bind(bank).fetch_all(self.pool()).await.map_err(db)
+    }
+
     /// Delete a bank, non-cascading data, and its partial vector indexes atomically.
     ///
     /// # Errors
@@ -370,6 +377,17 @@ impl PgStore {
                     .await
                     .map_err(db)?;
             }
+            let documents:Vec<String>=sqlx::query_scalar(&format!("SELECT id FROM {} WHERE bank_id=$1",s.qualify("documents"))).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
+            Self::delete_document_attachments_in(tx,s,bank,&documents).await?;
+            let docs=s.qualify("documents");let files=s.qualify("file_storage");
+            sqlx::query(&format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.bank_id<>$1 AND d.file_storage_key=f.storage_key)"))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?;
+            let ops=s.qualify("async_operations");
+            let operation_files: Vec<crate::operations::RetiredOperationFiles> = sqlx::query_as(&format!("SELECT {} FROM {ops} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank','file_convert_retain')",crate::operations::RETIRED_OPERATION_FILES))
+                .bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
+            crate::operations::remove_native_operation_files_in(tx,s,&operation_files).await?;
+            sqlx::query(&format!("DELETE FROM {files} WHERE starts_with(storage_key,$2) AND storage_key IN (SELECT task_payload->>'storage_key' FROM {ops} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank'))"))
+                .bind(bank).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
             let mut deleted = 0;
             for table in [
                 "memory_units",

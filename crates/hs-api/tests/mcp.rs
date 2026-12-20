@@ -223,15 +223,7 @@ fn assert_catalog(mode: &str, tools: &[Tool], instructions: Option<&str>) {
         .filter(|tool| {
             let name = tool["name"].as_str().unwrap();
             !name.contains("knowledge_")
-                && !matches!(
-                    name,
-                    "update_memory"
-                        | "invalidate_memory"
-                        | "update_document"
-                        | "list_sessions"
-                        | "search_sessions"
-                        | "get_session"
-                )
+                && !matches!(name, "list_sessions" | "search_sessions" | "get_session")
         })
         .collect::<Vec<_>>();
     assert_eq!(tools.len(), expected.len());
@@ -397,6 +389,41 @@ async fn tool_catalog_and_engine_lifecycle() {
     assert_eq!(
         successful(&client, "get_bank_stats", json!({})).await["total_nodes"],
         1
+    );
+    let edited = successful(
+        &client,
+        "update_memory",
+        json!({"memory_id":memory_id,"text":"Corrected Rust memory."}),
+    )
+    .await;
+    assert_eq!(edited["text"], "Corrected Rust memory.");
+    let invalidated = successful(
+        &single,
+        "invalidate_memory",
+        json!({"memory_id":memory_id,"reason":"MCP correction"}),
+    )
+    .await;
+    assert_eq!(invalidated["state"], "invalidated");
+    let restored = successful(
+        &single,
+        "invalidate_memory",
+        json!({"memory_id":memory_id,"restore":true}),
+    )
+    .await;
+    assert_eq!(restored["text"], "Corrected Rust memory.");
+    assert_eq!(restored["state"], "valid");
+    assert_eq!(
+        successful(
+            &client,
+            "update_document",
+            json!({"document_id":"doc/part","tags":["curated"]}),
+        )
+        .await,
+        json!({"status":"updated","document_id":"doc/part"})
+    );
+    assert_eq!(
+        successful(&client, "get_document", json!({"document_id":"doc/part"})).await["tags"],
+        json!(["curated"])
     );
     let directive = successful(
         &client,
@@ -825,7 +852,7 @@ async fn benchmark_mcp_transports() {
         }
         let start = Instant::now();
         for _ in 0..30 {
-            assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 38);
+            assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 41);
         }
         eprintln!(
             "17 transport stateless={stateless}, 30 tool lists: {:?}",

@@ -188,12 +188,12 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
         ids: &[MemoryId],
-    ) -> Result<()> {
+    ) -> Result<Vec<MemoryId>> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let units = s.qualify("memory_units");
-        invalidate_retain_observations(tx, s, bank, ids).await?;
+        let stale = invalidate_retain_observations(tx, s, bank, ids).await?;
         sqlx::query(&format!(
             "DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2)"
         ))
@@ -202,7 +202,7 @@ impl PgStore {
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-        Ok(())
+        Ok(stale)
     }
 
     /// Patch unchanged facts, preserving tags supplied by the extractor.
@@ -586,7 +586,7 @@ impl PgStore {
         let row: Option<(Uuid, Option<Json<Value>>)> = sqlx::query_as(&format!(
             "SELECT b.internal_id,o.result_metadata FROM {} o
              JOIN {} b ON b.bank_id=o.bank_id
-             WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type IN ('retain','batch_retain')",
+             WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type IN ('retain','batch_retain','file_convert_retain')",
             s.qualify("async_operations"),
             s.qualify("banks"),
         ))
@@ -746,12 +746,12 @@ impl PgStore {
 }
 
 #[derive(Clone, Copy)]
-enum SemanticSeeds {
+pub(crate) enum SemanticSeeds {
     Proposed,
     Committed,
 }
 
-fn semantic_query(units: &str, seeds: SemanticSeeds, limit: i64) -> String {
+pub(crate) fn semantic_query(units: &str, seeds: SemanticSeeds, limit: i64) -> String {
     let (source, position, kind, excluded, minimum, nonself) = match seeds {
         SemanticSeeds::Proposed => (
             "unnest($2::public.vector[],$3::bigint[]) AS i(embedding,position)".into(),
@@ -783,6 +783,22 @@ fn semantic_query(units: &str, seeds: SemanticSeeds, limit: i64) -> String {
 // Each precedence branch is disjoint. Its nearest twenty on either side
 // contain every candidate that can survive the overall distance/id top-k.
 fn temporal_query(units: &str) -> String {
+    temporal_query_for(
+        units,
+        "unnest($2::timestamptz[], $3::text[]) WITH ORDINALITY i(at,kind,position)",
+        "NOT(id=ANY($4))",
+    )
+}
+
+/// Indexed top-20 temporal neighbors of committed units, excluding the source itself.
+pub(crate) fn committed_temporal_query(units: &str) -> String {
+    let seeds = format!(
+        "(SELECT id AS position,fact_type AS kind,coalesce(occurred_start,mentioned_at,event_date) AS at FROM {units} WHERE bank_id=$1 AND id=ANY($2)) i"
+    );
+    temporal_query_for(units, &seeds, "id<>i.position")
+}
+
+fn temporal_query_for(units: &str, seeds: &str, exclusion: &str) -> String {
     let mut branches = Vec::with_capacity(6);
     for (date, precedence) in [
         ("occurred_start", ""),
@@ -798,7 +814,7 @@ fn temporal_query(units: &str) -> String {
         ] {
             branches.push(format!(
                 "(SELECT id,abs(extract(epoch FROM ({date}-i.at)))::float8 AS distance
-                  FROM {units} WHERE bank_id=$1 AND fact_type=i.kind AND NOT(id=ANY($4))
+                  FROM {units} WHERE bank_id=$1 AND fact_type=i.kind AND {exclusion}
                   AND {precedence}{date} {comparison} i.at AND {date} {boundary}
                   ORDER BY {date} {direction},id LIMIT 20)"
             ));
@@ -806,7 +822,7 @@ fn temporal_query(units: &str) -> String {
     }
     format!(
         "SELECT i.position,n.id,greatest(0.3,1 - n.distance/86400)
-         FROM unnest($2::timestamptz[], $3::text[]) WITH ORDINALITY i(at,kind,position)
+         FROM {seeds}
          CROSS JOIN LATERAL (
            SELECT id,distance FROM ({}) AS nearest ORDER BY distance,id LIMIT 20
          ) n WHERE i.at IS NOT NULL",
@@ -839,22 +855,33 @@ pub(crate) async fn invalidate_retain_observations(
     s: &Schema<'_>,
     bank: &str,
     ids: &[MemoryId],
-) -> Result<()> {
+) -> Result<Vec<MemoryId>> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let units = s.qualify("memory_units");
     let stale: Vec<MemoryId> = sqlx::query_scalar(&format!(
             "SELECT id FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2"
         )).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?;
+    invalidate_known_observations(tx, s, bank, &stale).await?;
+    Ok(stale)
+}
+
+pub(crate) async fn invalidate_known_observations(
+    tx: &mut PgTx,
+    s: &Schema<'_>,
+    bank: &str,
+    stale: &[MemoryId],
+) -> Result<()> {
+    let units = s.qualify("memory_units");
     if !stale.is_empty() {
-        archive_units(tx, s, bank, &stale, Some("source_updated")).await?;
+        archive_units(tx, s, bank, stale, Some("source_updated")).await?;
         sqlx::query(&format!(
             "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
             s.qualify("observation_history")
         ))
         .bind(bank)
-        .bind(&stale)
+        .bind(stale)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
@@ -1035,5 +1062,109 @@ mod plan_benchmarks {
         .execute(store.pool())
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod transfer_temporal_benchmark {
+    use super::*;
+    use hs_core::config::HindsightConfig;
+    use std::time::Instant;
+
+    #[tokio::test]
+    #[ignore = "release benchmark, disposable PostgreSQL 18"]
+    async fn benchmark_transfer_pass2_indexed_temporal() {
+        let mut config: HindsightConfig =
+            serde_json::from_value(serde_json::json!({"llm":{"provider":"none"}})).unwrap();
+        config.database_url = Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap());
+        config.db_pool_min_size = 0;
+        config.database_schema = format!("transfer_dates_{}", uuid::Uuid::new_v4().simple());
+        let s = Schema::new(&config.database_schema).unwrap();
+        let store = PgStore::connect(&config).await.unwrap();
+        store.migrate(&s).await.unwrap();
+        store.ensure_embedding_dimension(&s, 3).await.unwrap();
+        let bank = "date-transfer";
+        store
+            .ensure_bank(&s, bank, &crate::BankDefaults::default())
+            .await
+            .unwrap();
+        let units = s.qualify("memory_units");
+        // Mixed date precedence, duplicate timestamps, nulls and two fact types.
+        sqlx::query(&format!(
+            "INSERT INTO {units}(bank_id,text,fact_type,occurred_start,mentioned_at,event_date)
+            SELECT $1,'fact '||n,CASE WHEN n%5=0 THEN 'experience' ELSE 'world' END,
+            CASE WHEN n%4=0 THEN t END,
+            CASE WHEN n%4 IN (0,1) THEN t-interval '30 minutes' END,
+            CASE WHEN n%4<>3 THEN t+interval '30 minutes' END
+            FROM generate_series(1,30000) n CROSS JOIN LATERAL
+            (SELECT '2025-01-01'::timestamptz + (n/5)*interval '1 hour' AS t) d"
+        ))
+        .bind(bank)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(&format!("ANALYZE {units}"))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let ids: Vec<MemoryId> = sqlx::query_scalar(&format!(
+            "SELECT id FROM {units} WHERE bank_id=$1 ORDER BY id LIMIT 500"
+        ))
+        .bind(bank)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        let before = format!("SELECT i.id as source,n.id as destination,greatest(0.3,1-n.distance/86400) AS weight
+            FROM {units} i CROSS JOIN LATERAL(
+              SELECT m.id,abs(extract(epoch FROM (coalesce(m.occurred_start,m.mentioned_at,m.event_date)-coalesce(i.occurred_start,i.mentioned_at,i.event_date))))::float8 AS distance
+              FROM {units} m WHERE m.bank_id=$1 AND m.fact_type=i.fact_type AND m.id<>i.id
+              AND coalesce(m.occurred_start,m.mentioned_at,m.event_date) BETWEEN coalesce(i.occurred_start,i.mentioned_at,i.event_date)-interval '24 hours' AND coalesce(i.occurred_start,i.mentioned_at,i.event_date)+interval '24 hours'
+              ORDER BY distance,m.id LIMIT 20
+            ) n WHERE i.bank_id=$1 AND i.id=ANY($2) ORDER BY source,destination");
+        let after = format!(
+            "SELECT * FROM ({}) n(source,destination,weight) ORDER BY source,destination",
+            committed_temporal_query(&units)
+        );
+        let mut baseline = Vec::new();
+        let mut indexed = Vec::new();
+        let mut expected = None;
+        for round in 0..4 {
+            for old in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                let rows: Vec<(MemoryId, MemoryId, f64)> =
+                    sqlx::query_as(if old { &before } else { &after })
+                        .bind(bank)
+                        .bind(&ids)
+                        .fetch_all(store.pool())
+                        .await
+                        .unwrap();
+                let elapsed = start.elapsed();
+                assert!(rows.len() > 500, "fixture must produce temporal edges");
+                assert_eq!(&rows, expected.get_or_insert_with(|| rows.clone()));
+                if round > 0 {
+                    if old {
+                        baseline.push(elapsed);
+                    } else {
+                        indexed.push(elapsed);
+                    }
+                }
+            }
+        }
+        baseline.sort_unstable();
+        indexed.sort_unstable();
+        println!(
+            "TRANSFER pass2 #9 30k facts/500 seeds: {:?} -> {:?}, {} identical edges",
+            baseline[1],
+            indexed[1],
+            expected.unwrap().len()
+        );
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(s.as_str())
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store.pool().close().await;
     }
 }

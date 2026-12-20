@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 anyhow.workspace = true
-axum = { version = "0.8", features = ["json"] }
+axum = { version = "0.8", features = ["json", "multipart"] }
 hs-core.workspace = true
 hs-store.workspace = true
 hs-engine = { version = "0.1.0", path = "../hs-engine", default-features = false }

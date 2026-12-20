@@ -105,6 +105,9 @@ pub struct ChunkListRow {
     pub chunk_index: i32,
     pub chunk_text: String,
     pub created_at: BrowseTimestamp,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Value>,
 }
 
 /// Public entity page projection, including scoped mention data.
@@ -368,6 +371,23 @@ fn memory_entities(schema: &Schema<'_>, archived: bool) -> String {
     }
 }
 
+fn push_detail_attachments<'a>(
+    sql: &mut QueryBuilder<'a, Postgres>,
+    s: &Schema<'_>,
+    scope: &'a TagFilter,
+    include: bool,
+) -> Result<()> {
+    if include {
+        sql.push(
+            ", (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.short_id),'[]'::jsonb)
+            FROM (SELECT DISTINCT ON (a.short_id) a.* FROM (",
+        );
+        crate::files::push_fact_attachment_matches(sql, s, Some(scope))?;
+        sql.push(") a ORDER BY a.short_id,a.document_id,a.attachment_hash) a) AS attachments");
+    }
+    Ok(())
+}
+
 fn memory_projection(schema: &Schema<'_>, archived: bool) -> String {
     let entity_predicate = memory_entities(schema, archived);
     let archive_fields = if archived {
@@ -493,10 +513,110 @@ pub struct ObservationHistoryRead {
     pub sources: BTreeMap<Uuid, Value>,
 }
 
+#[cfg(test)]
+type MemoryAttachments = BTreeMap<Uuid, Vec<crate::StoredAttachment>>;
+
+#[cfg(test)]
+type AttachedMemoryDetailRow = (
+    bool,
+    Uuid,
+    Vec<Uuid>,
+    Value,
+    sqlx::types::Json<Vec<crate::StoredAttachment>>,
+);
+
 /// A direct memory lookup with active source summaries.
 pub struct MemoryDetailRead {
     pub items: Vec<(Uuid, Vec<Uuid>, Value)>,
     pub sources: BTreeMap<Uuid, Value>,
+}
+
+fn memory_detail_query<'a>(
+    s: &Schema<'_>,
+    bank: &'a str,
+    ids: &'a [Uuid],
+    scope: &'a TagFilter,
+    attachments: bool,
+) -> Result<QueryBuilder<'a, Postgres>> {
+    let units = s.qualify("memory_units");
+    let archived = s.qualify("invalidated_memory_units");
+    let current = memory_projection(s, false);
+    let invalid = memory_projection(s, true);
+    let mut query = QueryBuilder::new(format!(
+        "WITH live AS MATERIALIZED (SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]) AS sources,{current} AS value"
+    ));
+    push_detail_attachments(&mut query, s, scope, attachments)?;
+    query
+        .push(format!(" FROM {units} m WHERE m.bank_id="))
+        .push_bind(bank)
+        .push(" AND m.id=ANY(")
+        .push_bind(ids)
+        .push(")");
+    scope.push_sql(&mut query, "m.tags")?;
+    query
+        .push("), missing AS (SELECT unnest(")
+        .push_bind(ids)
+        .push("::uuid[]) AS id EXCEPT SELECT id FROM ");
+    if scope.is_active() {
+        // A hidden current memory still takes precedence over its archived
+        // version. Only genuinely absent IDs can fall back to the archive.
+        query
+            .push(&units)
+            .push(" WHERE bank_id=")
+            .push_bind(bank)
+            .push(" AND id=ANY(")
+            .push_bind(ids)
+            .push(")");
+    } else {
+        query.push("live");
+    }
+    query.push("), found AS MATERIALIZED (SELECT * FROM live UNION ALL SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]),");
+    query.push(invalid);
+    push_detail_attachments(&mut query, s, scope, attachments)?;
+    query
+        .push(format!(
+            " FROM missing JOIN {archived} m ON m.id=missing.id AND m.bank_id="
+        ))
+        .push_bind(bank);
+    scope.push_sql(&mut query, "m.tags")?;
+    query.push("), source_ids AS (SELECT DISTINCT unnest(sources) AS id FROM found) SELECT false,id,sources,value");
+    if attachments {
+        query.push(",attachments");
+    }
+    query.push(" FROM found UNION ALL SELECT true,m.id,ARRAY[]::uuid[],jsonb_build_object('id',m.id,'text',m.text,'type',m.fact_type,'context',coalesce(m.context,''),'occurred_start',m.occurred_start,'mentioned_at',m.mentioned_at)");
+    if attachments {
+        query.push(",'[]'::jsonb");
+    }
+    query
+        .push(format!(
+            " FROM source_ids JOIN {units} m ON m.id=source_ids.id AND m.bank_id="
+        ))
+        .push_bind(bank);
+    scope.push_sql(&mut query, "m.tags")?;
+    Ok(query)
+}
+
+fn decode_memory_details(
+    rows: Vec<(bool, Uuid, Vec<Uuid>, Value)>,
+    count: usize,
+    scope: &TagFilter,
+) -> MemoryDetailRead {
+    let mut items = Vec::with_capacity(count);
+    let mut sources = BTreeMap::new();
+    for (is_source, id, source_ids, value) in rows {
+        if is_source {
+            sources.insert(id, value);
+        } else {
+            items.push((id, source_ids, value));
+        }
+    }
+    if scope.is_active() {
+        for (_, ids, value) in &mut items {
+            ids.retain(|id| sources.contains_key(id));
+            value["source_memory_ids"] = serde_json::json!(ids);
+        }
+    }
+    MemoryDetailRead { items, sources }
 }
 
 async fn source_summaries(
@@ -641,67 +761,42 @@ impl PgStore {
                 sources: BTreeMap::new(),
             });
         }
-        let units = s.qualify("memory_units");
-        let archived = s.qualify("invalidated_memory_units");
-        let current = memory_projection(s, false);
-        let invalid = memory_projection(s, true);
-        let mut query = QueryBuilder::new(format!(
-            "WITH live AS MATERIALIZED (SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]) AS sources,{current} AS value FROM {units} m WHERE m.bank_id="
-        ));
-        query
-            .push_bind(bank)
-            .push(" AND m.id=ANY(")
-            .push_bind(ids)
-            .push(")");
-        scope.push_sql(&mut query, "m.tags")?;
-        query
-            .push("), missing AS (SELECT unnest(")
-            .push_bind(ids)
-            .push("::uuid[]) AS id EXCEPT SELECT id FROM ");
-        if scope.is_active() {
-            // A hidden current memory still takes precedence over its archived
-            // version. Only genuinely absent IDs can fall back to the archive.
-            query
-                .push(&units)
-                .push(" WHERE bank_id=")
-                .push_bind(bank)
-                .push(" AND id=ANY(")
-                .push_bind(ids)
-                .push(")");
-        } else {
-            query.push("live");
-        }
-        query.push("), found AS MATERIALIZED (SELECT * FROM live UNION ALL SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]),");
-        query
-            .push(invalid)
-            .push(format!(
-                " FROM missing JOIN {archived} m ON m.id=missing.id AND m.bank_id="
-            ))
-            .push_bind(bank);
-        scope.push_sql(&mut query, "m.tags")?;
-        query.push(format!("), source_ids AS (SELECT DISTINCT unnest(sources) AS id FROM found) SELECT false,id,sources,value FROM found UNION ALL SELECT true,m.id,ARRAY[]::uuid[],jsonb_build_object('id',m.id,'text',m.text,'type',m.fact_type,'context',coalesce(m.context,''),'occurred_start',m.occurred_start,'mentioned_at',m.mentioned_at) FROM source_ids JOIN {units} m ON m.id=source_ids.id AND m.bank_id=")).push_bind(bank);
-        scope.push_sql(&mut query, "m.tags")?;
-        let rows: Vec<(bool, Uuid, Vec<Uuid>, Value)> = query
+        let mut query = memory_detail_query(s, bank, ids, scope, false)?;
+        let rows = query
             .build_query_as()
             .fetch_all(&mut *self.acquire().await?)
             .await
             .map_err(db)?;
-        let mut items = Vec::with_capacity(ids.len());
-        let mut sources = BTreeMap::new();
-        for (is_source, id, source_ids, value) in rows {
-            if is_source {
-                sources.insert(id, value);
-            } else {
-                items.push((id, source_ids, value));
-            }
-        }
-        if scope.is_active() {
-            for (_, ids, value) in &mut items {
-                ids.retain(|id| sources.contains_key(id));
-                value["source_memory_ids"] = serde_json::json!(ids);
-            }
-        }
-        Ok(MemoryDetailRead { items, sources })
+        Ok(decode_memory_details(rows, ids.len(), scope))
+    }
+
+    // Paired benchmark comparator: attachment hydration inside the detail query
+    // was substantially slower than separate set-based hydration.
+    #[cfg(test)]
+    pub(crate) async fn lookup_memories_with_attachments(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[Uuid],
+        scope: &TagFilter,
+    ) -> Result<(MemoryDetailRead, MemoryAttachments)> {
+        let mut query = memory_detail_query(s, bank, ids, scope, true)?;
+        let rows: Vec<AttachedMemoryDetailRow> = query
+            .build_query_as()
+            .fetch_all(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
+        let mut attachments = BTreeMap::new();
+        let rows = rows
+            .into_iter()
+            .map(|(is_source, id, sources, value, rows)| {
+                if !rows.0.is_empty() {
+                    attachments.insert(id, rows.0);
+                }
+                (is_source, id, sources, value)
+            })
+            .collect();
+        Ok((decode_memory_details(rows, ids.len(), scope), attachments))
     }
 
     /// Read an observation and its history without a full detail lookup.

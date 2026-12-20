@@ -320,6 +320,7 @@ impl ChunkPrompt<'_> {
 }
 
 pub(super) struct Extractor<'a> {
+    pub(super) attachments: Option<&'a super::attachments::AttachmentReader<'a>>,
     pub(super) model: &'a ModelSlot,
     pub(super) permits: &'a Semaphore,
     pub(super) ctx: &'a RequestContext,
@@ -352,6 +353,7 @@ impl Extractor<'_> {
         let mut todo = vec![Cow::Borrowed(chunk.text)];
         let mut facts = Vec::new();
         let mut usage = TokenUsage::default();
+        let mut attachment_offset = 0;
         while let Some(part) = todo.pop() {
             if let Some((mut entries, charge)) = self
                 .extract_once(&part, &frame, items, item_index, at, &mut usage)
@@ -363,7 +365,11 @@ impl Extractor<'_> {
                     for (target, _) in &mut fact.causal {
                         *target += offset;
                     }
+                    for position in &mut fact.attachment_positions {
+                        *position += attachment_offset;
+                    }
                 }
+                attachment_offset += super::chunk::placeholders(&part).count();
                 facts.extend(entries);
             } else {
                 let [left, right] = split(&part).ok_or_else(|| {
@@ -379,6 +385,7 @@ impl Extractor<'_> {
             let whole = Fact::chunk(chunk.text);
             fact.text = whole.text;
             fact.attachments = whole.attachments;
+            fact.attachment_positions = whole.attachment_positions;
             fact.entities
                 .extend(facts.into_iter().flat_map(|entry| entry.entities));
             facts = vec![fact];
@@ -405,7 +412,16 @@ impl Extractor<'_> {
             .as_ref()
             .ok_or_else(|| Error::BadRequest("Missing retain extraction prompt".into()))?;
         // D-042/D-043: call Rig directly; repair only at the retain boundary.
-        let model = self.model.model().ok_or_else(|| {
+        let reader = self
+            .attachments
+            .filter(|_| super::chunk::placeholders(text).next().is_some());
+        let slot = reader.map_or(self.model, super::attachments::AttachmentReader::vision);
+        if reader.is_some() && slot.vision() == Some(false) {
+            return Err(Error::BadRequest(
+                "Retain attachments require a vision-capable LLM".into(),
+            ));
+        }
+        let model = slot.model().ok_or_else(|| {
             Error::BadRequest("Retain extraction requires a configured LLM".into())
         })?;
         let retries = usize::try_from(item.profile.config.retain_llm_max_retries)
@@ -420,17 +436,25 @@ impl Extractor<'_> {
         )?)
         .map_err(|_| Error::BadRequest("Invalid retain completion budget".into()))?;
         let user = frame.with_content(text);
+        let (message, attachment_charge) = self.input_message(reader, frame, text, &user).await?;
+        let mut base = slot
+            .request(message)
+            .preamble(&prompt.system)
+            .max_tokens(max_tokens)
+            .output_schema(prompt.schema.clone());
+        if slot.provider() == LlmProvider::Anthropic {
+            base.cache_points.push(CachePoint::System);
+        }
+        let wire_bytes = attachment_charge
+            .as_ref()
+            .map(|charge| charge.bytes.saturating_mul(2));
         let mut correction = String::new();
         for attempt in 0..=retries {
-            let mut request = self
-                .model
-                .request(user.as_ref())
-                .preamble(&prompt.system)
-                .max_tokens(max_tokens)
-                .output_schema(prompt.schema.clone());
-            if self.model.provider() == LlmProvider::Anthropic {
-                request.cache_points.push(CachePoint::System);
-            }
+            // Rig shares each native message via Arc; retries only clone request metadata.
+            let mut request = base.clone();
+            let wire_charge = wire_bytes
+                .map(|bytes| self.budget.reserve(bytes))
+                .transpose()?;
             if !correction.is_empty() {
                 request
                     .chat_history
@@ -443,34 +467,15 @@ impl Extractor<'_> {
                     model.call(request).await.map_err(|err| Error::Other(anyhow::Error::new(err).context("Retain completion failed")))
                 } => result?,
             };
+            drop(wire_charge);
             merge_usage(usage, token_usage(&response.usage));
             if response.finish_reason() == Some(FinishReason::Length) {
                 return Ok(None);
             }
             let body = response.text();
-            // Bound local parsing and buffering immediately after Rig decodes the response.
-            let response_charge = self.budget.reserve(body.len().saturating_mul(2))?;
-            let parsed = if body.len() >= hs_core::cpu::CPU_WORK_BYTES {
-                let items = Arc::clone(items);
-                let text = text.to_owned();
-                let prompt = Arc::clone(prompt);
-                let budget = Arc::clone(self.budget);
-                hs_core::cpu::bounded_cpu(self.cpu_slots, move || {
-                    let _response = response_charge;
-                    parse_response(
-                        &body,
-                        &text,
-                        &items[item_index],
-                        at,
-                        &prompt.expected,
-                        &budget,
-                    )
-                })
-                .await??
-            } else {
-                let _response = response_charge;
-                parse_response(&body, text, item, at, &prompt.expected, self.budget)?
-            };
+            let parsed = self
+                .parse_reply(body, text, items, item_index, at, prompt)
+                .await?;
             if let Some((parsed, reservation)) = parsed {
                 if parsed.malformed == 0 {
                     return Ok(Some((parsed.facts, reservation)));
@@ -498,6 +503,69 @@ impl Extractor<'_> {
         Err(Error::Upstream(
             "Retain LLM did not return a facts array".into(),
         ))
+    }
+
+    async fn input_message(
+        &self,
+        reader: Option<&super::attachments::AttachmentReader<'_>>,
+        frame: &ChunkMessage,
+        text: &str,
+        user: &str,
+    ) -> Result<(Message, Option<BudgetReservation>)> {
+        if let Some(reader) = reader {
+            let (message, charge) = reader
+                .message(
+                    &user[..frame.content.start],
+                    text,
+                    &user[frame.content.start + text.len()..],
+                    self.budget,
+                )
+                .await?;
+            Ok((message, Some(charge)))
+        } else {
+            Ok((Message::user(user), None))
+        }
+    }
+
+    async fn parse_reply(
+        &self,
+        body: String,
+        text: &str,
+        items: &Arc<[Item]>,
+        item_index: usize,
+        at: Option<Timestamp>,
+        prompt: &Arc<ExtractionPrompt>,
+    ) -> Result<Option<(normalize::Parsed, BudgetReservation)>> {
+        // Bound local parsing and buffering immediately after Rig decodes the response.
+        let response_charge = self.budget.reserve(body.len().saturating_mul(2))?;
+        if body.len() >= hs_core::cpu::CPU_WORK_BYTES {
+            let items = Arc::clone(items);
+            let text = text.to_owned();
+            let prompt = Arc::clone(prompt);
+            let budget = Arc::clone(self.budget);
+            hs_core::cpu::bounded_cpu(self.cpu_slots, move || {
+                let _response = response_charge;
+                parse_response(
+                    &body,
+                    &text,
+                    &items[item_index],
+                    at,
+                    &prompt.expected,
+                    &budget,
+                )
+            })
+            .await?
+        } else {
+            let _response = response_charge;
+            parse_response(
+                &body,
+                text,
+                &items[item_index],
+                at,
+                &prompt.expected,
+                self.budget,
+            )
+        }
     }
 }
 
@@ -576,6 +644,11 @@ fn split(text: &str) -> Option<[String; 2]> {
                 .map(|at| start + at + end_marker.len())
         })
         .unwrap_or_else(|| byte_index(text, mid));
+    let split = super::chunk::placeholders(text)
+        .find_map(|(start, token, _)| {
+            (start < split && split < start + token.len()).then_some(start)
+        })
+        .unwrap_or(split);
     let (left, right) = text.split_at(split);
     let (left, right) = (left.trim(), right.trim());
     (!left.is_empty() && !right.is_empty()).then(|| [left.into(), right.into()])
@@ -796,6 +869,7 @@ mod tests {
                         async move {
                             let budget = MemoryBudget::new(4 * 1024 * 1024);
                             let extractor = Extractor {
+                                attachments: None,
                                 model: &models.retain,
                                 permits,
                                 cpu_slots: slots,

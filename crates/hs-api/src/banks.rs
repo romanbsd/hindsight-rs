@@ -331,10 +331,17 @@ pub(crate) async fn delete_bank(
     State(state): State<Arc<AppState>>,
     path: BankPath,
 ) -> ApiResult<Json<Value>> {
-    let count = state
-        .store
-        .delete_bank_counted(&state.schema(&path.ctx)?, &path.bank)
-        .await?;
+    let schema = state.schema(&path.ctx)?;
+    let keys = if state.config.file_storage_type == "native" {
+        Vec::new()
+    } else {
+        state.store.bank_file_keys(&schema, &path.bank).await?
+    };
+    let count = state.store.delete_bank_counted(&schema, &path.bank).await?;
+    state
+        .engine
+        .cleanup_unreferenced_files(&path.bank, &keys, &path.ctx)
+        .await;
     Ok(Json(
         json!({"success":true,"message":format!("Bank '{}' and all associated data deleted successfully",path.bank),"deleted_count":count}),
     ))

@@ -20,13 +20,36 @@ pub enum Content {
     Blocks(Vec<ContentBlock>),
 }
 
-/// Structured source material. File and image ingestion are handled by Doc 14.
+/// Ordered inline text and base64 attachments.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ContentBlock {
-    Text { text: String },
-    Image,
-    File,
+    Text {
+        text: String,
+    },
+    Image {
+        source: AttachmentSource,
+    },
+    File {
+        source: AttachmentSource,
+        filename: Option<String>,
+    },
+}
+
+/// Encoded attachment content accepted at the retain boundary.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AttachmentSource {
+    Base64 { media_type: String, data: String },
+}
+impl std::fmt::Debug for AttachmentSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::Base64 { media_type, data } = self;
+        f.debug_struct("Base64Attachment")
+            .field("media_type", media_type)
+            .field("encoded_bytes", &data.len())
+            .finish()
+    }
 }
 
 impl Content {
@@ -38,10 +61,9 @@ impl Content {
                 for block in blocks {
                     match block {
                         ContentBlock::Text { text } => texts.push(clean(text)),
-                        ContentBlock::Image | ContentBlock::File => {
-                            // D-065: attachment ingestion belongs to Doc 14.
+                        ContentBlock::Image { .. } | ContentBlock::File { .. } => {
                             return Err(Error::BadRequest(
-                                "Retain attachments require the file ingestion slice".into(),
+                                "Attachments must be canonicalized before text extraction".into(),
                             ));
                         }
                     }

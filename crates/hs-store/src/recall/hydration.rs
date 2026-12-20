@@ -722,7 +722,7 @@ fn push_recall_relations<'a>(
     }
     push_chunk_relation(sql, s, include, mode)?;
     if include.attachments {
-        push_fact_attachments(sql, s);
+        push_fact_attachments(sql, s)?;
     } else {
         sql.push(", NULL::jsonb AS attachments");
     }
@@ -823,25 +823,16 @@ fn push_shared_attachments<'a>(
             FROM root_attachment_rows a JOIN {units} m ON m.id=a.root_id GROUP BY a.root_id)"));
 }
 
-fn push_fact_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) {
-    let units = s.qualify("memory_units");
-    let attachments = s.qualify("attachments");
+fn push_fact_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) -> Result<()> {
     // D-080: inherited attachments with the same short ID are ordered by
     // document and hash before response-level identifier deduplication.
     sql.push(format_args!(
         ", CASE WHEN r.result THEN (SELECT jsonb_agg({ATTACHMENT_JSON}
-        ORDER BY {FACT_ATTACHMENT_ORDER})"
+        ORDER BY {FACT_ATTACHMENT_ORDER}) FROM ("
     ));
-    sql.push(format_args!(
-        " FROM (SELECT DISTINCT a.* FROM (
-                SELECT m.document_id,unnest(m.attachment_ids) AS attachment_id
-                UNION ALL SELECT src.document_id,unnest(src.attachment_ids)
-                FROM {units} src WHERE m.fact_type='observation' AND src.id=ANY(m.source_memory_ids)
-                    AND src.bank_id=m.bank_id
-            ) refs JOIN {attachments} a ON a.bank_id=m.bank_id AND a.document_id=refs.document_id
-                AND (a.short_id=refs.attachment_id OR a.attachment_hash=refs.attachment_id)) a"
-    ));
-    sql.push(") END AS attachments");
+    crate::files::push_fact_attachment_matches(sql, s, None)?;
+    sql.push(") a) END AS attachments");
+    Ok(())
 }
 
 fn push_chunk_projection(
@@ -864,26 +855,13 @@ fn push_chunk_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>, 
         sql.push("'[]'::jsonb");
         return;
     }
-    let attachments = s.qualify("attachments");
     sql.push(format_args!(
         "coalesce((SELECT jsonb_agg({ATTACHMENT_JSON}
         ORDER BY strpos(c.chunk_text,'⟦hs-att:'||a.short_id||'⟧'), a.short_id)"
     ));
-    sql.push(format_args!(
-            " FROM (
-                SELECT a.* FROM (
-                    SELECT DISTINCT left(part,closing-1) AS short_id
-                    FROM unnest(string_to_array(c.chunk_text,'⟦hs-att:')) WITH ORDINALITY parts(part,ord)
-                    CROSS JOIN LATERAL generate_series(1,least(13,length(part))) ends(closing)
-                    WHERE ord>1 AND substring(part,closing,1)='⟧'
-                ) refs JOIN {attachments} a ON a.bank_id=c.bank_id AND a.document_id=c.document_id
-                    AND a.short_id=refs.short_id
-                UNION
-                SELECT a.* FROM {attachments} a WHERE a.bank_id=c.bank_id AND a.document_id=c.document_id
-                    AND strpos(a.short_id,'⟦hs-att:')>0
-                    AND strpos(c.chunk_text,'⟦hs-att:'||a.short_id||'⟧')>0
-            ) a"
-        ));
+    sql.push(" FROM (")
+        .push(crate::files::chunk_attachment_matches(s))
+        .push(") a");
     sql.push("),'[]')");
 }
 
@@ -1595,6 +1573,224 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "paired HTTP attachment hydration benchmark, requires PostgreSQL 18"]
+    async fn http_attachment_hydration_matches_scan() {
+        let config = hs_core::config::HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let name = format!("hs_http_attach_{}", Uuid::new_v4().simple());
+        let schema = Schema::new(&name).unwrap();
+        store.migrate(&schema).await.unwrap();
+        store
+            .ensure_bank(&schema, "bank", &crate::BankDefaults::default())
+            .await
+            .unwrap();
+        let count = std::env::var("HINDSIGHT_ATTACHMENT_BENCH_DOCS")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(8)
+            .clamp(8, 100);
+        let targets = seed_attachment_fixture(&store, &schema, count).await;
+        compare_http_chunk_attachments(&store, &schema, count).await;
+        compare_http_memory_attachments(&store, &schema, &targets, count).await;
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn seed_http_memory_scope(store: &PgStore, s: &Schema<'_>) -> (Uuid, Uuid, Uuid, String) {
+        let units = s.qualify("memory_units");
+        let archive = s.qualify("invalidated_memory_units");
+        sqlx::query(&format!("UPDATE {units} SET tags=ARRAY['visible'];"))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let hidden: Uuid = sqlx::query_scalar(&format!(
+            "UPDATE {units} SET tags=ARRAY['hidden'] WHERE document_id='doc2' RETURNING id"
+        ))
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let observation: Uuid = sqlx::query_scalar(&format!(
+            "SELECT id FROM {units} WHERE text='observation 1'"
+        ))
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let archived = Uuid::new_v4();
+        sqlx::query(&format!(
+            "INSERT INTO {archive}(id,bank_id,document_id,text,tags,attachment_ids) VALUES
+            ($1,'bank','doc1','archive',ARRAY['visible'],ARRAY[md5('att1:99')]),
+            ($2,'bank','doc1','hidden archive',ARRAY['visible'],ARRAY[md5('att1:1')])"
+        ))
+        .bind(archived)
+        .bind(hidden)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let legacy = store
+            .attachments_for_retain_documents(s, "bank", &["doc1".into()], true)
+            .await
+            .unwrap();
+        let legacy_id: String = sqlx::query_scalar("SELECT left(md5('att1:99'),12)")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(legacy["doc1"].iter().any(|row| row.short_id == legacy_id));
+        // An attachment retained only by an archived full-hash reference is
+        // still available to the ordinary bank attachment download path.
+        assert!(
+            store
+                .bank_attachment(
+                    s,
+                    "bank",
+                    &legacy_id,
+                    &hs_core::RequestContext::internal(s.as_str())
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        (hidden, archived, observation, legacy_id)
+    }
+
+    async fn compare_http_memory_attachments(
+        store: &PgStore,
+        s: &Schema<'_>,
+        targets: &[HydrationTarget],
+        count: i32,
+    ) {
+        use hs_core::types::{TagGroup, TagsMatch};
+        let (hidden, archived, observation, legacy_id) = seed_http_memory_scope(store, s).await;
+        let scope = TagFilter {
+            groups: vec![TagGroup::Leaf {
+                tags: vec!["visible".into()],
+                r#match: TagsMatch::AnyStrict,
+                resolve: hs_core::types::TagResolution::Exact,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            store
+                .attachments_for_memories(s, "bank", &[hidden], &scope.groups)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut ids = vec![hidden, archived, observation];
+        ids.extend(
+            targets
+                .iter()
+                .map(|target| target.id)
+                .filter(|id| !(*id == hidden || *id == observation))
+                .take(97),
+        );
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..=if count >= 50 { 10 } else { 0 } {
+            let mut results = [serde_json::Value::Null, serde_json::Value::Null];
+            for variant in [trial % 2, 1 - trial % 2] {
+                let start = std::time::Instant::now();
+                let (mut details, attachments) = if variant == 0 {
+                    let read = store
+                        .lookup_memories_scoped(s, "bank", &ids, &scope)
+                        .await
+                        .unwrap();
+                    let visible = read.items.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+                    let attachments = store
+                        .attachments_for_memories(s, "bank", &visible, &scope.groups)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|(id, rows)| (Uuid::parse_str(&id).unwrap(), rows))
+                        .collect();
+                    (read, attachments)
+                } else {
+                    store
+                        .lookup_memories_with_attachments(s, "bank", &ids, &scope)
+                        .await
+                        .unwrap()
+                };
+                if trial > 0 {
+                    times[variant].push(start.elapsed().as_secs_f64() * 1000.);
+                }
+                assert!(!details.items.iter().any(|(id, _, _)| *id == hidden));
+                assert!(!attachments.contains_key(&hidden));
+                assert_eq!(attachments[&archived].len(), 1);
+                assert_eq!(attachments[&archived][0].document_id, "doc1");
+                assert_eq!(attachments[&archived][0].short_id, legacy_id);
+                assert!(
+                    attachments[&observation]
+                        .iter()
+                        .all(|row| row.document_id == "doc1")
+                );
+                details.items.sort_by_key(|(id, _, _)| *id);
+                results[variant] = serde_json::json!([details.items, details.sources, attachments]);
+            }
+            assert_eq!(results[0], results[1]);
+        }
+        if count >= 50 {
+            for samples in &mut times {
+                samples.sort_by(f64::total_cmp);
+            }
+            println!(
+                "HTTP memory details and attachments ({} ids, {count} docs): {:.3} ms -> {:.3} ms",
+                ids.len(),
+                times[0][5],
+                times[1][5]
+            );
+        }
+    }
+
+    async fn compare_http_chunk_attachments(store: &PgStore, s: &Schema<'_>, count: i32) {
+        let ids = (1..=count).map(|n| format!("chunk{n}")).collect::<Vec<_>>();
+        let chunks = s.qualify("chunks");
+        let attachments = s.qualify("attachments");
+        let scan = format!(
+            "SELECT c.chunk_id,to_jsonb(a) FROM {chunks} c JOIN {attachments} a ON a.bank_id=c.bank_id AND a.document_id=c.document_id WHERE c.bank_id=$1 AND c.chunk_id=ANY($2) AND strpos(c.chunk_text,'⟦hs-att:'||a.short_id||'⟧')>0 ORDER BY c.chunk_id,a.short_id"
+        );
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..=if count >= 50 { 10 } else { 0 } {
+            let mut results = [serde_json::Value::Null, serde_json::Value::Null];
+            for variant in [trial % 2, 1 - trial % 2] {
+                let start = std::time::Instant::now();
+                let actual = if variant == 0 {
+                    let rows: Vec<(String, sqlx::types::Json<crate::StoredAttachment>)> =
+                        sqlx::query_as(&scan)
+                            .bind("bank")
+                            .bind(&ids)
+                            .fetch_all(store.pool())
+                            .await
+                            .unwrap();
+                    crate::files::group_attachment_rows(rows)
+                } else {
+                    store.attachments_for_chunks(s, "bank", &ids).await.unwrap()
+                };
+                if trial > 0 {
+                    times[variant].push(start.elapsed().as_secs_f64() * 1000.);
+                }
+                results[variant] = serde_json::to_value(actual).unwrap();
+            }
+            assert_eq!(results[0], results[1]);
+        }
+        if count >= 50 {
+            for samples in &mut times {
+                samples.sort_by(f64::total_cmp);
+            }
+            println!(
+                "HTTP chunk attachments ({count} docs, 100 refs/doc): {:.3} ms -> {:.3} ms",
+                times[0][5], times[1][5]
+            );
+        }
     }
 
     async fn compare_shared_relations(

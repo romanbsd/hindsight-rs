@@ -35,11 +35,30 @@ pub(super) struct Fact {
     pub(super) entities: Vec<Mention>,
     pub(super) causal: Vec<(usize, LinkType)>,
     pub(super) attachments: Vec<String>,
+    pub(super) attachment_positions: Vec<usize>,
     pub(super) reviewed_tags: Option<Vec<String>>,
 }
 
 impl Fact {
+    pub(super) fn text_signals(&self) -> Option<String> {
+        let (first, rest) = self.entities.split_first()?;
+        let mut text = String::with_capacity(
+            first.text.len()
+                + rest
+                    .iter()
+                    .map(|mention| 1 + mention.text.len())
+                    .sum::<usize>(),
+        );
+        text.push_str(&first.text);
+        for mention in rest {
+            text.push(' ');
+            text.push_str(&mention.text);
+        }
+        Some(text)
+    }
+
     pub(super) fn chunk(text: &str) -> Self {
+        let (attachments, attachment_positions) = attachments(text, None);
         Self {
             text: display_text(text),
             kind: FactType::World,
@@ -47,7 +66,8 @@ impl Fact {
             end: None,
             entities: Vec::new(),
             causal: Vec::new(),
-            attachments: attachments(text, None),
+            attachments,
+            attachment_positions,
             reviewed_tags: None,
         }
     }
@@ -67,6 +87,11 @@ impl Fact {
                     .saturating_mul(size_of::<Mention>()),
             )
             .saturating_add(self.attachments.iter().map(String::capacity).sum::<usize>())
+            .saturating_add(
+                self.attachment_positions
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
             .saturating_add(
                 self.attachments
                     .capacity()
@@ -273,14 +298,7 @@ impl LabelRules {
         self.groups.iter().any(|group| group.tag)
     }
     pub(super) fn compile(labels: Option<&EntityLabels>) -> Self {
-        let groups: &[Value] = match labels {
-            Some(EntityLabels::List(groups)) => groups.as_slice(),
-            Some(EntityLabels::Object(object)) => object
-                .get("attributes")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice),
-            None => &[],
-        };
+        let groups = labels.map_or(&[][..], EntityLabels::groups);
         Self {
             groups: groups
                 .iter()
@@ -293,7 +311,7 @@ impl LabelRules {
         }
     }
 
-    fn is_label(&self, text: &str) -> bool {
+    pub(super) fn is_label(&self, text: &str) -> bool {
         text.split_once(':').is_some_and(|(prefix, name)| {
             let prefix = prefix.to_lowercase();
             self.groups
@@ -508,6 +526,7 @@ fn parse_fact(
                 .map_or(&[][..], Vec::as_slice),
         )
     };
+    let (attachments, attachment_positions) = attachments(text, attachment_numbers);
     Fact {
         text: combined,
         kind,
@@ -515,7 +534,8 @@ fn parse_fact(
         end,
         entities,
         causal,
-        attachments: attachments(text, attachment_numbers),
+        attachments,
+        attachment_positions,
         reviewed_tags: None,
     }
 }
@@ -593,26 +613,35 @@ fn infer_date(text: &str, at: Option<Timestamp>, zone: &TimeZone) -> Option<Time
     None
 }
 
-fn attachments(text: &str, numbers: Option<&[Value]>) -> Vec<String> {
+fn attachments(text: &str, numbers: Option<&[Value]>) -> (Vec<String>, Vec<usize>) {
     let ids = placeholders(text).map(|(_, _, id)| id).collect::<Vec<_>>();
-    let selected = numbers.map_or_else(
-        || ids.clone(),
+    let positions = numbers.map_or_else(
+        || (0..ids.len()).collect::<Vec<_>>(),
         |numbers| {
             numbers
                 .iter()
                 .filter_map(|n| {
-                    let index = usize::try_from(n.as_u64()?).ok()?.checked_sub(1)?;
-                    ids.get(index).copied()
+                    usize::try_from(n.as_u64()?)
+                        .ok()?
+                        .checked_sub(1)
+                        .filter(|index| *index < ids.len())
                 })
                 .collect()
         },
     );
-    let mut seen = HashSet::new();
-    selected
+    let mut selected = HashSet::new();
+    let positions: Vec<_> = positions
         .into_iter()
+        .filter(|position| selected.insert(*position))
+        .collect();
+    let mut seen = HashSet::new();
+    let attachments = positions
+        .iter()
+        .map(|index| ids[*index])
         .filter(|id| seen.insert(*id))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    (attachments, positions)
 }
 
 fn display_text(text: &str) -> String {

@@ -59,6 +59,22 @@ impl PgStore {
         Ok(())
     }
 
+    /// Queue live facts whose outgoing links need rebuilding after curation.
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn queue_graph_units_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[MemoryId],
+    ) -> Result<()> {
+        if !ids.is_empty() {
+            sqlx::query(&format!("INSERT INTO {}(bank_id,unit_id) SELECT $1,id FROM unnest($2::uuid[]) id ON CONFLICT(bank_id,unit_id) DO UPDATE SET enqueued_at=clock_timestamp(),claimed_at=NULL",s.qualify("graph_maintenance_queue"))).bind(bank).bind(ids).execute(&mut **tx).await.map_err(db)?;
+            queue_job(tx, s, bank).await?;
+        }
+        Ok(())
+    }
+
     /// Find and re-enqueue maintenance queues left without pending operations.
     /// # Errors
     /// Propagates database errors.

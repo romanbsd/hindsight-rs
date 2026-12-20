@@ -1734,6 +1734,46 @@ impl PgStore {
         Self::write_mental_model_in(tx, s, model, false).await
     }
 
+    /// Restore a model with its original creation time, preserving an existing identity.
+    /// # Errors
+    /// Propagates database and timestamp conversion errors.
+    pub async fn insert_transfer_mental_model_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        model: &MentalModel,
+    ) -> Result<bool> {
+        Ok(
+            Self::write_mental_model_row_in(tx, s, model, false, Some(model.created_at), "m.id")
+                .await?
+                .is_some(),
+        )
+    }
+
+    /// Restore model rows in archive order; conflicts preserve the first identity.
+    /// # Errors
+    /// Propagates storage and serialization errors.
+    pub async fn insert_transfer_mental_models_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        models: &[MentalModel],
+    ) -> Result<Vec<String>> {
+        let table = s.qualify("mental_models");
+        let columns = "id,bank_id,name,source_query,content,embedding,tags,last_refreshed_at,reflect_response,max_tokens,trigger,last_refreshed_source_query,structured_content,subtype,description,entity_id,observations,links,last_updated,last_memory_seen_at,last_refresh_failed_at,last_full_refreshed_at,created_at";
+        let query = format!(
+            "INSERT INTO {table}({columns}) SELECT {columns} FROM jsonb_populate_recordset(NULL::{table},$1) ON CONFLICT(id,bank_id) DO NOTHING RETURNING id"
+        );
+        let mut ids = Vec::new();
+        for batch in models.chunks(128) {
+            let inserted: Vec<String> = sqlx::query_scalar(&query)
+                .bind(Json(batch))
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+            ids.extend(inserted);
+        }
+        Ok(ids)
+    }
+
     async fn capture_model_history(
         tx: &mut PgTx,
         s: &Schema<'_>,
@@ -1762,6 +1802,20 @@ impl PgStore {
         model: &MentalModel,
         upsert: bool,
     ) -> Result<MentalModel> {
+        let row = Self::write_mental_model_row_in(tx, s, model, upsert, None, MODEL_FIELDS)
+            .await?
+            .ok_or_else(|| Error::Conflict("Mental model ID already exists".into()))?;
+        decode_mental_model(&row)
+    }
+
+    async fn write_mental_model_row_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        model: &MentalModel,
+        upsert: bool,
+        created_at: Option<Timestamp>,
+        projection: &str,
+    ) -> Result<Option<PgRow>> {
         let table = s.qualify("mental_models");
         let conflict = if upsert {
             "ON CONFLICT (id,bank_id) DO UPDATE SET name=EXCLUDED.name,source_query=EXCLUDED.source_query,
@@ -1775,14 +1829,14 @@ impl PgStore {
         } else {
             "ON CONFLICT (id,bank_id) DO NOTHING"
         };
-        let row = sqlx::query(&format!(
+        sqlx::query(&format!(
             "INSERT INTO {table} AS m (id, bank_id, name, source_query, content, embedding, tags,
               last_refreshed_at, reflect_response, max_tokens, trigger, last_refreshed_source_query,
               structured_content, subtype, description, entity_id, observations, links, last_updated,
-              last_memory_seen_at,last_refresh_failed_at,last_full_refreshed_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+              last_memory_seen_at,last_refresh_failed_at,last_full_refreshed_at,created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,coalesce($23,now()))
              {conflict}
-             RETURNING {MODEL_FIELDS}",
+             RETURNING {projection}",
         )).bind(&model.id).bind(&model.bank_id).bind(&model.name).bind(&model.source_query)
         .bind(&model.content).bind(model.embedding.clone().map(Vector::from)).bind(&model.tags)
         .bind(to_pg_time(model.last_refreshed_at)?).bind(model.reflect_response.as_ref().map(Json))
@@ -1791,8 +1845,8 @@ impl PgStore {
         .bind(model.entity_id).bind(model.observations.as_ref().map(Json)).bind(&model.links)
         .bind(model.last_updated.map(to_pg_time).transpose()?).bind(model.last_memory_seen_at.map(to_pg_time).transpose()?)
         .bind(model.last_refresh_failed_at.map(to_pg_time).transpose()?).bind(model.last_full_refreshed_at.map(to_pg_time).transpose()?)
-        .fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(||Error::Conflict("Mental model ID already exists".into()))?;
-        decode_mental_model(&row)
+        .bind(created_at.map(to_pg_time).transpose()?)
+        .fetch_optional(&mut **tx).await.map_err(db)
     }
 
     /// Apply a planned mutation under the bank lock. The caller has already checked
