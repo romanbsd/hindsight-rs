@@ -406,7 +406,127 @@ impl QueryParameter {
         }
     }
 }
+// D-103: authorization metadata shared by the HTTP contract and MCP tool names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopedAccess {
+    Unrestricted,
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperationPolicy {
+    pub name: &'static str,
+    pub write: bool,
+    pub creates: bool,
+    pub precheck: Option<&'static str>,
+    scope: ScopedAccess,
+}
+
+impl OperationPolicy {
+    pub fn new(name: &'static str, write_default: bool) -> Self {
+        let (write, creates, scope, precheck) = match name {
+            "clear_memory_observations"
+            | "clear_mental_model"
+            | "delete_directive"
+            | "delete_document"
+            | "delete_knowledge_node"
+            | "delete_mental_model"
+            | "delete_page_node"
+            | "reprocess_document"
+            | "update_directive"
+            | "update_knowledge_node"
+            | "update_mental_model"
+            | "update_page_node" => (write_default, false, ScopedAccess::Write, None),
+            "create_bank" | "create_or_update_bank" => {
+                (write_default, true, ScopedAccess::Unrestricted, None)
+            }
+            "create_directive"
+            | "create_knowledge_folder"
+            | "create_knowledge_page"
+            | "create_page"
+            | "create_page_folder" => (write_default, true, ScopedAccess::Write, None),
+            "create_mental_model" => (
+                write_default,
+                true,
+                ScopedAccess::Write,
+                Some("mental_model_create"),
+            ),
+            "dry_run_extract_memories" => (
+                false,
+                false,
+                ScopedAccess::Unrestricted,
+                Some("dry_run_extract"),
+            ),
+            "dry_run_refresh_mental_model"
+            | "export_knowledge_base"
+            | "export_pages"
+            | "get_chunk"
+            | "get_directive"
+            | "get_document"
+            | "get_entity"
+            | "get_entity_graph"
+            | "get_graph"
+            | "get_knowledge_base_tree"
+            | "get_knowledge_page"
+            | "get_memories"
+            | "get_memories_timeseries"
+            | "get_memory"
+            | "get_mental_model"
+            | "get_mental_model_history"
+            | "get_observation_history"
+            | "get_observation_tree"
+            | "get_page"
+            | "get_page_tree"
+            | "list_directives"
+            | "list_document_chunks"
+            | "list_documents"
+            | "list_entities"
+            | "list_memories"
+            | "list_mental_models"
+            | "list_observation_scopes"
+            | "list_tags"
+            | "search_knowledge_base"
+            | "search_mental_models"
+            | "search_pages" => (false, false, ScopedAccess::Read, None),
+            "file_retain" => (
+                write_default,
+                false,
+                ScopedAccess::Unrestricted,
+                Some("files_retain"),
+            ),
+            "get_bank" | "get_bank_stats" | "get_operation" | "list_operations"
+            | "preview_prompt" => (false, false, ScopedAccess::Unrestricted, None),
+            "recall" | "recall_memories" => (false, false, ScopedAccess::Read, Some("recall")),
+            "reflect" => (false, false, ScopedAccess::Read, Some("reflect")),
+            "refresh_mental_model" => (
+                write_default,
+                false,
+                ScopedAccess::Write,
+                Some("mental_model_refresh"),
+            ),
+            "retain" | "retain_memories" | "sync_retain" => {
+                (write_default, true, ScopedAccess::Write, Some("retain"))
+            }
+            _ => (write_default, false, ScopedAccess::Unrestricted, None),
+        };
+        Self {
+            name,
+            write,
+            creates,
+            precheck,
+            scope,
+        }
+    }
+
+    pub fn permits_scope(self, ctx: &hs_core::RequestContext) -> bool {
+        (!ctx.has_read_scope() || self.scope != ScopedAccess::Unrestricted)
+            && (!self.write || !ctx.has_write_scope() || self.scope == ScopedAccess::Write)
+    }
+}
+
 pub(crate) struct Operation {
+    pub(crate) policy: OperationPolicy,
     // A path parameter is recognized for ignored-parameter reporting but never deserialized as a query parameter.
     pub(crate) has_query: bool,
     pub(crate) parameters: BTreeMap<&'static str, Option<QueryParameter>>,
@@ -459,6 +579,10 @@ pub(crate) fn operation(path: &str, method: &str) -> Option<&'static Operation> 
                             (
                                 method.as_str(),
                                 Operation {
+                                    policy: OperationPolicy::new(
+                                        operation["operationId"].as_str().unwrap_or_default(),
+                                        !matches!(method.as_str(), "get" | "head"),
+                                    ),
                                     has_query: operation["parameters"]
                                         .as_array()
                                         .into_iter()

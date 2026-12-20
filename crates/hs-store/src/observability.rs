@@ -2,7 +2,7 @@ use hs_core::{Error, Result, types::JsonObject};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, QueryBuilder, types::Json};
+use sqlx::{Connection, PgConnection, QueryBuilder, types::Json};
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
@@ -313,6 +313,175 @@ impl PgStore {
         Ok(groups)
     }
 
+    /// Probe retention candidates in only the authorized, migrated schemas.
+    /// # Errors
+    /// Propagates database and invalid schema errors.
+    pub async fn scoped_retention_candidates(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, i32)],
+    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
+        self.retention_policy_groups(schemas, policies, false).await
+    }
+
+    /// Prepare the cleanup plan with a single cutoff snapshot and schema order.
+    /// Bounded UNION batches avoid relation locks across the entire catalog (D-101).
+    /// # Errors
+    /// Propagates database and invalid schema errors.
+    pub async fn scoped_retention_plan(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, i32)],
+    ) -> Result<std::collections::BTreeMap<String, Vec<(RetentionTable, Timestamp)>>> {
+        let policies = retention_cutoffs(policies)?;
+        let groups = self
+            .probe_retention_groups(schemas, &policies, false)
+            .await?;
+        let mut result = std::collections::BTreeMap::<String, Vec<_>>::new();
+        for (policy, names) in policies.into_iter().zip(groups) {
+            for name in names {
+                result.entry(name).or_default().push(policy);
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn scoped_retention_candidates_separate(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, i32)],
+    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
+        self.retention_policy_groups(schemas, policies, true).await
+    }
+
+    async fn retention_policy_groups(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, i32)],
+        separate: bool,
+    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
+        let cutoffs = retention_cutoffs(policies)?;
+        let groups = self
+            .probe_retention_groups(schemas, &cutoffs, separate)
+            .await?;
+        Ok(policies
+            .iter()
+            .filter(|(_, days)| *days > 0)
+            .zip(groups)
+            .map(|(&(table, days), names)| (table, days, names))
+            .collect())
+    }
+
+    async fn probe_retention_groups(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, Timestamp)],
+        separate: bool,
+    ) -> Result<Vec<Vec<String>>> {
+        for name in schemas {
+            Schema::new(name)?;
+        }
+        let mut groups = vec![Vec::new(); policies.len()];
+        if policies.is_empty() {
+            return Ok(groups);
+        }
+        if schemas.len() <= 1 {
+            for names in &mut groups {
+                names.extend_from_slice(schemas);
+            }
+            return Ok(groups);
+        }
+        for chunk in schemas.chunks(32) {
+            if !separate {
+                match self.probe_retention_chunk(chunk, policies).await {
+                    Ok(rows) => {
+                        for (index, name) in rows {
+                            let index = usize::try_from(index).map_err(anyhow::Error::from)?;
+                            groups
+                                .get_mut(index)
+                                .ok_or_else(|| anyhow::anyhow!("Invalid retention policy index"))?
+                                .push(name);
+                        }
+                        continue;
+                    }
+                    Err(error) if retention_probe_retry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // Use the same query, cutoff and lock timeout for each policy if a
+            // multi-policy probe encounters a concurrent schema change.
+            for (policy, group) in policies.iter().zip(&mut groups) {
+                match self
+                    .probe_retention_chunk(chunk, std::slice::from_ref(policy))
+                    .await
+                {
+                    Ok(rows) => group.extend(rows.into_iter().map(|(_, name)| name)),
+                    Err(error) if retention_probe_missing(&error) => group.extend_from_slice(chunk),
+                    Err(error) if retention_probe_retry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    async fn probe_retention_chunk(
+        &self,
+        schemas: &[String],
+        policies: &[(RetentionTable, Timestamp)],
+    ) -> Result<Vec<(i32, String)>> {
+        let mut query = QueryBuilder::new("");
+        let mut first = true;
+        for (index, &(table, cutoff)) in policies.iter().enumerate() {
+            let cutoff = to_pg_time(cutoff)?;
+            let index = i32::try_from(index).map_err(anyhow::Error::from)?;
+            for name in schemas {
+                if !first {
+                    query.push(" UNION ALL ");
+                }
+                first = false;
+                let schema = Schema::new(name)?;
+                query
+                    .push("SELECT ")
+                    .push_bind(index)
+                    .push("::integer, ")
+                    .push_bind(name.as_str())
+                    .push("::text WHERE EXISTS (SELECT 1 FROM ")
+                    .push(schema.qualify(table.name()))
+                    .push(" WHERE ");
+                match table {
+                    RetentionTable::Operations => {
+                        query.push("status IN ('completed','failed','cancelled') AND updated_at < ")
+                    }
+                    _ => query.push("started_at < "),
+                };
+                query.push_bind(cutoff).push(")");
+            }
+        }
+        let mut conn = self.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN READ ONLY").await.map_err(db)?;
+        sqlx::query("SET LOCAL lock_timeout = '250ms'")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let result = query
+            .build_query_as::<(i32, String)>()
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await;
+        match result {
+            Ok(rows) => {
+                tx.commit().await.map_err(db)?;
+                Ok(rows)
+            }
+            Err(error) => {
+                tx.rollback().await.map_err(db)?;
+                Err(db(error))
+            }
+        }
+    }
+
     /// Delete rows older than a retention cutoff in bounded batches.
     ///
     /// # Errors
@@ -345,6 +514,32 @@ impl PgStore {
             .map_err(db)?
             .rows_affected())
     }
+}
+
+fn retention_cutoffs(
+    policies: &[(RetentionTable, i32)],
+) -> Result<Vec<(RetentionTable, Timestamp)>> {
+    let now = hs_core::time::utc_now();
+    policies
+        .iter()
+        .filter(|(_, days)| *days > 0)
+        .map(|&(table, days)| {
+            let seconds = u64::try_from(days).map_err(anyhow::Error::from)? * 86400;
+            let cutoff = now
+                .checked_sub(std::time::Duration::from_secs(seconds))
+                .map_err(anyhow::Error::from)?;
+            Ok((table, cutoff))
+        })
+        .collect()
+}
+
+fn retention_probe_missing(error: &Error) -> bool {
+    crate::worker::database_error_code(error)
+        .is_some_and(|code| matches!(code.as_ref(), "42P01" | "3F000" | "42703"))
+}
+
+fn retention_probe_retry(error: &Error) -> bool {
+    retention_probe_missing(error) || crate::worker::probe_lock_conflict(error)
 }
 
 fn prune_operations(table: &str) -> String {

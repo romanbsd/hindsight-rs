@@ -4,7 +4,7 @@ use crate::{
     tags::TagFilter, to_pg_time, webhooks::WebhookEvent,
 };
 use hs_core::{
-    Error, Result,
+    Error, QueuedAuthorization, RequestContext, Result,
     config::{MentalModelTrigger, RefreshMode},
     types::{FactType, MemoryId, MentalModel, OperationId, TagGroup, TagResolution, TagsMatch},
 };
@@ -145,6 +145,7 @@ pub struct RefreshTask {
     pub model_id: String,
     pub mode: Option<RefreshMode>,
     pub automatic: bool,
+    pub authorization: Value,
 }
 /// A claim can replay a previously committed receipt without loading its model.
 pub enum ClaimedRefresh {
@@ -221,6 +222,7 @@ impl PgStore {
             model_id,
             mode,
             automatic,
+            authorization: payload,
         }))
     }
 
@@ -261,10 +263,39 @@ impl PgStore {
         mode: Option<RefreshMode>,
         caller_requested: bool,
     ) -> Result<OperationId> {
+        Self::enqueue_refresh_with_authorization_in(tx, s, bank, id, mode, caller_requested, None)
+            .await
+    }
+
+    /// Queue a caller-requested refresh with its durable identity and scope.
+    /// # Errors
+    /// Propagates authorization serialization and storage failures.
+    pub async fn enqueue_authorized_mental_model_refresh_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        mode: Option<RefreshMode>,
+        ctx: &RequestContext,
+    ) -> Result<OperationId> {
+        Self::enqueue_refresh_with_authorization_in(tx, s, bank, id, mode, true, Some(ctx)).await
+    }
+
+    async fn enqueue_refresh_with_authorization_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        mode: Option<RefreshMode>,
+        caller_requested: bool,
+        ctx: Option<&RequestContext>,
+    ) -> Result<OperationId> {
+        let default = RequestContext::default();
+        let authorization = QueuedAuthorization::attach(ctx.unwrap_or(&default), json!({}))?;
         let table = s.qualify("async_operations");
-        let eligible = "bank_id=$1 AND operation_type='refresh_mental_model' AND task_payload->>'mental_model_id'=$2 AND status IN ('pending','processing') AND (status='pending' OR $3)";
+        let eligible = "bank_id=$1 AND operation_type='refresh_mental_model' AND task_payload->>'mental_model_id'=$2 AND status IN ('pending','processing') AND (status='pending' OR $3) AND jsonb_build_object('_tenant_id',task_payload->'_tenant_id','_api_key_id',task_payload->'_api_key_id','_tag_scope',coalesce(task_payload->'_tag_scope','[]'::jsonb),'_write_tag_scope',task_payload->'_write_tag_scope')=$4";
         let row=sqlx::query(&format!("WITH candidates AS (SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key='mental_model:' || $2 UNION ALL SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key IS NULL) SELECT operation_id,status,task_payload,next_retry_at IS NOT NULL AS parked FROM {table} WHERE {eligible} AND operation_id IN (SELECT operation_id FROM candidates) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE"))
-            .bind(bank).bind(id).bind(!caller_requested).fetch_optional(&mut **tx).await.map_err(db)?;
+            .bind(bank).bind(id).bind(!caller_requested).bind(Json(&authorization)).fetch_optional(&mut **tx).await.map_err(db)?;
         if let Some(row) = row {
             let operation: OperationId = row.try_get("operation_id").map_err(db)?;
             let status: String = row.try_get("status").map_err(db)?;
@@ -290,7 +321,10 @@ impl PgStore {
             }
             return Ok(operation);
         }
-        let operation = new_model_refresh(bank, id, mode, caller_requested);
+        let mut operation = new_model_refresh(bank, id, mode, caller_requested);
+        if let Some(ctx) = ctx {
+            operation.payload = QueuedAuthorization::attach(ctx, operation.payload)?;
+        }
         Self::insert_operations_in(tx, s, bank, std::slice::from_ref(&operation)).await?;
         Ok(operation.id)
     }

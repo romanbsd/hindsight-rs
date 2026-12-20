@@ -237,12 +237,39 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Option<(Document, BTreeMap<String, i64>)>> {
+        self.document_details_scoped(s, bank, id, &TagFilter::default())
+            .await
+    }
+
+    /// Read a visible document and scope its memory counts in the same statement.
+    /// # Errors
+    /// Propagates invalid filter and database errors.
+    pub async fn document_details_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        scope: &TagFilter,
+    ) -> Result<Option<(Document, BTreeMap<String, i64>)>> {
         let docs = s.qualify("documents");
         let units = s.qualify("memory_units");
-        let row = sqlx::query(&format!("SELECT d.*, (SELECT coalesce(jsonb_object_agg(fact_type,n),'{{}}'::jsonb)
-            FROM (SELECT fact_type,count(*) n FROM {units} WHERE bank_id=d.bank_id AND document_id=d.id GROUP BY fact_type) counts) AS facts
-            FROM {docs} d WHERE d.bank_id=$1 AND d.id=$2"))
-            .bind(bank).bind(id).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
+        let mut query = QueryBuilder::new(format!(
+            "SELECT d.*, (SELECT coalesce(jsonb_object_agg(fact_type,n),'{{}}'::jsonb) FROM (SELECT fact_type,count(*) n FROM {units} m WHERE m.bank_id=d.bank_id AND m.document_id=d.id"
+        ));
+        scope.push_sql(&mut query, "m.tags")?;
+        query
+            .push(format!(
+                " GROUP BY fact_type) counts) AS facts FROM {docs} d WHERE d.bank_id="
+            ))
+            .push_bind(bank)
+            .push(" AND d.id=")
+            .push_bind(id);
+        scope.push_sql(&mut query, "d.tags")?;
+        let row = query
+            .build()
+            .fetch_optional(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
         row.as_ref()
             .map(|row| Ok((decode_document(row)?, crate::types::json(row, "facts")?)))
             .transpose()
@@ -329,11 +356,44 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<(u64, Vec<MemoryId>)> {
+        self.delete_documents_scoped(s, bank, ids, None).await
+    }
+
+    /// Authorize and delete a document under the same bank commit lock.
+    /// # Errors
+    /// Returns scope or storage errors.
+    pub async fn delete_document_counted_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        ctx: &hs_core::RequestContext,
+    ) -> Result<Option<Vec<MemoryId>>> {
+        let (deleted, affected) = self
+            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx))
+            .await?;
+        Ok((deleted > 0).then_some(affected))
+    }
+
+    async fn delete_documents_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[String],
+        ctx: Option<&hs_core::RequestContext>,
+    ) -> Result<(u64, Vec<MemoryId>)> {
         if ids.is_empty() {
             return Ok((0, Vec::new()));
         }
         let (deleted, affected) = self
             .with_bank_commit(s, bank, async |tx| {
+                if let Some(ctx) = ctx {
+                    for id in ids {
+                        if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
+                            return Ok((0, Vec::new()));
+                        }
+                    }
+                }
                 let units = s.qualify("memory_units");
                 let chunks = s.qualify("chunks");
                 let docs = s.qualify("documents");
@@ -367,6 +427,79 @@ impl PgStore {
             tracing::warn!(%error, "Could not queue mental models after document deletion");
         }
         Ok((deleted, affected))
+    }
+
+    /// Check a document and its existing memories against trusted scope under the bank lock.
+    /// # Errors
+    /// Returns a forbidden error for an unwritable tag and propagates database errors.
+    pub async fn document_write_visible_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        ctx: &hs_core::RequestContext,
+    ) -> Result<bool> {
+        if !ctx.has_tag_scope() {
+            return Ok(true);
+        }
+        let tags: Option<Vec<String>> = sqlx::query_scalar(&format!(
+            "SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",
+            s.qualify("documents")
+        ))
+        .bind(bank)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        let Some(tags) = tags else {
+            return Ok(false);
+        };
+        if !TagFilter::matches_groups(&ctx.tag_scope, Some(&tags)) {
+            return Ok(false);
+        }
+        hs_core::scopes::check_write_tags(ctx, &tags)?;
+        // Read visibility is decided by PostgreSQL. Only the union of
+        // written tags needs to cross the wire for glob authorization.
+        let mut query = QueryBuilder::new(format!(
+            "WITH affected AS (SELECT m.tags FROM {} m WHERE m.bank_id=",
+            s.qualify("memory_units")
+        ));
+        query
+            .push_bind(bank)
+            .push(" AND (m.document_id=")
+            .push_bind(id)
+            .push(format!(
+                " OR m.chunk_id IN (SELECT chunk_id FROM {} WHERE bank_id=",
+                s.qualify("chunks")
+            ))
+            .push_bind(bank)
+            .push(" AND document_id=")
+            .push_bind(id)
+            .push("))) SELECT ");
+        if ctx.has_read_scope() {
+            query.push("NOT EXISTS(SELECT 1 FROM affected WHERE NOT (TRUE");
+            TagFilter::push_groups_sql(&ctx.tag_scope, &mut query, "tags")?;
+            query.push("))");
+        } else {
+            query.push("TRUE");
+        }
+        if ctx.has_write_scope() {
+            query.push(", ARRAY(SELECT DISTINCT tag FROM affected CROSS JOIN LATERAL unnest(tags) AS value(tag))");
+        } else {
+            query.push(", ARRAY[]::varchar[]");
+        }
+        let (visible, tags): (bool, Vec<String>) = query
+            .build_query_as()
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+        if !visible {
+            return Err(Error::Forbidden(
+                "Document contains memories outside the caller's scope".into(),
+            ));
+        }
+        hs_core::scopes::check_write_tags(ctx, &tags)?;
+        Ok(true)
     }
 
     /// Get the ordered chunks of a bank document.

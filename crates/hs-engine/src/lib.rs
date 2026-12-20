@@ -2,6 +2,7 @@
 
 pub mod consolidation;
 mod engine;
+pub mod ext;
 mod llm_health;
 pub use llm_health::LlmOperationHealth;
 pub mod mental_models;

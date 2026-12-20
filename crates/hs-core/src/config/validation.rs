@@ -287,6 +287,9 @@ pub(super) fn field(key: &str, value: &Value) -> Result<()> {
             decode::<Vec<ConsolidationStrategy>>(key, value)?;
         }
         "entity_labels" => validate_entity_labels(value)?,
+        "memory_defense" => {
+            crate::defense::DefensePolicy::parse(Some(value))?;
+        }
         _ => super::validate_catalog_bank_field(key, value)?,
     }
     Ok(())

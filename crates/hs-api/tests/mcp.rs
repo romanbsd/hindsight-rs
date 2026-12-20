@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
 };
+use hs_engine::ext::{BankAccess, ExtensionSet, OperationValidator, Validation};
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, Tool},
@@ -77,6 +78,141 @@ async fn successful(client: &RunningService<RoleClient, ()>, name: &str, args: V
     assert!(!failed, "{name}: {body}");
     body
 }
+
+struct McpPolicy;
+#[async_trait::async_trait]
+impl OperationValidator for McpPolicy {
+    async fn validate_bank_write(&self, access: BankAccess<'_>) -> Validation {
+        if access.bank == "denied" {
+            Validation::reject("Bank write denied")
+        } else {
+            Validation::Accept
+        }
+    }
+
+    async fn bank_list_scope(
+        &self,
+        _: &hs_core::RequestContext,
+    ) -> hs_core::Result<Option<Vec<String>>> {
+        Ok(Some(vec![
+            "visible-alias".into(),
+            "filtered".into(),
+            "post-filtered".into(),
+        ]))
+    }
+
+    async fn filter_bank_list(
+        &self,
+        _: &hs_core::RequestContext,
+        ids: &[String],
+    ) -> hs_core::Result<Option<Vec<String>>> {
+        Ok(Some(
+            ids.iter()
+                .filter(|id| id.as_str() != "post-filtered")
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    async fn filter_mcp_tools(
+        &self,
+        access: BankAccess<'_>,
+        _: &[&str],
+    ) -> hs_core::Result<Option<Vec<String>>> {
+        Ok((access.bank == "filtered").then(|| vec!["get_bank".into()]))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector and loopback"]
+async fn compiled_policy_filters_mcp_tools_and_authorizes_explicit_banks() {
+    let fixture = common::fixture_with_extensions(
+        |_| {},
+        ExtensionSet {
+            validator: Some(std::sync::Arc::new(McpPolicy)),
+            ..Default::default()
+        },
+    )
+    .await;
+    for bank in ["visible", "filtered", "post-filtered", "outside"] {
+        let (status, body, _) = fixture
+            .request(
+                Method::PUT,
+                &format!("/v1/default/banks/{bank}"),
+                Some(json!({"name":bank})),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+    }
+    let (status, _, _) = fixture
+        .request(
+            Method::POST,
+            "/v1/default/banks/visible/aliases",
+            Some(json!({"alias":"visible-alias"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (uri, stop, task) = server(&fixture).await;
+    let client = connect(format!("{uri}/mcp/"), None, Some("visible")).await;
+    let banks = successful(&client, "list_banks", json!({})).await;
+    assert_eq!(banks["total"], 3);
+    let mut ids: Vec<_> = banks["banks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bank| bank["bank_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["filtered", "visible"]);
+    let scoped = connect(format!("{uri}/mcp/filtered/"), None, None).await;
+    let tools = scoped.list_tools(None).await.unwrap().tools;
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>(),
+        ["get_bank"]
+    );
+    assert_eq!(
+        successful(&scoped, "get_bank", json!({})).await["bank_id"],
+        "filtered"
+    );
+    assert!(
+        scoped
+            .call_tool(CallToolRequestParams::new("sync_retain"))
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call_tool(
+                CallToolRequestParams::new("sync_retain").with_arguments(
+                    json!({"bank_id":"filtered","content":"blocked"})
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                )
+            )
+            .await
+            .is_err()
+    );
+    let (body, failed) = call(
+        &client,
+        "sync_retain",
+        json!({"bank_id":"denied","content":"blocked"}),
+    )
+    .await;
+    assert!(
+        failed && body.to_string().contains("Bank write denied"),
+        "{body}"
+    );
+    scoped.cancel().await.unwrap();
+    client.cancel().await.unwrap();
+    stop.cancel();
+    fixture.cleanup().await;
+    task.await.unwrap().unwrap();
+}
+
 fn assert_catalog(mode: &str, tools: &[Tool], instructions: Option<&str>) {
     let reference: Value =
         serde_json::from_str(include_str!("../../../docs/reference/mcp-tools.json")).unwrap();

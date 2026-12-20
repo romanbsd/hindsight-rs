@@ -12,7 +12,7 @@ use hs_store::{KnowledgePage, KnowledgePageKind, ModelRead, tags::TagFilter};
 #[allow(clippy::too_many_lines)] // Shared SQL fixture for the lookup and index candidates.
 async fn benchmark_mcp_pass3_page_lookup() {
     let state = fixture(60.).await;
-    let schema = state.schema().unwrap();
+    let schema = hs_store::Schema::new(&state.config.database_schema).unwrap();
     state
         .store
         .ensure_bank(&schema, "tree", &hs_store::BankDefaults::default())

@@ -16,6 +16,10 @@ pub(crate) use hs_core::cpu::{CPU_WORK_BYTES, bounded_cpu};
 /// The shared bank engine. Later pipeline slices use the same model registry and store.
 pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
+    pub(crate) tenants: crate::ext::TenantRuntime,
+    pub(crate) defense: Arc<dyn crate::ext::MemoryDefense>,
+    pub(crate) validator: Option<Arc<dyn crate::ext::OperationValidator>>,
+    pub(crate) post_slots: Arc<Semaphore>,
     pub(crate) config: Arc<HindsightConfig>,
     pub(crate) resolver: Arc<ConfigResolver>,
     pub(crate) models: LlmModels,
@@ -51,6 +55,49 @@ impl MemoryEngine {
         embedder: Arc<dyn Embedder>,
         resolver: ConfigResolver,
     ) -> Result<Self> {
+        let tenant = crate::ext::built_in_tenant(&config)?;
+        Self::assemble(
+            store,
+            config,
+            embedder,
+            resolver,
+            tenant,
+            crate::ext::ExtensionSet::default(),
+        )
+    }
+
+    /// Construct the engine with compiled extensions and shared configuration hooks.
+    /// # Errors
+    /// Propagates invalid server or model configuration.
+    pub fn with_extensions(
+        store: Arc<PgStore>,
+        config: Arc<HindsightConfig>,
+        embedder: Arc<dyn Embedder>,
+        mut extensions: crate::ext::ExtensionSet,
+    ) -> Result<Self> {
+        let custom = extensions.tenant.take();
+        let provider = custom.as_ref().map(|tenant| {
+            Arc::new(crate::ext::ConfigProvider(tenant.clone()))
+                as Arc<dyn hs_core::config::TenantConfigProvider>
+        });
+        let tenant = match custom {
+            Some(tenant) => tenant,
+            None => crate::ext::built_in_tenant(&config)?,
+        };
+        let resolver = ConfigResolver::new(config.clone(), store.clone(), provider);
+        Self::assemble(store, config, embedder, resolver, tenant, extensions)
+    }
+
+    fn assemble(
+        store: Arc<PgStore>,
+        config: Arc<HindsightConfig>,
+        embedder: Arc<dyn Embedder>,
+        resolver: ConfigResolver,
+        tenant: Arc<dyn crate::ext::TenantExtension>,
+        extensions: crate::ext::ExtensionSet,
+    ) -> Result<Self> {
+        crate::ext::validate_extension_settings(&config)?;
+        let tenants = crate::ext::TenantRuntime::new(tenant, embedder.dimension());
         let models = LlmModels::from_config(&config)?;
         let embedder = Arc::new(CoalescingEmbedder::new(
             embedder,
@@ -65,18 +112,67 @@ impl MemoryEngine {
         )?;
         let db_slots = semaphore(config.retain_max_concurrent, "RETAIN_MAX_CONCURRENT")?;
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let cpu_slots = Arc::new(Semaphore::new(workers));
         Ok(Self {
             store,
+            tenants,
+            defense: extensions
+                .memory_defense
+                .unwrap_or_else(|| Arc::new(crate::ext::RegexDefense::new(cpu_slots.clone()))),
+            validator: extensions.validator,
+            post_slots: Arc::new(Semaphore::new(32)),
             config,
             resolver: Arc::new(resolver),
             models,
             embedder,
             structured_schemas: crate::reflect::structured_schema_cache(),
             recall_models: crate::recall::RecallModels::default(),
-            cpu_slots: Arc::new(Semaphore::new(workers)),
+            cpu_slots,
             llm_slots,
             db_slots,
         })
+    }
+
+    /// Initialize configured, already-provisioned tenant schemas before serving requests.
+    /// # Errors
+    /// Propagates migration and storage errors.
+    pub async fn initialize_tenants(&self) -> Result<()> {
+        self.tenants.initialize(&self.store, &self.config).await
+    }
+
+    /// Authenticate and provision a transport request's tenant.
+    /// # Errors
+    /// Rejects invalid credentials, schema names or failed provisioning.
+    pub async fn authenticate_context(&self, ctx: &mut RequestContext) -> Result<()> {
+        self.authenticate_identity(ctx).await?;
+        self.provision_context(ctx).await
+    }
+
+    /// Authenticate credentials before provisioning the request schema.
+    /// # Errors
+    /// Rejects invalid credentials or schema names.
+    pub async fn authenticate_identity(&self, ctx: &mut RequestContext) -> Result<()> {
+        self.tenants.authenticate_identity(ctx).await
+    }
+
+    /// Whether the authenticated tenant already completed schema provisioning.
+    #[must_use]
+    pub fn tenant_ready(&self, ctx: &RequestContext) -> bool {
+        self.tenants.ready(ctx)
+    }
+
+    /// Provision a previously authenticated context's schema (D-101).
+    /// # Errors
+    /// Propagates migration or storage errors.
+    pub async fn provision_context(&self, ctx: &RequestContext) -> Result<()> {
+        self.tenants.provision(&self.store, &self.config, ctx).await
+    }
+
+    pub(crate) fn may_discover_schema(&self, name: &str) -> bool {
+        self.tenants.may_discover_schema(name)
+    }
+    pub(crate) async fn worker_schemas(&self) -> Result<Vec<String>> {
+        self.tenants.worker_schemas(&self.store).await
     }
 
     /// Shared resolver for transport-level bank configuration operations.

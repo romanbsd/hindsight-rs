@@ -4,6 +4,7 @@ use hs_core::{
 };
 use serde_json::Value;
 use sqlx::{PgConnection, Row, postgres::PgRow, types::Json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
@@ -50,11 +51,27 @@ pub struct WebhookDeliveryView {
 pub(crate) struct WebhookEvent<'a> {
     pub name: &'a str,
     pub data: &'a Value,
+    status: &'a str,
+    empty_source: bool,
 }
 
 impl<'a> WebhookEvent<'a> {
     pub(crate) fn new(name: &'a str, data: &'a Value) -> Self {
-        Self { name, data }
+        Self {
+            name,
+            data,
+            status: "completed",
+            empty_source: false,
+        }
+    }
+
+    fn defense(action: &'a str, data: &'a Value) -> Self {
+        Self {
+            name: "memory_defense.triggered",
+            data,
+            status: action,
+            empty_source: true,
+        }
     }
 }
 
@@ -321,8 +338,7 @@ impl PgStore {
             let operation = delivery_task(
                 bank,
                 &serde_json::json!(subscription.id),
-                event,
-                &data,
+                &WebhookEvent::new(event, &data),
                 Uuid::new_v4(),
                 None,
                 hs_core::time::utc_now(),
@@ -348,37 +364,109 @@ impl PgStore {
         Ok(delivery_tasks(
             bank,
             events,
-            recipients,
+            &recipients,
             source,
             hs_core::time::utc_now(),
         ))
     }
 
-    async fn matching_webhook_recipients(
+    async fn matching_webhook_recipients<'a>(
         &self,
         tx: &mut PgTx,
         s: &Schema<'_>,
         bank: &str,
-        names: &[&str],
-    ) -> Result<Vec<Vec<WebhookRecipient>>> {
-        let rows:Vec<(i64,Uuid)>=sqlx::query_as(&format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id",s.qualify("webhooks")))
-            .bind(bank).bind(names).fetch_all(&mut **tx).await.map_err(db)?;
-        let mut groups: Vec<Vec<WebhookRecipient>> = names.iter().map(|_| Vec::new()).collect();
-        for (position, id) in rows {
-            let index = usize::try_from(position - 1).map_err(anyhow::Error::from)?;
-            let group = groups
-                .get_mut(index)
-                .ok_or_else(|| anyhow::anyhow!("Invalid event position"))?;
-            group.push(WebhookRecipient::Subscription(id));
+        names: &[&'a str],
+    ) -> Result<BTreeMap<&'a str, Vec<WebhookRecipient>>> {
+        let mut groups: BTreeMap<_, Vec<_>> =
+            names.iter().map(|&name| (name, Vec::new())).collect();
+        let distinct: Vec<_> = groups.keys().copied().collect();
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(&format!("SELECT input.event,w.id FROM unnest($2::text[]) input(event) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.event,w.id",s.qualify("webhooks")))
+            .bind(bank).bind(&distinct).fetch_all(&mut **tx).await.map_err(db)?;
+        for (name, id) in rows {
+            groups
+                .get_mut(name.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Invalid event name"))?
+                .push(WebhookRecipient::Subscription(id));
         }
         if let Some(global) = &self.global_webhook_events {
-            for (name, group) in names.iter().zip(&mut groups) {
+            for (name, group) in &mut groups {
                 if global.iter().any(|kind| kind == name) {
                     group.push(WebhookRecipient::Global);
                 }
             }
         }
         Ok(groups)
+    }
+
+    /// Queue a memory-defense decision without retaining the matched raw values.
+    /// # Errors
+    /// Propagates storage failures; the screening caller treats delivery as best effort.
+    pub async fn queue_memory_defense_event(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        action: &str,
+        data: &Value,
+        source: Option<OperationId>,
+    ) -> Result<()> {
+        self.queue_memory_defense_events(s, bank, &[(action, data)], source)
+            .await
+    }
+
+    /// Queue a bounded group of defense decisions in one bank transaction.
+    /// Each event retains its own identity and all matching subscribers.
+    /// # Errors
+    /// Propagates database and insertion errors.
+    pub async fn queue_memory_defense_events<T: serde::Serialize + Sync>(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        decisions: &[(&str, T)],
+        source: Option<OperationId>,
+    ) -> Result<()> {
+        if decisions.is_empty() {
+            return Ok(());
+        }
+        self.with_bank_commit(s, bank, async |tx| {
+            const MAX_DELIVERY_ROWS: usize = 512;
+            const DELIVERY_BYTES: usize = 4 * 1024 * 1024;
+            let name = "memory_defense.triggered";
+            let recipients = self
+                .matching_webhook_recipients(tx, s, bank, &[name])
+                .await?;
+            let group = &recipients[name];
+            if group.is_empty() {
+                return Ok(());
+            }
+            let at = hs_core::time::utc_now();
+            let mut tasks = Vec::new();
+            let mut bytes = 0usize;
+            for (action, decision) in decisions {
+                let data = serde_json::to_value(decision).map_err(anyhow::Error::from)?;
+                let mut remaining = DELIVERY_BYTES;
+                let cost = if hs_core::cpu::charge_value(&mut remaining, &data) {
+                    (DELIVERY_BYTES - remaining).saturating_add(512)
+                } else {
+                    DELIVERY_BYTES
+                };
+                let event = WebhookEvent::defense(action, &data);
+                for task in event_delivery_tasks(bank, &event, group, source, at) {
+                    if !tasks.is_empty()
+                        && (tasks.len() >= MAX_DELIVERY_ROWS
+                            || bytes.saturating_add(cost) > DELIVERY_BYTES)
+                    {
+                        Self::insert_operations_in(tx, s, bank, &tasks).await?;
+                        tasks.clear();
+                        bytes = 0;
+                    }
+                    tasks.push(task);
+                    bytes = bytes.saturating_add(cost);
+                }
+            }
+            Self::insert_operations_in(tx, s, bank, &tasks).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Persist document-retain events in the same transaction as its final fact checkpoint.
@@ -397,7 +485,7 @@ impl PgStore {
         let recipients = self
             .matching_webhook_recipients(tx, s, bank, &names)
             .await?;
-        if recipients.iter().all(Vec::is_empty) {
+        if recipients.values().all(Vec::is_empty) {
             return Ok(());
         }
         let at = hs_core::time::utc_now();
@@ -413,7 +501,7 @@ impl PgStore {
         let data =
             serde_json::json!({"document_id":document,"tags":tags,"memory_unit_count":count});
         let events = names.map(|name| WebhookEvent::new(name, &data));
-        let tasks = delivery_tasks(bank, &events, recipients, source, at)
+        let tasks = delivery_tasks(bank, &events, &recipients, source, at)
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -425,47 +513,54 @@ impl PgStore {
 fn delivery_tasks(
     bank: &str,
     events: &[WebhookEvent<'_>],
-    recipients: Vec<Vec<WebhookRecipient>>,
+    recipients: &BTreeMap<&str, Vec<WebhookRecipient>>,
     source: Option<OperationId>,
     at: jiff::Timestamp,
 ) -> Vec<Vec<NewOperation>> {
     events
         .iter()
-        .zip(recipients)
-        .map(|(event, group)| {
-            if group.is_empty() {
-                return Vec::new();
-            }
-            let event_id = Uuid::new_v4();
-            group
-                .into_iter()
-                .map(|recipient| {
-                    let id = match recipient {
-                        WebhookRecipient::Subscription(id) => serde_json::json!(id),
-                        WebhookRecipient::Global => serde_json::json!("global"),
-                    };
-                    delivery_task(bank, &id, event.name, event.data, event_id, source, at)
-                })
-                .collect()
+        .map(|event| {
+            event_delivery_tasks(bank, event, &recipients[event.name], source, at).collect()
         })
         .collect()
+}
+
+fn event_delivery_tasks<'a>(
+    bank: &'a str,
+    event: &'a WebhookEvent<'_>,
+    group: &'a [WebhookRecipient],
+    source: Option<OperationId>,
+    at: jiff::Timestamp,
+) -> impl Iterator<Item = NewOperation> + 'a {
+    let event_id = Uuid::new_v4();
+    group.iter().map(move |recipient| {
+        let id = match recipient {
+            WebhookRecipient::Subscription(id) => serde_json::json!(id),
+            WebhookRecipient::Global => serde_json::json!("global"),
+        };
+        delivery_task(bank, &id, event, event_id, source, at)
+    })
 }
 
 fn delivery_task(
     bank: &str,
     webhook_id: &Value,
-    event: &str,
-    data: &Value,
+    event: &WebhookEvent<'_>,
     event_id: Uuid,
     source: Option<OperationId>,
     at: jiff::Timestamp,
 ) -> NewOperation {
     let id = Uuid::new_v4();
+    let source = if event.empty_source && source.is_none() {
+        serde_json::json!("")
+    } else {
+        serde_json::json!(source.unwrap_or(event_id))
+    };
     NewOperation {
         id,
         operation_type: "webhook_delivery".into(),
         serialization_key: None,
-        payload: serde_json::json!({"type":"webhook_delivery","operation_id":id,"bank_id":bank,"webhook_id":webhook_id,"event":event,"data":data,"event_id":event_id,"source_operation_id":source.unwrap_or(event_id),"timestamp":at,"status":"completed"}),
+        payload: serde_json::json!({"type":"webhook_delivery","operation_id":id,"bank_id":bank,"webhook_id":webhook_id,"event":event.name,"data":event.data,"event_id":event_id,"source_operation_id":source,"timestamp":at,"status":event.status}),
     }
 }
 
@@ -519,4 +614,189 @@ fn decode_webhook(row: &PgRow) -> Result<Webhook> {
         updated_at: moment(row, "updated_at")?,
         http_config: json(row, "http_config")?,
     })
+}
+
+#[cfg(test)]
+mod pass2_bench {
+    use super::*;
+    use hs_core::config::HindsightConfig;
+    use std::time::Instant;
+
+    #[tokio::test]
+    #[ignore = "release benchmark, disposable PostgreSQL 18 database"]
+    async fn doc13_pass2_benchmark_distinct_webhook_recipients() {
+        let config = HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let name = format!("hs13p2_hook_{}", Uuid::new_v4().simple());
+        let s = Schema::new(&name).unwrap();
+        let table = s.qualify("webhooks");
+        sqlx::raw_sql(&format!("CREATE SCHEMA {}; CREATE TABLE {table} (id uuid, enabled bool, bank_id text, event_types text[])",crate::quote_ident(&name))).execute(store.pool()).await.unwrap();
+        let names = vec!["memory_defense.triggered"; 256];
+        let data = vec!["fixture detector"; 20];
+        for recipient_count in [0, 2, 10] {
+            sqlx::query(&format!("TRUNCATE {table}"))
+                .execute(store.pool())
+                .await
+                .unwrap();
+            for _ in 0..recipient_count {
+                sqlx::query(&format!("INSERT INTO {table} VALUES(gen_random_uuid(),true,'bench',ARRAY['memory_defense.triggered'])")).execute(store.pool()).await.unwrap();
+            }
+            let mut samples = [vec![], vec![]];
+            for round in 0..7 {
+                for new in [round % 2 == 0, round % 2 != 0] {
+                    let mut tx = store.pool().begin().await.unwrap();
+                    let start = Instant::now();
+                    let matched = if new {
+                        let groups = store
+                            .matching_webhook_recipients(&mut tx, &s, "bench", &names)
+                            .await
+                            .unwrap();
+                        let matched = groups.values().map(Vec::len).sum::<usize>() * names.len();
+                        if matched > 0 {
+                            for _ in &names {
+                                std::hint::black_box(serde_json::to_value(&data).unwrap());
+                            }
+                        }
+                        matched
+                    } else {
+                        for _ in &names {
+                            std::hint::black_box(serde_json::to_value(&data).unwrap());
+                        }
+                        let rows:Vec<(i64,Uuid)>=sqlx::query_as(&format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {table} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id"))
+                            .bind("bench").bind(&names).fetch_all(&mut *tx).await.unwrap();
+                        rows.len()
+                    };
+                    samples[usize::from(new)].push(start.elapsed());
+                    assert_eq!(matched, recipient_count * names.len());
+                    tx.rollback().await.unwrap();
+                }
+            }
+            for values in &mut samples {
+                values.sort_unstable();
+            }
+            eprintln!(
+                "doc13 pass2 15 256 defense events, {recipient_count} recipients: {:?} -> {:?}",
+                samples[0][3], samples[1][3]
+            );
+        }
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn previous_defense_queue(
+        store: &PgStore,
+        s: &Schema<'_>,
+        decisions: &[(&str, Value)],
+    ) -> Result<()> {
+        store
+            .with_bank_commit(s, "bench", async |tx| {
+                let name = "memory_defense.triggered";
+                let recipients = store
+                    .matching_webhook_recipients(tx, s, "bench", &[name])
+                    .await?;
+                let group = &recipients[name];
+                let at = hs_core::time::utc_now();
+                let mut tasks = Vec::new();
+                for (action, data) in decisions {
+                    let data = serde_json::to_value(data).map_err(anyhow::Error::from)?;
+                    let event = WebhookEvent::defense(action, &data);
+                    tasks.extend(event_delivery_tasks("bench", &event, group, None, at));
+                }
+                PgStore::insert_operations_in(tx, s, "bench", &tasks).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark, disposable PostgreSQL 18 database"]
+    async fn doc13_pass3_benchmark_webhook_delivery_chunks() {
+        use hs_core::types::Webhook;
+        let config = HindsightConfig {
+            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+            db_pool_min_size: 0,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let name = format!("hs13p3_hook_{}", Uuid::new_v4().simple());
+        let s = Schema::new(&name).unwrap();
+        store.migrate(&s).await.unwrap();
+        store
+            .ensure_bank(&s, "bench", &crate::BankDefaults::default())
+            .await
+            .unwrap();
+        let at = hs_core::time::utc_now();
+        for _ in 0..8 {
+            store
+                .upsert_webhook(
+                    &s,
+                    &Webhook {
+                        id: Uuid::new_v4(),
+                        bank_id: Some("bench".into()),
+                        url: "https://example.invalid/hook".into(),
+                        secret: None,
+                        event_types: vec!["memory_defense.triggered".into()],
+                        enabled: true,
+                        created_at: at,
+                        updated_at: at,
+                        http_config: hs_core::types::JsonObject::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let operations = s.qualify("async_operations");
+        for count in [16, 256] {
+            let decisions: Vec<_>=(0..count).map(|i|("block",serde_json::json!({"document_id":format!("doc-{i}"),"message":"safe fixture".repeat(30)}))).collect();
+            let mut samples = [vec![], vec![]];
+            for round in 0..7 {
+                for new in [round % 2 == 0, round % 2 != 0] {
+                    let start = Instant::now();
+                    if new {
+                        store
+                            .queue_memory_defense_events(&s, "bench", &decisions, None)
+                            .await
+                            .unwrap();
+                    } else {
+                        previous_defense_queue(&store, &s, &decisions)
+                            .await
+                            .unwrap();
+                    }
+                    samples[usize::from(new)].push(start.elapsed());
+                    let (rows,events):(i64,i64)=sqlx::query_as(&format!("SELECT count(*),count(DISTINCT task_payload->>'event_id') FROM {operations}")).fetch_one(store.pool()).await.unwrap();
+                    assert_eq!((rows, events), (i64::from(count) * 8, i64::from(count)));
+                    sqlx::query(&format!("DELETE FROM {operations}"))
+                        .execute(store.pool())
+                        .await
+                        .unwrap();
+                }
+            }
+            for sample in &mut samples {
+                sample.sort_unstable();
+            }
+            eprintln!(
+                "doc13 pass3 17 {count} events x 8 recipients: {:?} -> {:?}; maximum task rows {} -> {}",
+                samples[0][3],
+                samples[1][3],
+                count * 8,
+                (count * 8).min(512)
+            );
+        }
+        sqlx::query(&format!(
+            "DROP SCHEMA {} CASCADE",
+            crate::quote_ident(&name)
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
 }

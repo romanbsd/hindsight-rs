@@ -77,8 +77,9 @@ Rules to keep:
 
 ## 4. Auth
 
-`HINDSIGHT_API_MCP_AUTH_TOKEN` (legacy bearer) else tenant extension `authenticate_mcp`
-(doc 13). `RequestContext.transport = Mcp`, `mcp_authenticated = true`.
+The optional `HINDSIGHT_API_MCP_AUTH_TOKEN` bearer gate is checked before tenant
+extension `authenticate_mcp` (doc 13, D-101). Both checks use the same
+`Authorization` header. `RequestContext.transport = Mcp`, `mcp_authenticated = true`.
 
 ## 5. Local stdio (`hindsight-mcp-local`, P2)
 

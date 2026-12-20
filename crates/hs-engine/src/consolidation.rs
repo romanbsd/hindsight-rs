@@ -121,7 +121,26 @@ impl MemoryEngine {
         task: ConsolidationTask,
         ctx: &RequestContext,
     ) -> Result<(OperationId, bool)> {
-        let ctx = self.context(ctx);
+        let mut ctx = self.context(ctx);
+        self.resolve_access(bank, "consolidate", &mut ctx).await?;
+        if ctx.has_tag_scope() {
+            return Err(Error::Forbidden(
+                "Consolidation requires unrestricted bank access".into(),
+            ));
+        }
+        if let Some(validator) = self.validator() {
+            validator
+                .validate_consolidate(
+                    crate::ext::BankAccess {
+                        bank,
+                        operation: "consolidate",
+                        ctx: &ctx,
+                    },
+                    &task,
+                )
+                .await
+                .accepted()?;
+        }
         ctx.check_cancelled()?;
         let schema = self.schema(&ctx)?;
         let identity = self
@@ -323,10 +342,32 @@ impl MemoryEngine {
             analysis: RoundEmbeddingCache::queries(),
             documents: RoundEmbeddingCache::default(),
         };
-        tokio::select! {
+        let result = tokio::select! {
             ()=ctx.cancel.cancelled()=>Err(Error::Cancelled),
             result=tokio::time::timeout(timeout,run.round(task))=>result.map_err(|_|Error::Upstream("Consolidation exceeded its wall-clock timeout".into()))?,
+        };
+        if let (Some(validator), Ok(outcome)) = (self.validator(), &result) {
+            self.post(|| {
+                let validator = validator.clone();
+                let ctx = ctx.clone();
+                let bank = bank.to_owned();
+                let outcome = outcome.clone();
+                async move {
+                    validator
+                        .on_consolidate_complete(
+                            crate::ext::BankAccess {
+                                bank: &bank,
+                                operation: "consolidate",
+                                ctx: &ctx,
+                            },
+                            &outcome,
+                        )
+                        .await
+                }
+            })
+            .await;
         }
+        result
     }
 }
 

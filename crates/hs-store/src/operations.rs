@@ -187,6 +187,22 @@ impl PgStore {
         parent: OperationId,
         children: &[NewOperation],
     ) -> Result<()> {
+        Self::insert_batch_retain_receipt_in(tx, s, bank, parent, children)
+            .await
+            .map(|_| ())
+    }
+
+    /// Create or replay a batch retain, returning its persisted accepted item count.
+    /// Legacy parent rows can have no count.
+    /// # Errors
+    /// Rejects an empty batch or conflicting operation ID and propagates database errors.
+    pub async fn insert_batch_retain_receipt_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        parent: OperationId,
+        children: &[NewOperation],
+    ) -> Result<Option<u64>> {
         if children.is_empty() {
             return Err(Error::BadRequest(
                 "Batch retain requires at least one document".into(),
@@ -204,18 +220,18 @@ impl PgStore {
             .bind(i64::try_from(items_count).map_err(anyhow::Error::from)?)
             .execute(&mut **tx).await.map_err(db)?.rows_affected();
         if inserted == 0 {
-            let replay: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL)"))
-                .bind(parent).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
-            return if replay {
-                Ok(())
-            } else {
-                Err(Error::Conflict(
-                    "Operation ID belongs to a different operation".into(),
-                ))
-            };
+            let replay: Option<Option<Value>> = sqlx::query_scalar(&format!("SELECT result_metadata->'items_count' FROM {table} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL"))
+                .bind(parent).bind(bank).fetch_optional(&mut **tx).await.map_err(db)?;
+            return replay
+                .map(|count| count.and_then(|count| count.as_u64()))
+                .ok_or_else(|| {
+                    Error::Conflict("Operation ID belongs to a different operation".into())
+                });
         }
         insert_operations(tx, s, bank, children, Some(parent), false).await?;
-        Ok(())
+        Ok(Some(
+            u64::try_from(items_count).map_err(anyhow::Error::from)?,
+        ))
     }
 
     /// Claim ready tasks in one schema, skipping locked rows and respecting bank-scoped FIFO keys.

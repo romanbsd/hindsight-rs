@@ -59,6 +59,8 @@ impl ConfigEnv {
         let mut gzip = None;
         let mut default_bank = None;
         let mut legacy_bank = None;
+        let mut passthrough = None;
+        let mut legacy_passthrough = None;
         for (key, value) in entries {
             if key.as_ref() == "HINDSIGHT_MCP_BANK_ID" {
                 legacy_bank = Some(value.into());
@@ -67,6 +69,8 @@ impl ConfigEnv {
                     "KNOWLEDGE_PAGE_DEFAULT_TRIGGER" => renamed_trigger = Some(value.into()),
                     "PAGE_DEFAULT_TRIGGER" => current_trigger = Some(value.into()),
                     "MCP_DEFAULT_BANK_ID" => default_bank = Some(value.into()),
+                    "PASSTHROUGH_HEADERS" => legacy_passthrough = Some(value.into()),
+                    "EXTENSION_PASSTHROUGH_HEADERS" => passthrough = Some(value.into()),
                     "HTTP_GZIP_MIN_SIZE" => gzip_alias = Some(value.into()),
                     "GZIP_MIN_SIZE" => gzip = Some(value.into()),
                     _ => {
@@ -74,6 +78,10 @@ impl ConfigEnv {
                     }
                 }
             }
+        }
+        if let Some(value) = passthrough.or(legacy_passthrough) {
+            self.0
+                .insert("EXTENSION_PASSTHROUGH_HEADERS".to_owned(), value);
         }
         if let Some(value) = default_bank.or(legacy_bank) {
             self.0.insert("MCP_DEFAULT_BANK_ID".to_owned(), value);

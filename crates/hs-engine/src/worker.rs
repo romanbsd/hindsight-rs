@@ -6,7 +6,7 @@ mod webhook;
 
 use crate::{MemoryEngine, mental_models::QueuedMentalModelRefresh};
 use hs_core::{
-    ClaimStamp, Error, RequestContext, Result, Transport, WorkerClaim,
+    ClaimStamp, Error, RequestContext, Result, WorkerClaim,
     config::HindsightConfig,
     types::{AsyncOperation, JsonObject},
 };
@@ -95,7 +95,7 @@ pub struct Worker {
     poll: Duration,
     drain: Duration,
     retries: i64,
-    schemas: Option<Vec<String>>,
+    schemas: Option<Arc<[String]>>,
     status: Arc<WorkerStatus>,
     webhook: Arc<webhook::Sender>,
     types: Vec<&'static str>,
@@ -271,7 +271,7 @@ impl Worker {
         }
         schemas.sort_unstable();
         schemas.dedup();
-        self.schemas = Some(schemas);
+        self.schemas = Some(schemas.into());
         Ok(self)
     }
 
@@ -287,10 +287,10 @@ impl Worker {
         self.status.clone()
     }
 
-    async fn schemas(&self) -> Result<Vec<String>> {
+    async fn schemas(&self) -> Result<Arc<[String]>> {
         match &self.schemas {
             Some(schemas) => Ok(schemas.clone()),
-            None => self.engine.store.worker_schemas().await,
+            None => self.engine.worker_schemas().await.map(Into::into),
         }
     }
 
@@ -312,7 +312,7 @@ impl Worker {
             .await?
             .ok_or_else(|| Error::Conflict("A worker already owns this worker ID".into()))?;
         let mut schemas = self.schemas().await?;
-        for name in &schemas {
+        for name in schemas.iter() {
             let schema = Schema::new(name)?;
             if let Err(error) = store
                 .reclaim_worker_claims(&schema, &self.id, Some(self.retries), None)
@@ -396,14 +396,17 @@ impl Worker {
                     // lease check. Reconnect notices still require a full scan.
                     let notices = std::iter::once(first).chain(
                         std::iter::from_fn(|| wake_rx.try_recv().ok()).take(WAKE_CAPACITY - 1)
-                    );
-                    match notification_targets(notices, &mut schemas, &mut notifications, self.schemas.is_some()) {
-                        Some(targets) if !targets.is_empty()=>scan=Some(Some(targets)),
-                        Some(_)=>{},
-                        None=>{
-                            match self.schemas().await { Ok(names)=>schemas=names,Err(error)=>break Err(error) }
-                            scan=Some(None);
-                        },
+                    ).collect::<Vec<_>>();
+                    let reconnect = notices.iter().any(Option::is_none);
+                    if reconnect || self.schemas.is_none() && notices.iter().flatten().any(|name| !schemas.contains(name) && self.engine.may_discover_schema(name)) {
+                        match self.schemas().await { Ok(names)=>schemas=names,Err(error)=>break Err(error) }
+                    }
+                    if reconnect {
+                        scan=Some(None);
+                    } else if let Some(targets) = notification_targets(notices.into_iter(), &schemas, &mut notifications)
+                        && !targets.is_empty()
+                    {
+                        scan=Some(Some(targets));
                     }
                 }
 
@@ -487,69 +490,92 @@ impl Worker {
         if slots.total == 0 || slots.shared == 0 && slots.reserved.iter().all(|count| *count == 0) {
             return Ok(());
         }
-        let mut schemas = target.unwrap_or(known_schemas).to_vec();
+        let schemas = target.unwrap_or(known_schemas);
         if schemas.is_empty() {
             return Ok(());
         }
-        if target.is_none() {
+        let start = if target.is_none() {
             let start = state.offset % schemas.len();
-            schemas.rotate_left(start);
             state.offset = (start + 1) % schemas.len();
-        }
-        // Probe once per schema on the fairness pass. The backfill pass uses
-        // only schemas with ready work; the claim query itself remains authoritative.
-        let mut ready = Vec::with_capacity(schemas.len());
-        for fair in [true, false] {
-            let names = if fair {
-                std::mem::take(&mut schemas)
-            } else {
-                std::mem::take(&mut ready)
-            };
-            for name in names {
+            start
+        } else {
+            0
+        };
+        let ordered: Vec<_> = schemas[start..]
+            .iter()
+            .chain(&schemas[..start])
+            .map(String::as_str)
+            .collect();
+        let mut ready = Vec::with_capacity(ordered.len());
+        for chunk in ordered.chunks(32) {
+            if slots.total == 0 || shutdown.is_cancelled() {
+                return Ok(());
+            }
+            let eligible = slots.probe_types(&self.types);
+            if eligible.is_empty() {
+                return Ok(());
+            }
+            let available = self
+                .engine
+                .store
+                .schemas_with_work(chunk, &eligible)
+                .await?;
+            let available: HashSet<_> = available.iter().map(String::as_str).collect();
+            for name in chunk
+                .iter()
+                .copied()
+                .filter(|name| available.contains(name))
+            {
                 if slots.total == 0 || shutdown.is_cancelled() {
                     return Ok(());
                 }
-                let schema = Schema::new(&name)?;
-                if fair {
-                    let eligible = slots.probe_types(&self.types);
-                    if eligible.is_empty() {
-                        return Ok(());
-                    }
-                    match self.engine.store.schema_has_work(&schema, &eligible).await {
-                        Ok(false) => continue,
-                        Err(error) if missing_relation(&error) => continue,
-                        Err(error) => return Err(error),
-                        Ok(true) => {}
-                    }
-                    ready.push(name.clone());
-                }
-                for kind in TaskKind::ALL {
-                    let remaining = &mut slots.reserved[kind.index()];
-                    let limit =
-                        (*remaining)
-                            .min(slots.total)
-                            .min(if fair { 1 } else { usize::MAX });
-                    if limit == 0 {
-                        continue;
-                    }
-                    let count = self
-                        .claim_pool(state, &schema, kind.wire_types(), limit, cancel)
-                        .await?;
-                    *remaining -= count;
-                    slots.total -= count;
-                }
-                let limit = slots
-                    .shared
-                    .min(slots.total)
-                    .min(if fair { 1 } else { usize::MAX });
-                if limit > 0 {
-                    let count = self
-                        .claim_pool(state, &schema, &self.types, limit, cancel)
-                        .await?;
-                    slots.shared -= count;
-                    slots.total -= count;
-                }
+                ready.push(name);
+                self.claim_schema(state, &Schema::new(name)?, &mut slots, true, cancel)
+                    .await?;
             }
+        }
+        for name in ready {
+            if slots.total == 0 || shutdown.is_cancelled() {
+                return Ok(());
+            }
+            self.claim_schema(state, &Schema::new(name)?, &mut slots, false, cancel)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn claim_schema(
+        &self,
+        state: &mut Active,
+        schema: &Schema<'_>,
+        slots: &mut Availability,
+        fair: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        for kind in TaskKind::ALL {
+            let remaining = &mut slots.reserved[kind.index()];
+            let limit = (*remaining)
+                .min(slots.total)
+                .min(if fair { 1 } else { usize::MAX });
+            if limit == 0 {
+                continue;
+            }
+            let count = self
+                .claim_pool(state, schema, kind.wire_types(), limit, cancel)
+                .await?;
+            *remaining -= count;
+            slots.total -= count;
+        }
+        let limit = slots
+            .shared
+            .min(slots.total)
+            .min(if fair { 1 } else { usize::MAX });
+        if limit > 0 {
+            let count = self
+                .claim_pool(state, schema, &self.types, limit, cancel)
+                .await?;
+            slots.shared -= count;
+            slots.total -= count;
         }
         Ok(())
     }
@@ -617,20 +643,14 @@ impl Worker {
 
 fn notification_targets(
     notices: impl Iterator<Item = Option<String>>,
-    schemas: &mut Vec<String>,
+    schemas: &[String],
     notifications: &mut HashMap<String, Instant>,
-    restricted: bool,
 ) -> Option<Vec<String>> {
     let mut targets = Vec::new();
-    let mut changed = false;
     for notice in notices {
         let name = notice?;
-        if restricted && !schemas.contains(&name) {
+        if !schemas.contains(&name) {
             continue;
-        }
-        if !restricted && !schemas.contains(&name) && Schema::new(&name).is_ok() {
-            schemas.push(name.clone());
-            changed = true;
         }
         if notifications
             .get(&name)
@@ -639,9 +659,6 @@ fn notification_targets(
             notifications.insert(name.clone(), Instant::now());
             targets.push(name);
         }
-    }
-    if changed {
-        schemas.sort_unstable();
     }
     Some(targets)
 }
@@ -774,26 +791,21 @@ async fn execute_claim(
         Err(error) if missing_relation(&error) => return Ok(()),
         Err(error) => return Err(error),
     }
-    let payload = op.task_payload.as_ref();
-    let optional = |key| {
-        payload
-            .and_then(|value| value.get(key))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let ctx = RequestContext {
-        schema: Some(name.into()),
-        internal: true,
-        transport: Transport::System,
+    let mut ctx = RequestContext {
         operation_id: Some(op.operation_id),
         worker_claim: Some(claim.clone()),
-        tenant_id: optional("_tenant_id"),
-        api_key_id: optional("_api_key_id"),
         retry_count: u32::try_from(op.retry_count).unwrap_or_default(),
         cancel: cancel.child_token(),
-        ..Default::default()
+        ..RequestContext::internal(name)
     };
-    let execution = Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx));
+    let mut authorization = Ok(());
+    if !matches!(kind, TaskKind::MentalModelRefresh | TaskKind::Retain) {
+        authorization = hs_core::QueuedAuthorization::restore(op.task_payload.as_ref(), &mut ctx);
+    }
+    let execution = Box::pin(async {
+        authorization?;
+        Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx)).await
+    });
     let timeout = kind.timeout(&engine.config);
     let execution = async {
         match timeout {
@@ -873,19 +885,18 @@ async fn dispatch(
         TaskKind::Consolidation => {
             Transition::completed(&engine.run_queued_consolidation(bank, op, ctx).await?)
         }
-        TaskKind::MentalModelRefresh => match engine
-            .run_queued_mental_model_refresh(bank, op, ctx)
-            .await?
-        {
-            QueuedMentalModelRefresh::Completed { result } => Transition::completed(&result),
-            QueuedMentalModelRefresh::Deferred { at } => {
-                Ok(Transition::new(OperationOutcome::Retry {
-                    at,
-                    message: None,
-                    consume_retry: false,
-                }))
+        TaskKind::MentalModelRefresh => {
+            match Box::pin(engine.run_queued_mental_model_refresh(bank, op, ctx)).await? {
+                QueuedMentalModelRefresh::Completed { result } => Transition::completed(&result),
+                QueuedMentalModelRefresh::Deferred { at } => {
+                    Ok(Transition::new(OperationOutcome::Retry {
+                        at,
+                        message: None,
+                        consume_retry: false,
+                    }))
+                }
             }
-        },
+        }
         TaskKind::Webhook => webhook::deliver(sender, engine, schema, op, ctx).await,
         TaskKind::VectorMaintenance => Transition::completed(
             &json!({"indexes_built":engine.store.maintain_vector_indexes(schema,bank).await?}),
@@ -973,34 +984,24 @@ mod tests {
 
     #[test]
     fn notification_batches_deduplicate_and_respect_tenant_scope() {
-        let mut schemas = vec!["b".into()];
+        let schemas = vec!["a".into(), "b".into()];
         let mut seen = HashMap::new();
         let names = [Some("b".into()), Some("a".into()), Some("b".into())];
         assert_eq!(
-            notification_targets(names.into_iter(), &mut schemas, &mut seen, false),
+            notification_targets(names.into_iter(), &schemas, &mut seen),
             Some(vec!["b".into(), "a".into()])
         );
         assert_eq!(schemas, ["a", "b"]);
         assert_eq!(
-            notification_targets(
-                [Some("b".into())].into_iter(),
-                &mut schemas,
-                &mut seen,
-                false
-            ),
+            notification_targets([Some("b".into())].into_iter(), &schemas, &mut seen),
             Some(vec![])
         );
         assert_eq!(
-            notification_targets(
-                [Some("other".into())].into_iter(),
-                &mut schemas,
-                &mut seen,
-                true
-            ),
+            notification_targets([Some("other".into())].into_iter(), &schemas, &mut seen),
             Some(vec![])
         );
         assert_eq!(
-            notification_targets([None].into_iter(), &mut schemas, &mut seen, false),
+            notification_targets([None].into_iter(), &schemas, &mut seen),
             None
         );
     }

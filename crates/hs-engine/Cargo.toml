@@ -19,6 +19,8 @@ hs-core.workspace = true
 hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
 hs-store.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
+subtle = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = "2.15"
 jiff.workspace = true
@@ -26,6 +28,7 @@ moka.workspace = true
 jsonschema = { version = "0.64.1", default-features = false }
 ndarray = "0.17"
 regex = "1"
+fancy-regex = "0.20.2"
 rig-core.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -45,6 +48,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
+moka = { workspace = true, features = ["sync"] }
 sqlx.workspace = true
 wiremock.workspace = true

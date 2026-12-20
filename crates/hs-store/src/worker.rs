@@ -14,6 +14,34 @@ use sqlx::{
 /// Session advisory lock, released when its dedicated connection closes.
 pub struct WorkerLease(PgConnection);
 impl WorkerLease {
+    /// Acquire another named session lock on this dedicated connection.
+    /// # Errors
+    /// Propagates database failures.
+    pub async fn try_lock(&mut self, key: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,0))")
+            .bind(key)
+            .fetch_one(&mut self.0)
+            .await
+            .map_err(db)
+    }
+
+    /// Release a session lock before reusing the connection for another tenant.
+    /// # Errors
+    /// Propagates database failures or a missing lock.
+    pub async fn unlock(&mut self, key: &str) -> Result<()> {
+        let locked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1,0))")
+            .bind(key)
+            .fetch_one(&mut self.0)
+            .await
+            .map_err(db)?;
+        if !locked {
+            return Err(Error::Conflict(
+                "Maintenance advisory lock was not held".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Verify that the connection holding the session lock is still alive.
     /// # Errors
     /// Propagates connection errors.
@@ -42,10 +70,24 @@ impl WorkListener {
     }
 }
 
+pub(crate) fn database_error_code(error: &Error) -> Option<std::borrow::Cow<'_, str>> {
+    if let Error::Db(source) = error {
+        return source
+            .downcast_ref::<sqlx::Error>()?
+            .as_database_error()?
+            .code();
+    }
+    None
+}
+
 /// Check an error produced by a tenant being removed during discovery or execution.
 #[must_use]
 pub fn missing_relation(error: &Error) -> bool {
-    matches!(error,Error::Db(source) if source.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error).and_then(sqlx::error::DatabaseError::code).is_some_and(|code| matches!(code.as_ref(),"42P01"|"3F000")))
+    database_error_code(error).is_some_and(|code| matches!(code.as_ref(), "42P01" | "3F000"))
+}
+
+pub(crate) fn probe_lock_conflict(error: &Error) -> bool {
+    database_error_code(error).is_some_and(|code| matches!(code.as_ref(), "55P03" | "40P01"))
 }
 
 impl PgStore {
@@ -78,12 +120,98 @@ impl PgStore {
         sqlx::query_scalar("SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relname='async_operations' AND c.relkind='r' ORDER BY n.nspname").fetch_all(&mut *conn).await.map_err(db)
     }
 
+    /// Discover migrated schemas from the caller's allowed tenant catalog (D-101).
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn worker_schemas_for(&self, names: &[&str]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        for name in names {
+            Schema::new(name)?;
+        }
+        let mut conn = self.acquire().await?;
+        sqlx::query_scalar("SELECT DISTINCT allowed.name FROM unnest($1::text[]) AS allowed(name) JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(format('%I.async_operations',allowed.name)) AND c.relkind='r' ORDER BY allowed.name")
+            .bind(names).fetch_all(&mut *conn).await.map_err(db)
+    }
+
     /// Cheap existence probe for ready work; the claim query remains authoritative.
     /// # Errors
     /// Propagates storage errors.
     pub async fn schema_has_work(&self, s: &Schema<'_>, types: &[&str]) -> Result<bool> {
         let mut conn = self.acquire().await?;
         sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} WHERE status='pending' AND task_payload IS NOT NULL AND operation_type=ANY($1) AND (next_retry_at IS NULL OR next_retry_at<=now()))",s.qualify("async_operations"))).bind(types).fetch_one(&mut *conn).await.map_err(db)
+    }
+
+    /// Probe ready work in bounded chunks of authorized schemas. The claim
+    /// statement remains authoritative if work changes after the probe.
+    /// # Errors
+    /// Rejects invalid schema names and propagates database errors.
+    pub async fn schemas_with_work(&self, names: &[&str], types: &[&str]) -> Result<Vec<String>> {
+        if names.is_empty() || types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ready = Vec::new();
+        for chunk in names.chunks(32) {
+            if chunk.len() >= 4 {
+                let result = self.probe_work_chunk(chunk, types).await;
+                match result {
+                    Ok(rows) => {
+                        ready.extend(rows);
+                        continue;
+                    }
+                    Err(error) if missing_relation(&error) || probe_lock_conflict(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            for name in chunk {
+                let schema = Schema::new(name)?;
+                match self.schema_has_work(&schema, types).await {
+                    Ok(true) => ready.push((*name).to_owned()),
+                    Ok(false) => {}
+                    Err(error) if missing_relation(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    async fn probe_work_chunk(&self, names: &[&str], types: &[&str]) -> Result<Vec<String>> {
+        let mut query = sqlx::QueryBuilder::new("WITH eligible AS (SELECT ");
+        query.push_bind(types).push("::text[] AS types) ");
+        for (index, name) in names.iter().enumerate() {
+            let schema = Schema::new(name)?;
+            if index > 0 {
+                query.push(" UNION ALL ");
+            }
+            query.push("SELECT ").push_bind(*name).push("::text FROM eligible WHERE EXISTS (SELECT 1 FROM ")
+                .push(schema.qualify("async_operations"))
+                .push(" WHERE status='pending' AND task_payload IS NOT NULL AND operation_type=ANY(eligible.types) AND (next_retry_at IS NULL OR next_retry_at<=now()))");
+        }
+        // Release locks on other tenants before falling back to the original
+        // individual probe when a schema is undergoing DDL.
+        let mut conn = self.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN READ ONLY").await.map_err(db)?;
+        sqlx::query("SET LOCAL lock_timeout = '250ms'")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let result = query
+            .build_query_scalar()
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await;
+        match result {
+            Ok(rows) => {
+                tx.commit().await.map_err(db)?;
+                Ok(rows)
+            }
+            Err(error) => {
+                tx.rollback().await.map_err(db)?;
+                Err(db(error))
+            }
+        }
     }
 
     /// Listen on a dedicated connection pool so a sleeping worker does not consume a data slot.
@@ -104,16 +232,19 @@ impl PgStore {
     /// # Errors
     /// Propagates connection errors.
     pub async fn try_worker_lease(&self, key: &str) -> Result<Option<WorkerLease>> {
-        let mut conn = PgConnection::connect_with(&self.pool().connect_options())
+        let mut conn = self.worker_lease_connection().await?;
+        Ok(conn.try_lock(key).await?.then_some(conn))
+    }
+
+    /// Open a dedicated session for a sequence of advisory locks. Dropping
+    /// this connection releases any held locks, including on cancellation.
+    /// # Errors
+    /// Propagates connection errors.
+    pub async fn worker_lease_connection(&self) -> Result<WorkerLease> {
+        PgConnection::connect_with(&self.pool().connect_options())
             .await
-            .map_err(db)?;
-        let locked: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,0))")
-                .bind(key)
-                .fetch_one(&mut conn)
-                .await
-                .map_err(db)?;
-        Ok(locked.then_some(WorkerLease(conn)))
+            .map(WorkerLease)
+            .map_err(db)
     }
 
     /// Acquire the exclusive lease of a worker ID.

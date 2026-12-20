@@ -35,6 +35,7 @@ pub(super) struct Fact {
     pub(super) entities: Vec<Mention>,
     pub(super) causal: Vec<(usize, LinkType)>,
     pub(super) attachments: Vec<String>,
+    pub(super) reviewed_tags: Option<Vec<String>>,
 }
 
 impl Fact {
@@ -47,6 +48,7 @@ impl Fact {
             entities: Vec::new(),
             causal: Vec::new(),
             attachments: attachments(text, None),
+            reviewed_tags: None,
         }
     }
 
@@ -267,6 +269,9 @@ fn values(value: &Value) -> &[Value] {
 }
 
 impl LabelRules {
+    pub(super) fn emits_tags(&self) -> bool {
+        self.groups.iter().any(|group| group.tag)
+    }
     pub(super) fn compile(labels: Option<&EntityLabels>) -> Self {
         let groups: &[Value] = match labels {
             Some(EntityLabels::List(groups)) => groups.as_slice(),
@@ -511,6 +516,7 @@ fn parse_fact(
         entities,
         causal,
         attachments: attachments(text, attachment_numbers),
+        reviewed_tags: None,
     }
 }
 

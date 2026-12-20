@@ -2024,3 +2024,167 @@ async fn assert_removed_operation_rolls_back(batch: i64) {
         0
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn queued_retain_restores_authorization_and_user_origin() {
+    use hs_core::types::{TagGroup, TagResolution, TagsMatch};
+    use hs_engine::ext::{BankAccess, ExtensionSet, OperationValidator};
+
+    struct RetainPolicy(AtomicBool);
+    #[async_trait::async_trait]
+    impl OperationValidator for RetainPolicy {
+        async fn resolve_scopes(
+            &self,
+            _: BankAccess<'_>,
+        ) -> Result<(Option<Vec<TagGroup>>, Option<Vec<String>>)> {
+            Ok((
+                Some(vec![TagGroup::Leaf {
+                    tags: vec!["allowed".into()],
+                    r#match: TagsMatch::AllStrict,
+                    resolve: TagResolution::Exact,
+                }]),
+                Some(vec!["allowed".into()]),
+            ))
+        }
+        async fn on_retain_complete(
+            &self,
+            access: BankAccess<'_>,
+            _: &hs_engine::retain::RetainOutcome,
+        ) -> Result<()> {
+            self.0.store(
+                access.ctx.internal
+                    && access.ctx.user_initiated
+                    && access.ctx.api_key_id.as_deref() == Some("caller-key"),
+                Ordering::SeqCst,
+            );
+            Ok(())
+        }
+    }
+    let (_, store, embedder, ctx) = fixture(json!({"retain_extraction_mode":"chunks"})).await;
+    let schema = Schema::from_context(&ctx).unwrap();
+    let config: HindsightConfig = serde_json::from_value(
+        json!({"llm":{"provider":"none"},"retain_extraction_mode":"chunks"}),
+    )
+    .unwrap();
+    let policy = Arc::new(RetainPolicy(AtomicBool::new(false)));
+    let engine = MemoryEngine::with_extensions(
+        store.clone(),
+        Arc::new(config),
+        embedder,
+        ExtensionSet {
+            validator: Some(policy.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let caller = ctx.derive(|ctx| ctx.api_key_id = Some("caller-key".into()));
+    let ids = engine
+        .submit_async_retain(
+            "bank",
+            vec![item(
+                json!({"content":"allowed text","document_id":"doc","tags":["allowed"]}),
+            )],
+            RetainOptions::default(),
+            &caller,
+        )
+        .await
+        .unwrap();
+    let operation = store
+        .claim_batch(&schema, "worker", &["retain".into()], 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(operation.operation_id, ids[0]);
+    let mut tampered = operation.clone();
+    tampered.task_payload.as_mut().unwrap()["contents"][0]["tags"] = json!(["denied"]);
+    // The direct executor must also restore the durable restriction.
+    assert!(matches!(
+        engine.run_queued_retain("bank", &tampered, &ctx).await,
+        Err(Error::Forbidden(_))
+    ));
+    assert_eq!(
+        engine
+            .run_queued_retain("bank", &operation, &ctx)
+            .await
+            .unwrap()
+            .unit_ids[0]
+            .len(),
+        1
+    );
+    engine.drain_extensions().await;
+    assert!(policy.0.load(Ordering::SeqCst));
+    sqlx::query(&format!(
+        "DROP SCHEMA {} CASCADE",
+        hs_store::quote_ident(schema.as_str())
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn async_retain_checks_effective_scopes_before_queueing_and_returns_original_receipt() {
+    let (engine, store, _, ctx) = fixture(
+        json!({"retain_extraction_mode":"chunks","default_observation_scopes":[["denied"]]}),
+    )
+    .await;
+    let schema = Schema::from_context(&ctx).unwrap();
+    let scoped = ctx.derive(|ctx| ctx.write_tag_scope = Some(vec!["allowed".into()].into()));
+    let denied = item(json!({"content":"text","tags":["allowed"]}));
+    assert!(matches!(
+        engine
+            .submit_async_retain("bank", vec![denied], RetainOptions::default(), &scoped)
+            .await,
+        Err(Error::Forbidden(_))
+    ));
+    assert!(
+        store
+            .get_bank_identity(&schema, "bank")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let parent = Uuid::new_v4();
+    let opts = RetainOptions {
+        operation_id: Some(parent),
+        ..Default::default()
+    };
+    let first = item(
+        json!({"content":"first","document_id":"doc-a","tags":["allowed"],"observation_scopes":"shared"}),
+    );
+    let second = item(
+        json!({"content":"second","document_id":"doc-b","tags":["allowed"],"observation_scopes":"shared"}),
+    );
+    assert_eq!(
+        engine
+            .submit_batch_retain_receipt("bank", vec![first.clone(), second], opts.clone(), &scoped)
+            .await
+            .unwrap(),
+        (parent, Some(2))
+    );
+    assert_eq!(
+        engine
+            .submit_batch_retain_receipt("bank", vec![first], opts, &scoped)
+            .await
+            .unwrap(),
+        (parent, Some(2))
+    );
+    assert_eq!(
+        store
+            .get_operation(&schema, "bank", parent)
+            .await
+            .unwrap()
+            .unwrap()
+            .result_metadata["items_count"],
+        2
+    );
+    sqlx::query(&format!(
+        "DROP SCHEMA {} CASCADE",
+        hs_store::quote_ident(schema.as_str())
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+}

@@ -44,20 +44,33 @@ pub struct EngineRuntime {
 /// # Errors
 /// Propagates initialization errors and invalid configuration.
 pub async fn initialize_engine(config: Arc<HindsightConfig>) -> Result<EngineRuntime> {
+    initialize_engine_with_extensions(config, hs_engine::ext::ExtensionSet::default()).await
+}
+
+/// Initialize resources for a custom compiled extension set.
+/// # Errors
+/// Propagates startup errors.
+pub async fn initialize_engine_with_extensions(
+    config: Arc<HindsightConfig>,
+    extensions: hs_engine::ext::ExtensionSet,
+) -> Result<EngineRuntime> {
+    hs_engine::ext::validate_extension_settings(&config)?;
+    if extensions.tenant.is_none() {
+        hs_engine::ext::built_in_tenant(&config)?;
+    }
     let timeout = Duration::try_from_secs_f64(config.model_init_timeout)
         .map_err(|_| Error::BadRequest("Invalid model initialization timeout".into()))?;
     let embedder = tokio::time::timeout(timeout, hs_models::embed::from_config(&config))
         .await
         .map_err(|_| Error::Upstream("Embedding model initialization timed out".into()))??;
-    let store = Arc::new(
-        PgStore::start(
-            &config,
-            &Schema::new(&config.database_schema)?,
-            embedder.dimension(),
-        )
-        .await?,
-    );
-    let engine = Arc::new(MemoryEngine::new(store.clone(), config, embedder)?);
+    let store = Arc::new(PgStore::connect(&config).await?);
+    let engine = Arc::new(MemoryEngine::with_extensions(
+        store.clone(),
+        config,
+        embedder,
+        extensions,
+    )?);
+    engine.initialize_tenants().await?;
     let resolver = engine.config_resolver();
     Ok(EngineRuntime {
         store,
@@ -82,8 +95,24 @@ pub async fn initialize_service(
     config: Arc<HindsightConfig>,
     warm_reranker: bool,
 ) -> Result<ServiceRuntime> {
+    initialize_service_with_extensions(
+        config,
+        warm_reranker,
+        hs_engine::ext::ExtensionSet::default(),
+    )
+    .await
+}
+
+/// Start a service with compiled policy implementations.
+/// # Errors
+/// Propagates model, storage, logging, and worker startup errors.
+pub async fn initialize_service_with_extensions(
+    config: Arc<HindsightConfig>,
+    warm_reranker: bool,
+    extensions: hs_engine::ext::ExtensionSet,
+) -> Result<ServiceRuntime> {
     initialize_logging(&config)?;
-    let runtime = initialize_engine(config.clone()).await?;
+    let runtime = initialize_engine_with_extensions(config.clone(), extensions).await?;
     if warm_reranker {
         let timeout = Duration::try_from_secs_f64(config.model_init_timeout)
             .map_err(|_| Error::BadRequest("Invalid model initialization timeout".into()))?;
@@ -198,4 +227,33 @@ pub async fn supervise_service(
     let cleanup = state.shutdown().await;
     store.pool().close().await;
     result.and(cleanup)
+}
+
+/// Run the native HTTP and MCP server with compiled extension implementations.
+/// # Errors
+/// Propagates configuration, startup and service failures.
+pub async fn run(extensions: hs_engine::ext::ExtensionSet) -> Result<()> {
+    let config = Arc::new(HindsightConfig::from_env()?);
+    let ServiceRuntime {
+        state,
+        store,
+        worker,
+    } = initialize_service_with_extensions(config.clone(), !config.lazy_reranker, extensions)
+        .await?;
+    let router = hs_api::router(state.clone())?;
+    let listener =
+        tokio::net::TcpListener::bind((config.host.as_deref().unwrap_or("0.0.0.0"), config.port))
+            .await
+            .map_err(anyhow::Error::from)?;
+    tracing::info!(address=%listener.local_addr().map_err(anyhow::Error::from)?,"Hindsight API listening");
+    let shutdown = CancellationToken::new();
+    let drain = shutdown.clone();
+    let service = async {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(drain.cancelled_owned())
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(Error::from)
+    };
+    supervise_service(&state, &store, worker, shutdown, service).await
 }

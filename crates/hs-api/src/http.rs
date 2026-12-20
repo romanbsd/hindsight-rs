@@ -144,7 +144,9 @@ impl AppState {
     /// Propagates a failure of the executor thread.
     pub async fn shutdown(&self) -> hs_core::Result<()> {
         self.stop_mcp();
-        self.local_executor.stop().await
+        let result = self.local_executor.stop().await;
+        self.engine.drain_extensions().await;
+        result
     }
 
     /// Close MCP streams before the HTTP server begins draining.
@@ -217,8 +219,26 @@ impl AppState {
         result
     }
 
-    pub(crate) fn schema(&self) -> hs_core::Result<Schema<'_>> {
-        Schema::new(&self.config.database_schema)
+    pub(crate) async fn authenticate(&self, mut ctx: RequestContext) -> ApiResult<RequestContext> {
+        self.engine.authenticate_identity(&mut ctx).await?;
+        if !self.engine.tenant_ready(&ctx) {
+            let engine = self.engine.clone();
+            ctx = self
+                .local_executor
+                .execute(move || async move {
+                    engine.provision_context(&ctx).await?;
+                    Ok::<_, Error>(ctx)
+                })
+                .await??;
+        }
+        Ok(ctx)
+    }
+    pub(crate) fn schema<'a>(&'a self, ctx: &'a RequestContext) -> hs_core::Result<Schema<'a>> {
+        Schema::new(
+            ctx.schema
+                .as_deref()
+                .unwrap_or(&self.config.database_schema),
+        )
     }
 }
 
@@ -372,13 +392,19 @@ pub(crate) fn bearer_token(value: &str) -> Option<&str> {
         .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
         .map(|_| value[7..].trim())
 }
+pub(crate) fn authorization_header(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value.as_bytes()).ok()
+}
 pub(crate) fn context_from_headers(
     config: &HindsightConfig,
     headers: &axum::http::HeaderMap,
 ) -> RequestContext {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
+    let authorization = authorization_header(headers);
     context_with_key(
         config,
         headers,
@@ -399,18 +425,23 @@ pub(crate) fn context_with_key(
     let mut ctx = RequestContext {
         schema: Some(config.database_schema.clone()),
         user_initiated: true,
-        api_key,
+        api_key: api_key.map(Into::into),
         cancel,
         ..RequestContext::default()
     };
     ctx.user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+        .map(Arc::from);
     for name in &config.extension_passthrough_headers {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            ctx.extra_headers
-                .insert(name.to_ascii_lowercase(), value.to_owned());
+        let mut values = headers.get_all(name).iter();
+        if let Some(value) = values.next()
+            && values.next().is_none()
+        {
+            Arc::make_mut(&mut ctx.extra_headers).insert(
+                name.to_ascii_lowercase(),
+                value.as_bytes().iter().copied().map(char::from).collect(),
+            );
         }
     }
     ctx
@@ -428,7 +459,7 @@ async fn request_context(
 ) -> Response {
     let state = &middleware.app;
     #[cfg(test)]
-    let ctx = request
+    let mut ctx = request
         .extensions()
         .get::<crate::mcp::ForwardedContext>()
         .map_or_else(
@@ -440,7 +471,21 @@ async fn request_context(
             },
         );
     #[cfg(not(test))]
-    let ctx = context_from_headers(&state.config, request.headers());
+    let mut ctx = context_from_headers(&state.config, request.headers());
+    // Public readiness/version/schema endpoints do not require tenant credentials.
+    let data_route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| {
+            path.as_str().starts_with("/v1/")
+                && !matches!(path.as_str(), "/v1/version" | "/v1/bank-template-schema")
+        });
+    if data_route {
+        ctx = match state.authenticate(ctx).await {
+            Ok(ctx) => ctx,
+            Err(error) => return error.into_response(),
+        };
+    }
     let guard = ctx.cancel.clone().drop_guard();
     let (mut parts, body) = request.into_parts();
     let operation = crate::extract::operation(&parts);
@@ -539,7 +584,31 @@ async fn metrics(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoRespo
 
 #[cfg(test)]
 mod auth_tests {
-    use super::bearer_token;
+    use super::*;
+
+    #[test]
+    fn ambiguous_headers_are_dropped_and_latin1_values_preserved() {
+        let config = HindsightConfig {
+            extension_passthrough_headers: vec!["x-user".into(), "x-single".into()],
+            ..Default::default()
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer first"),
+        );
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer second"),
+        );
+        headers.append("x-user", HeaderValue::from_static("first"));
+        headers.append("x-user", HeaderValue::from_static("second"));
+        headers.append("x-single", HeaderValue::from_bytes(&[0xe9]).unwrap());
+        let ctx = context_from_headers(&config, &headers);
+        assert!(ctx.api_key.is_none());
+        assert!(!ctx.extra_headers.contains_key("x-user"));
+        assert_eq!(ctx.extra_headers["x-single"], "é");
+    }
 
     #[test]
     fn bearer_scheme_is_case_insensitive_and_rejects_other_schemes() {

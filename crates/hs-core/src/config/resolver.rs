@@ -188,6 +188,14 @@ impl ConfigResolver {
         }
     }
 
+    /// Whether an already resolved bank configuration can be reused across
+    /// scope authorization. Custom tenant providers may depend on the updated
+    /// caller context and therefore must resolve again.
+    #[must_use]
+    pub fn can_reuse_effective_config(&self) -> bool {
+        self.tenant.is_none()
+    }
+
     /// Resolve effective engine settings with the short-lived bank cache.
     ///
     /// # Errors

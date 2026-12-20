@@ -461,6 +461,8 @@ impl MemoryEngine {
     ) -> Result<CreatedMentalModel> {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
+        self.validate_model_refresh(bank, None, &ctx).await?;
+        crate::ext::check_write_tags(&ctx, &request.tags)?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
         let model = self
@@ -473,8 +475,8 @@ impl MemoryEngine {
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
                 let model = PgStore::insert_mental_model_in(tx, &schema, &model).await?;
-                let operation_id = PgStore::enqueue_existing_mental_model_refresh_in(
-                    tx, &schema, bank, &model.id, None, true,
+                let operation_id = PgStore::enqueue_authorized_mental_model_refresh_in(
+                    tx, &schema, bank, &model.id, None, &ctx,
                 )
                 .await?;
                 Ok(CreatedMentalModel {
@@ -500,11 +502,16 @@ impl MemoryEngine {
         ctx.check_cancelled()?;
         validate_scope(scope)?;
         let schema = self.schema(&ctx)?;
-        Ok(self
+        self.validate_model_get(bank, id, &ctx).await?;
+        let model = self
             .store
             .get_mental_model(&schema, bank, id)
             .await?
-            .filter(|model| scope.matches(model.tags.as_deref())))
+            .filter(|model| scope.matches(model.tags.as_deref()));
+        if model.is_some() {
+            self.complete_model_get(bank, id, &ctx).await;
+        }
+        Ok(model)
     }
 
     /// List bank models matching a scope.
@@ -600,6 +607,10 @@ impl MemoryEngine {
             else {
                 return Ok(None);
             };
+            crate::ext::check_write_tags(&ctx, current.tags.as_deref().unwrap_or_default())?;
+            if let Some(tags) = &patch.tags {
+                crate::ext::check_write_tags(&ctx, tags)?;
+            }
             let model = self.plan_model_patch(&current, patch, scope, clear).await?;
             let result = self
                 .store
@@ -643,12 +654,13 @@ impl MemoryEngine {
         self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                if !PgStore::mental_model_tags_in(tx, &schema, bank, id)
+                let Some(tags) = PgStore::mental_model_tags_in(tx, &schema, bank, id)
                     .await?
-                    .is_some_and(|tags| scope.matches(tags.as_deref()))
-                {
+                    .filter(|tags| scope.matches(tags.as_deref()))
+                else {
                     return Ok(false);
-                }
+                };
+                crate::ext::check_write_tags(&ctx, tags.as_deref().unwrap_or_default())?;
                 PgStore::delete_mental_model_in(tx, &schema, bank, id).await
             })
             .await
@@ -1053,6 +1065,8 @@ impl MemoryEngine {
     ) -> Result<CreatedPage> {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
+        self.validate_model_refresh(bank, None, &ctx).await?;
+        crate::ext::check_write_tags(&ctx, &request.model.tags)?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
         let model = self
@@ -1077,8 +1091,8 @@ impl MemoryEngine {
                 }
                 let model = PgStore::insert_mental_model_in(tx, &schema, &model).await?;
                 let node = PgStore::upsert_page_in(tx, &schema, &node).await?;
-                let operation_id = PgStore::enqueue_existing_mental_model_refresh_in(
-                    tx, &schema, bank, &model.id, None, true,
+                let operation_id = PgStore::enqueue_authorized_mental_model_refresh_in(
+                    tx, &schema, bank, &model.id, None, &ctx,
                 )
                 .await?;
                 Ok(CreatedPage {
@@ -1127,6 +1141,9 @@ impl MemoryEngine {
     ) -> Result<Option<KnowledgePage>> {
         let ctx = self.context(ctx);
         validate_scope(scope)?;
+        if let Some(tags) = &patch.model.tags {
+            crate::ext::check_write_tags(&ctx, tags)?;
+        }
         if patch.model.is_empty() && matches!(patch.parent, PageParent::Keep) {
             return Err(Error::BadRequest("No page update was supplied".into()));
         }
@@ -1160,7 +1177,12 @@ impl MemoryEngine {
                     if entry.node.kind != KnowledgePageKind::Folder {
                         return Err(Error::Replan);
                     }
-                    index.writable_subtree(id)?;
+                    for node in index.writable_subtree(id)? {
+                        crate::ext::check_write_tags(
+                            &ctx,
+                            node.tags.as_deref().unwrap_or_default(),
+                        )?;
+                    }
                     let mut node = entry.node.clone();
                     if let Some(name) = &patch.model.name {
                         node.name.clone_from(name);
@@ -1182,7 +1204,9 @@ impl MemoryEngine {
             let Some(entry) = index.visible_node(id) else {
                 return Ok(None);
             };
-            index.writable_subtree(id)?;
+            for node in index.writable_subtree(id)? {
+                crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
+            }
             let current_node = entry.node.clone();
             let mut node = current_node.clone();
             if let Some(name) = &patch.model.name {
@@ -1228,7 +1252,12 @@ impl MemoryEngine {
                     if locked.node != current_node {
                         return Err(Error::Replan);
                     }
-                    index.writable_subtree(id)?;
+                    for node in index.writable_subtree(id)? {
+                        crate::ext::check_write_tags(
+                            &ctx,
+                            node.tags.as_deref().unwrap_or_default(),
+                        )?;
+                    }
                     index.authorize_move(&node, &patch.parent)?;
                     if let Some((current, updated)) = model_pair {
                         if !PgStore::validate_model_plan_in(tx, &schema, &current).await? {
@@ -1245,13 +1274,13 @@ impl MemoryEngine {
                         )
                         .await?;
                         if changed_query {
-                            PgStore::enqueue_existing_mental_model_refresh_in(
+                            PgStore::enqueue_authorized_mental_model_refresh_in(
                                 tx,
                                 &schema,
                                 bank,
                                 &current.id,
                                 None,
-                                true,
+                                &ctx,
                             )
                             .await?;
                         }
@@ -1288,8 +1317,11 @@ impl MemoryEngine {
                 if index.visible_node(id).is_none() {
                     return Ok(false);
                 }
-                let models: Vec<_> = index
-                    .writable_subtree(id)?
+                let subtree = index.writable_subtree(id)?;
+                for node in &subtree {
+                    crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
+                }
+                let models: Vec<_> = subtree
                     .iter()
                     .filter_map(|node| node.node.mental_model_id.clone())
                     .collect();
@@ -1405,6 +1437,7 @@ impl MemoryEngine {
     ) -> Result<Directive> {
         validate_name(&request.name)?;
         scoped_tags(scope, Some(&request.tags))?;
+        crate::ext::check_write_tags(ctx, &request.tags)?;
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         let now = utc_now();
@@ -1496,6 +1529,7 @@ impl MemoryEngine {
                     return Ok(None);
                 };
                 scoped_tags(scope, directive.tags.as_deref())?;
+                crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
                 if let Some(name) = patch.name {
                     validate_name(&name)?;
                     directive.name = name;
@@ -1511,6 +1545,7 @@ impl MemoryEngine {
                 }
                 if let Some(tags) = patch.tags {
                     scoped_tags(scope, Some(&tags))?;
+                    crate::ext::check_write_tags(&ctx, &tags)?;
                     directive.tags = Some(tags);
                 }
                 Ok(Some(
@@ -1544,6 +1579,7 @@ impl MemoryEngine {
                     return Ok(false);
                 };
                 scoped_tags(scope, directive.tags.as_deref())?;
+                crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
                 PgStore::delete_directive_in(tx, &schema, bank, id).await
             })
             .await

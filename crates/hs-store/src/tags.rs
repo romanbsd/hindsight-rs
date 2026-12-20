@@ -1,12 +1,12 @@
 //! Shared in-memory and PostgreSQL tag visibility rules.
 
 use hs_core::{
-    Error, Result,
+    Result,
     types::{TagGroup, TagsMatch},
 };
 use sqlx::{Postgres, QueryBuilder};
 
-pub(crate) const MAX_TAG_FILTER_NODES: usize = 1024;
+pub(crate) use hs_core::types::MAX_TAG_FILTER_NODES;
 
 /// A top-level tag predicate followed by zero or more compound groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -23,18 +23,50 @@ impl TagFilter {
         let tags = tags.unwrap_or_default();
         (self.tags.is_empty() && self.mode != TagsMatch::Exact
             || matches_leaf(tags, &self.tags, self.mode))
-            && self.groups.iter().all(|group| matches_group(tags, group))
+            && Self::matches_groups(&self.groups, Some(tags))
+    }
+
+    /// Evaluate trusted compound groups without allocating an owned filter.
+    #[must_use]
+    pub fn matches_groups(groups: &[TagGroup], tags: Option<&[String]>) -> bool {
+        let tags = tags.unwrap_or_default();
+        groups.iter().all(|group| matches_group(tags, group))
     }
 
     /// Validate the bound on the number and nesting depth of compound groups.
     /// # Errors
     /// Rejects filters too complex to resolve or bind safely.
     pub fn validate(&self) -> Result<()> {
-        let mut budget = MAX_TAG_FILTER_NODES;
-        for group in &self.groups {
-            validate_group(group, 0, &mut budget)?;
+        Self::validate_groups(&self.groups)
+    }
+
+    /// Validate a borrowed set of compound groups.
+    /// # Errors
+    /// Rejects filters that exceed the permitted complexity.
+    pub fn validate_groups(groups: &[TagGroup]) -> Result<()> {
+        TagGroup::validate_groups(groups)
+    }
+
+    /// Append borrowed compound predicates without building an owned filter.
+    /// # Errors
+    /// Rejects excessively complex groups.
+    pub fn push_groups_sql<'a>(
+        groups: &'a [TagGroup],
+        sql: &mut QueryBuilder<'a, Postgres>,
+        column: &'static str,
+    ) -> Result<()> {
+        Self::validate_groups(groups)?;
+        for group in groups {
+            sql.push(" AND ");
+            push_group(sql, column, group);
         }
         Ok(())
+    }
+
+    /// Whether this filter constrains tag visibility.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.tags.is_empty() || !self.groups.is_empty() || self.mode == TagsMatch::Exact
     }
 
     /// Append predicates against a trusted SQL expression of type `varchar[]`.
@@ -167,16 +199,48 @@ fn push_join<'a>(
     sql.push(")");
 }
 
-fn validate_group(group: &TagGroup, depth: usize, budget: &mut usize) -> Result<()> {
-    if depth > 32 || *budget == 0 {
-        return Err(Error::BadRequest("Tag filter is too complex".into()));
-    }
-    *budget -= 1;
-    match group {
-        TagGroup::Leaf { .. } => Ok(()),
-        TagGroup::Not { not } => validate_group(not, depth + 1, budget),
-        TagGroup::And { and: children } | TagGroup::Or { or: children } => children
-            .iter()
-            .try_for_each(|child| validate_group(child, depth + 1, budget)),
+#[cfg(test)]
+mod pass2_bench {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "release benchmark"]
+    fn doc13_pass2_benchmark_borrowed_groups() {
+        let tags = vec!["test".to_owned()];
+        for count in [1, 32, 128] {
+            let groups: Vec<_> = (0..count)
+                .map(|_| TagGroup::Leaf {
+                    tags: tags.clone(),
+                    r#match: TagsMatch::AnyStrict,
+                    resolve: hs_core::types::TagResolution::Exact,
+                })
+                .collect();
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                for new in [round % 2 == 0, round % 2 != 0] {
+                    let start = Instant::now();
+                    for _ in 0..10_000 {
+                        assert!(black_box(if new {
+                            TagFilter::matches_groups(black_box(&groups), Some(&tags))
+                        } else {
+                            TagFilter {
+                                groups: black_box(&groups).clone(),
+                                ..Default::default()
+                            }
+                            .matches(Some(&tags))
+                        }));
+                    }
+                    times[usize::from(new)].push(start.elapsed());
+                }
+            }
+            for values in &mut times {
+                values.sort_unstable();
+            }
+            eprintln!(
+                "doc13 pass2 11 10000 scoped matches, {count} groups: {:?} -> {:?}",
+                times[0][3], times[1][3]
+            );
+        }
     }
 }

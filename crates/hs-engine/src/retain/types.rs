@@ -5,7 +5,7 @@ use std::{
 
 use hs_core::{
     Error, Result,
-    config::ObservationScopes,
+    config::{HindsightConfig, ObservationScopes},
     types::{JsonObject, MemoryId, OperationId, TokenUsage},
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -233,6 +233,26 @@ pub struct RetainOutcome {
     pub processed_content_tokens: Option<u64>,
 }
 
+pub(super) fn effective_tags(input: &RetainItem, document_tags: &[String]) -> Vec<String> {
+    document_tags
+        .iter()
+        .chain(input.tags.iter().flatten())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(super) fn effective_scopes<'a>(
+    input: &'a RetainItem,
+    config: &'a HindsightConfig,
+) -> Option<&'a ObservationScopes> {
+    input
+        .observation_scopes
+        .as_ref()
+        .or(config.default_observation_scopes.as_ref())
+}
+
 pub(super) struct Item {
     pub(super) index: usize,
     pub(super) input: RetainItem,
@@ -262,17 +282,8 @@ impl Item {
             .flatten()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
-        let tags = document_tags
-            .iter()
-            .chain(input.tags.iter().flatten())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let scopes = input
-            .observation_scopes
-            .as_ref()
-            .or(profile.config.default_observation_scopes.as_ref())
+        let tags = effective_tags(&input, document_tags);
+        let scopes = effective_scopes(&input, &profile.config)
             .map(serde_json::to_value)
             .transpose()
             .map_err(anyhow::Error::from)?;
@@ -295,6 +306,10 @@ impl Item {
             tag_bytes,
             recovery_params: OnceLock::new(),
         })
+    }
+
+    pub(super) fn effective_scopes(&self) -> Option<&ObservationScopes> {
+        effective_scopes(&self.input, &self.profile.config)
     }
 
     pub(super) fn context_tokens(&self) -> usize {

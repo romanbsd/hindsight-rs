@@ -100,10 +100,30 @@ pub(crate) async fn list_banks(
         offset: query.offset,
     }
     .checked(1000, 0)?;
-    let (rows, total) = state
+    let allowed = match state.engine.validator() {
+        Some(validator) => validator.bank_list_scope(&ctx).await?,
+        None => None,
+    };
+    let (mut rows, total) = state
         .store
-        .list_bank_summaries(&state.schema()?, offset, limit, query.q.as_deref())
+        .list_bank_summaries_scoped(
+            &state.schema(&ctx)?,
+            offset,
+            limit,
+            query.q.as_deref(),
+            allowed.as_deref(),
+        )
         .await?;
+    if let Some(validator) = state.engine.validator() {
+        let ids = rows
+            .iter()
+            .map(|row| row.bank.bank_id.clone())
+            .collect::<Vec<_>>();
+        if let Some(visible) = validator.filter_bank_list(&ctx, &ids).await? {
+            let visible: std::collections::HashSet<_> = visible.into_iter().collect();
+            rows.retain(|row| visible.contains(&row.bank.bank_id));
+        }
+    }
     let profiles = state
         .resolver
         .profiles_from_rows(rows.iter().map(|row| &row.bank), &ctx)
@@ -291,7 +311,7 @@ pub(crate) async fn write_profile(
         .await?;
     let profile = state
         .store
-        .write_bank_profile(&state.schema()?, bank, create, name, prepared, ctx)
+        .write_bank_profile(&state.schema(ctx)?, bank, create, name, prepared, ctx)
         .await?;
     state.resolver.invalidate_bank(bank, ctx).await;
     Ok(profile)
@@ -313,7 +333,7 @@ pub(crate) async fn delete_bank(
 ) -> ApiResult<Json<Value>> {
     let count = state
         .store
-        .delete_bank_counted(&state.schema()?, &path.bank)
+        .delete_bank_counted(&state.schema(&path.ctx)?, &path.bank)
         .await?;
     Ok(Json(
         json!({"success":true,"message":format!("Bank '{}' and all associated data deleted successfully",path.bank),"deleted_count":count}),
@@ -331,7 +351,10 @@ pub(crate) async fn stats(
     ApiQuery(_): ApiQuery<StatsQuery>,
 ) -> ApiResult<Json<Value>> {
     path.require_named_bank()?;
-    let counts = state.store.bank_stats(&state.schema()?, &path.bank).await?;
+    let counts = state
+        .store
+        .bank_stats(&state.schema(&path.ctx)?, &path.bank)
+        .await?;
     Ok(Json(json!({
         "bank_id":path.bank,
         "total_nodes":counts.facts_by_type.values().sum::<i64>(),
@@ -436,7 +459,7 @@ async fn alias_response(state: &AppState, path: &BankPath) -> ApiResult<Json<Val
     path.require_named_bank()?;
     let aliases = state
         .store
-        .list_bank_aliases(&state.schema()?, &path.bank)
+        .list_bank_aliases(&state.schema(&path.ctx)?, &path.bank)
         .await?;
     Ok(Json(json!({"bank_id":path.bank,"aliases":aliases})))
 }
@@ -453,7 +476,12 @@ async fn create_alias(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     state
         .store
-        .create_bank_alias(&state.schema()?, &path.bank, &input.alias, input.primary)
+        .create_bank_alias(
+            &state.schema(&path.ctx)?,
+            &path.bank,
+            &input.alias,
+            input.primary,
+        )
         .await?;
     Ok((StatusCode::CREATED, alias_response(&state, &path).await?))
 }
@@ -470,7 +498,7 @@ async fn set_primary(
     state
         .store
         .set_bank_alias_primary(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             path.name("alias")?,
             input.primary,
@@ -485,7 +513,7 @@ async fn delete_alias(
     path.require_named_bank()?;
     state
         .store
-        .delete_bank_alias(&state.schema()?, &path.bank, path.name("alias")?)
+        .delete_bank_alias(&state.schema(&path.ctx)?, &path.bank, path.name("alias")?)
         .await?;
     alias_response(&state, &path).await
 }
@@ -582,13 +610,14 @@ async fn timeseries(
     let end = now.div_euclid(step) * step;
     let mut rows = state
         .store
-        .bank_memory_timeseries(
-            &state.schema()?,
+        .bank_memory_timeseries_scoped(
+            &state.schema(&path.ctx)?,
             &path.bank,
             field,
             trunc,
             start,
             Some(bucket_time(end + step)?),
+            &path.scope(),
         )
         .await?;
     let mut buckets = Vec::new();
@@ -623,7 +652,7 @@ async fn summary(
     if end.duration_since(start).as_secs() > 366 * 86400 {
         return Err(Error::BadRequest("The window can span at most 366 days".into()).into());
     }
-    let s = state.schema()?;
+    let s = state.schema(&path.ctx)?;
     let hours: Vec<Value> = state
         .store
         .bank_memory_timeseries(&s, &path.bank, "mentioned_at", "hour", start, Some(end))

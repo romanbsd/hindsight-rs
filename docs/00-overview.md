@@ -32,7 +32,7 @@ Read this file first, then the spec for the module you own:
 | 10 | [Async operations, worker, maintenance, webhooks](10-worker-operations.md) | `hs-engine::ops`, `hs-worker` | W1–W2 |
 | 11 | [HTTP API](11-http-api.md) | `hs-api::http` | W1–W4 |
 | 12 | [MCP server](12-mcp.md) | `hs-api::mcp` | W2–W3 |
-| 13 | [Auth, tenancy, extension points, memory defense](13-auth-tenancy-extensions.md) | `hs-core::ext`, `hs-api` | W2/W4 |
+| 13 | [Auth, tenancy, extension points, memory defense](13-auth-tenancy-extensions.md) | `hs-engine::ext`, `hs-api` | W2/W4 |
 | 14 | [Documents, files, attachments, transfer, templates](14-documents-files-transfer.md) | `hs-engine::{documents,files,transfer}` | W4 |
 | 15 | [Sessions & knowledge banks](15-sessions-knowledge-banks.md) | `hs-engine::{sessions,kb}` | W5 (P2) |
 | 16 | [Observability, audit, LLM traces, admin CLI](16-observability-admin.md) | `hs-core::telemetry`, `hindsight-admin` | W1/W4 |
@@ -203,7 +203,8 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | Config | `figment` (Env provider) + `dotenvy` | Flat `HINDSIGHT_API_*` → struct fields. |
 | Errors | `thiserror` (libs), `anyhow` (bins) | |
 | Telemetry | `tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `opentelemetry-otlp`; `prometheus-client` for `/metrics` | `opentelemetry-prometheus` is discontinued. |
-| Webhook signing / auth | `hmac`, `sha2`, `hex`, `jsonwebtoken` | |
+| Webhook signing / auth | `hmac`, `sha2`, `hex`, `subtle`; `jsonwebtoken` (P2) | Compiled default, API-key and static-key tenant extensions (doc 13). |
+| Memory defense | `fancy-regex` (existing dependency version), `regex` | Pinned reference patterns and Unicode decimal digits (doc 13). |
 | CLI | `clap` 4 (derive) | `hindsight-admin`. |
 | Tests | PostgreSQL 18 with pgvector, `wiremock`, `insta`, `rstest` | CI uses `pgvector/pgvector:pg18`. See the Python blackbox suite in doc 17. |
 

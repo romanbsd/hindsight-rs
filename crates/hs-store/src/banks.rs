@@ -515,6 +515,21 @@ impl PgStore {
         limit: i64,
         search: Option<&str>,
     ) -> Result<(Vec<BankListRow>, i64)> {
+        self.list_bank_summaries_scoped(s, offset, limit, search, None)
+            .await
+    }
+
+    /// List only permitted bank IDs or aliases, filtering before pagination and counting.
+    /// # Errors
+    /// Propagates invalid pagination or storage errors.
+    pub async fn list_bank_summaries_scoped(
+        &self,
+        s: &Schema<'_>,
+        offset: i64,
+        limit: i64,
+        search: Option<&str>,
+        allowed: Option<&[String]>,
+    ) -> Result<(Vec<BankListRow>, i64)> {
         if offset < 0 || !(0..=1_000).contains(&limit) {
             return Err(Error::BadRequest("Invalid page offset or size".into()));
         }
@@ -526,7 +541,8 @@ impl PgStore {
         let filter = format!(
             "b.kind = 'memory' AND ($1::text IS NULL OR
              b.bank_id ILIKE $1 OR b.name ILIKE $1 OR EXISTS (
-                 SELECT 1 FROM {aliases} a WHERE a.bank_id=b.bank_id AND a.alias ILIKE $1))"
+                 SELECT 1 FROM {aliases} a WHERE a.bank_id=b.bank_id AND a.alias ILIKE $1))
+             AND ($4::text[] IS NULL OR b.bank_id=ANY($4) OR EXISTS(SELECT 1 FROM {aliases} scope_alias WHERE scope_alias.bank_id=b.bank_id AND scope_alias.alias=ANY($4)))"
         );
         let search = search.filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
         let rows = sqlx::query(&format!(
@@ -547,7 +563,7 @@ impl PgStore {
                     AND NOT (p.bank_id ILIKE $1 OR coalesce(b.name,'') ILIKE $1) ORDER BY alias) AS matched_aliases
              FROM (SELECT count(*) AS total FROM matched) c LEFT JOIN page p ON true
              LEFT JOIN {banks} b ON b.bank_id=p.bank_id ORDER BY coalesce(p.last_write_at,p.created_at) DESC,p.bank_id"
-        )).bind(&search).bind(limit).bind(offset).fetch_all(&mut *conn).await.map_err(db)?;
+        )).bind(&search).bind(limit).bind(offset).bind(allowed).fetch_all(&mut *conn).await.map_err(db)?;
         let page = crate::http_reads::decode_counted_page(&rows, |row| {
             Ok(BankListRow {
                 bank: decode_bank(row)?,

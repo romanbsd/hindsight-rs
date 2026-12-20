@@ -30,9 +30,9 @@ pub(crate) struct ResolvedBank {
     pub identity: Option<(uuid::Uuid, String)>,
 }
 impl ResolvedBank {
-    pub async fn resolve(state: &AppState, bank: &str) -> ApiResult<Self> {
+    pub async fn resolve(state: &AppState, bank: &str, ctx: &RequestContext) -> ApiResult<Self> {
         Ok(
-            match state.store.resolve_bank(&state.schema()?, bank).await? {
+            match state.store.resolve_bank(&state.schema(ctx)?, bank).await? {
                 Some((bank, internal_id, kind)) => Self {
                     bank,
                     identity: Some((internal_id, kind)),
@@ -101,6 +101,12 @@ impl BankPath {
             Err(Error::NotFound(format!("Bank '{}' not found", self.bank)).into())
         }
     }
+    pub fn scope(&self) -> hs_store::tags::TagFilter {
+        self.scoped(hs_store::tags::TagFilter::default())
+    }
+    pub fn scoped(&self, filter: hs_store::tags::TagFilter) -> hs_store::tags::TagFilter {
+        hs_engine::ext::scoped_filter(&self.ctx, filter)
+    }
     pub fn name(&self, key: &str) -> ApiResult<&str> {
         self.params
             .get(key)
@@ -119,14 +125,41 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
         if bank.contains('\0') {
             return Err(Error::BadRequest("Bank ID contains NUL".into()).into());
         }
-        let ctx = parts
+        let mut ctx = parts
             .extensions
             .get::<RequestContext>()
             .cloned()
             .unwrap_or_default();
-        let resolved = ResolvedBank::resolve(state, &bank).await?;
+        let resolved = ResolvedBank::resolve(state, &bank, &ctx).await?;
         if resolved.is_knowledge() {
             return Err(Error::BadRequest("Expected a memory bank".into()).into());
+        }
+        if state.engine.validator().is_some() {
+            let policy = operation(parts).map_or_else(
+                || {
+                    contract::OperationPolicy::new(
+                        "bank_operation",
+                        !matches!(
+                            parts.method,
+                            axum::http::Method::GET | axum::http::Method::HEAD
+                        ),
+                    )
+                },
+                |operation| operation.policy,
+            );
+            authorize_operation(
+                state,
+                &resolved.bank,
+                policy,
+                resolved.identity.is_none(),
+                &mut ctx,
+                parts
+                    .headers
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok()),
+            )
+            .await?;
         }
         Ok(resolved.into_path(ctx, PathParams::Http(params)))
     }
@@ -545,4 +578,48 @@ mod query_tests {
                 .unwrap()
         );
     }
+}
+
+/// Common HTTP/MCP authorization. The validator's scope comes from the
+/// authenticated request, never from client-supplied query arguments.
+pub(crate) async fn authorize_operation(
+    state: &AppState,
+    bank: &str,
+    policy: contract::OperationPolicy,
+    missing_bank: bool,
+    ctx: &mut RequestContext,
+    content_length: Option<u64>,
+) -> ApiResult<()> {
+    let Some(validator) = state.engine.validator() else {
+        return Ok(());
+    };
+    if let Some(operation) = policy.precheck {
+        validator
+            .precheck(hs_engine::ext::Precheck {
+                access: hs_engine::ext::BankAccess {
+                    bank,
+                    operation,
+                    ctx,
+                },
+                content_length,
+            })
+            .await
+            .accepted()?;
+    }
+    state
+        .engine
+        .authorize_bank(
+            bank,
+            policy.name,
+            policy.write,
+            missing_bank && policy.creates,
+            ctx,
+        )
+        .await?;
+    if !policy.permits_scope(ctx) {
+        return Err(
+            Error::Forbidden("This operation requires unrestricted bank access".into()).into(),
+        );
+    }
+    Ok(())
 }

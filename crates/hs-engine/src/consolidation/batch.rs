@@ -182,13 +182,65 @@ impl Run<'_> {
                 }
             });
         }
-        let prepared = self
+        let mut prepared = self
             .prepare(facts, tags, &mut observations, &index, actions, &calls)
             .await?;
+        self.review_actions(&mut prepared).await?;
         drop(index);
         self.apply(facts, tags, &observations, prepared, final_pass, settings)
             .await
             .map_err(BatchError::Fatal)
+    }
+
+    async fn review_actions(&self, prepared: &mut Prepared) -> BatchResult<()> {
+        if let Some(validator) = self.engine.validator() {
+            let actions = prepared
+                .writes
+                .iter()
+                .map(|write| crate::ext::ReviewedAction {
+                    target: write.target,
+                    text: &write.unit.text,
+                    tags: &write.unit.tags,
+                })
+                .collect::<Vec<_>>();
+            if let Some(reviews) = validator
+                .filter_consolidation_actions(
+                    crate::ext::BankAccess {
+                        bank: self.bank,
+                        operation: "consolidate",
+                        ctx: self.context,
+                    },
+                    &actions,
+                )
+                .await
+                .map_err(BatchError::Fatal)?
+            {
+                if reviews.len() != prepared.writes.len() {
+                    return Err(BatchError::Fatal(Error::BadRequest(
+                        "Consolidation review must return one verdict per write".into(),
+                    )));
+                }
+                // If a merged survivor is rejected, keep the old observations so
+                // the rejected replacement cannot implicitly delete their evidence.
+                if reviews.iter().any(|review| !review.keep) {
+                    prepared.deleted.clear();
+                    prepared.reset.clear();
+                }
+                prepared.writes = std::mem::take(&mut prepared.writes)
+                    .into_iter()
+                    .zip(reviews)
+                    .filter_map(|(mut write, review)| {
+                        if let Some(mut tags) = review.tags {
+                            tags.sort_unstable();
+                            tags.dedup();
+                            write.unit.tags = tags;
+                        }
+                        review.keep.then_some(write)
+                    })
+                    .collect();
+            }
+        }
+        Ok(())
     }
 
     async fn prepare_prompt(

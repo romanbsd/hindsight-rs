@@ -458,7 +458,7 @@ async fn reflect_preview(
     path: &BankPath,
     config: &HindsightConfig,
 ) -> ApiResult<Preview> {
-    let schema = state.schema()?;
+    let schema = state.schema(&path.ctx)?;
     let filter = TagFilter::default();
     let (profile, directives) = tokio::try_join!(
         state.store.get_bank_profile(&schema, &path.bank),

@@ -374,11 +374,11 @@ pub(crate) async fn list_models(
 ) -> ApiResult<Json<ModelPage<ModelResponse>>> {
     path.require_named_bank()?;
     let (page, limit) = paging(query.offset, query.limit)?;
-    let tags = query.tags_match.filter(query.tags);
+    let tags = path.scoped(query.tags_match.filter(query.tags));
     let (items, total) = state
         .store
         .list_model_details(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             &tags,
             page,
@@ -402,12 +402,16 @@ pub(crate) async fn get_model(
     ApiQuery(query): ApiQuery<GetModelQuery>,
 ) -> ApiResult<Json<ModelResponse>> {
     let id = path.name("mental_model_id")?;
+    state
+        .engine
+        .validate_model_get(&path.bank, id, &path.ctx)
+        .await?;
     let model = state
         .store
         .read_model_details(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
-            &TagFilter::default(),
+            &path.scope(),
             &[id],
             query.detail.projection(),
             query.detail == Detail::Full,
@@ -415,6 +419,10 @@ pub(crate) async fn get_model(
         .await?
         .pop()
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
+    state
+        .engine
+        .complete_model_get(&path.bank, id, &path.ctx)
+        .await;
     Ok(Json(model_response(model)))
 }
 #[derive(Deserialize)]
@@ -448,7 +456,7 @@ pub(crate) async fn create_model(
     };
     let result = state
         .engine
-        .create_mental_model(&path.bank, request, &TagFilter::default(), &path.ctx)
+        .create_mental_model(&path.bank, request, &path.scope(), &path.ctx)
         .await?;
     Ok(Json(
         json!({"mental_model_id":result.model.id,"operation_id":result.operation_id}),
@@ -482,13 +490,7 @@ pub(crate) async fn update_model(
     let id = path.name("mental_model_id")?;
     let model = state
         .engine
-        .update_mental_model(
-            &path.bank,
-            id,
-            &body.patch()?,
-            &TagFilter::default(),
-            &path.ctx,
-        )
+        .update_mental_model(&path.bank, id, &body.patch()?, &path.scope(), &path.ctx)
         .await?
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
     Ok(Json(mutation_response(model)))
@@ -501,7 +503,7 @@ pub(crate) async fn delete_model(
     deleted(
         state
             .engine
-            .delete_mental_model(&path.bank, id, &TagFilter::default(), &path.ctx)
+            .delete_mental_model(&path.bank, id, &path.scope(), &path.ctx)
             .await?,
         "Mental model not found",
     )
@@ -529,7 +531,7 @@ async fn clear_model_data(
     let id = path.name("mental_model_id")?;
     state
         .engine
-        .clear_mental_model(&path.bank, id, &TagFilter::default(), &path.ctx)
+        .clear_mental_model(&path.bank, id, &path.scope(), &path.ctx)
         .await?
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))
 }
@@ -561,7 +563,7 @@ async fn model_history(
     let id = path.name("mental_model_id")?;
     let items = state
         .store
-        .model_history_all(&state.schema()?, &path.bank, id, &TagFilter::default())
+        .model_history_all(&state.schema(&path.ctx)?, &path.bank, id, &path.scope())
         .await?
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
     Ok(Json(items.into_iter().map(HttpHistory).collect()))
@@ -586,7 +588,7 @@ pub(crate) async fn refresh_model(
         .map(|ManualMode::Full| RefreshMode::Full);
     let operation_id = state
         .engine
-        .submit_mental_model_refresh(&path.bank, id, mode, &TagFilter::default(), &path.ctx)
+        .submit_mental_model_refresh(&path.bank, id, mode, &path.scope(), &path.ctx)
         .await?;
     Ok(Json(json!({"operation_id":operation_id,"status":"queued"})))
 }
@@ -597,7 +599,7 @@ async fn dry_run_model(
     let id = path.name("mental_model_id")?;
     let report = state
         .engine
-        .dry_run_mental_model_refresh(&path.bank, id, None, &TagFilter::default(), &path.ctx)
+        .dry_run_mental_model_refresh(&path.bank, id, None, &path.scope(), &path.ctx)
         .await?;
     let mut result = json!(report);
     result["window"]["created_before"] = json!(isoformat_utc(report.window.created_before));
@@ -659,7 +661,7 @@ pub(crate) async fn query_search(
         ));
     }
     let limit = usize::try_from(query.limit.min(50)).unwrap_or(50);
-    let tags = query.tags.combined()?;
+    let tags = path.scoped(query.tags.combined()?);
     let hits = match (pages_only, config) {
         (true, Some(config)) => {
             state
@@ -869,7 +871,7 @@ pub(crate) async fn page_tree_with<T: Send + 'static>(
     project: impl FnOnce(PageTreeResponse) -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
     path.require_named_bank()?;
-    let scope = TagFilter::default();
+    let scope = path.scope();
     let filter = query.tags.combined()?;
     let (tree, rows) = state
         .engine
@@ -907,7 +909,7 @@ pub(crate) async fn create_folder(
                 parent_id: body.parent_id,
                 managed: false,
             },
-            &TagFilter::default(),
+            &path.scope(),
             &path.ctx,
         )
         .await?;
@@ -941,7 +943,7 @@ pub(crate) async fn create_page(
     };
     let page = state
         .engine
-        .create_page(&path.bank, request, &TagFilter::default(), &path.ctx)
+        .create_page(&path.bank, request, &path.scope(), &path.ctx)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -969,7 +971,7 @@ async fn page_payload(
     let id = path.name("page_id")?;
     let page = state
         .engine
-        .get_page(&path.bank, id, &TagFilter::default(), &path.ctx)
+        .get_page(&path.bank, id, &path.scope(), &path.ctx)
         .await?
         .ok_or_else(|| missing(&format!("Page '{id}' not found")))?;
     let mut model = page.model;
@@ -991,7 +993,7 @@ async fn export_pages(
     Ok(Json(
         state
             .engine
-            .export_pages(&path.bank, &TagFilter::default(), &path.ctx)
+            .export_pages(&path.bank, &path.scope(), &path.ctx)
             .await?,
     ))
 }
@@ -1016,7 +1018,7 @@ pub(crate) async fn update_node(
         parent: body.parent_id,
         model: body.model.patch()?,
     };
-    let scope = TagFilter::default();
+    let scope = path.scope();
     let node = state
         .engine
         .update_page_node(&path.bank, id, &changes, &scope, &path.ctx)
@@ -1026,7 +1028,7 @@ pub(crate) async fn update_node(
         state
             .store
             .read_model_details(
-                &state.schema()?,
+                &state.schema(&path.ctx)?,
                 &path.bank,
                 &scope,
                 &[id],
@@ -1047,12 +1049,7 @@ pub(crate) async fn delete_node(
     deleted(
         state
             .engine
-            .delete_page_node(
-                &path.bank,
-                path.name("node_id")?,
-                &TagFilter::default(),
-                &path.ctx,
-            )
+            .delete_page_node(&path.bank, path.name("node_id")?, &path.scope(), &path.ctx)
             .await?,
         "Page node not found",
     )
@@ -1091,11 +1088,11 @@ pub(crate) async fn list_directives(
 ) -> ApiResult<Json<ModelPage<Value>>> {
     path.require_named_bank()?;
     let (page, limit) = paging(query.offset, query.limit)?;
-    let filter = query.tags_match.filter(query.tags);
+    let filter = path.scoped(query.tags_match.filter(query.tags));
     let (items, total) = state
         .store
         .list_directive_details(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             query.active_only,
             &filter,
@@ -1119,7 +1116,7 @@ pub(crate) async fn create_directive(
     Ok(Json(directive_response(
         state
             .engine
-            .create_directive(&path.bank, body, &TagFilter::default(), &path.ctx)
+            .create_directive(&path.bank, body, &path.scope(), &path.ctx)
             .await?,
     )))
 }
@@ -1129,12 +1126,7 @@ async fn get_directive(
 ) -> ApiResult<Json<Value>> {
     let directive = state
         .engine
-        .get_directive(
-            &path.bank,
-            directive_id(&path)?,
-            &TagFilter::default(),
-            &path.ctx,
-        )
+        .get_directive(&path.bank, directive_id(&path)?, &path.scope(), &path.ctx)
         .await?
         .ok_or_else(|| missing("Directive not found"))?;
     Ok(Json(directive_response(directive)))
@@ -1150,7 +1142,7 @@ async fn update_directive(
             &path.bank,
             directive_id(&path)?,
             body,
-            &TagFilter::default(),
+            &path.scope(),
             &path.ctx,
         )
         .await?
@@ -1164,12 +1156,7 @@ pub(crate) async fn delete_directive(
     deleted(
         state
             .engine
-            .delete_directive(
-                &path.bank,
-                directive_id(&path)?,
-                &TagFilter::default(),
-                &path.ctx,
-            )
+            .delete_directive(&path.bank, directive_id(&path)?, &path.scope(), &path.ctx)
             .await?,
         "Directive not found",
     )

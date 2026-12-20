@@ -249,7 +249,7 @@ pub(crate) async fn list_operations_with<T>(
     let (total, operations) = state
         .store
         .operation_http_page(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             query.status.as_deref(),
             query.kind.as_deref(),
@@ -297,7 +297,7 @@ pub(crate) async fn get_operation_with<T>(
     let Some((op, child_rows)) = state
         .store
         .operation_http_detail(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             id,
             state.config.webhook_expose_response_body,
@@ -345,7 +345,7 @@ async fn check_operation_change(
     path.ctx.check_cancelled()?;
     if !state
         .store
-        .operation_exists(&state.schema()?, &path.bank, id)
+        .operation_exists(&state.schema(&path.ctx)?, &path.bank, id)
         .await?
     {
         return Err(missing(&format!(
@@ -465,7 +465,7 @@ async fn create_webhook(
     };
     let hook = state
         .store
-        .create_bank_webhook(&state.schema()?, &hook)
+        .create_bank_webhook(&state.schema(&path.ctx)?, &hook)
         .await?;
     Ok((StatusCode::CREATED, Json(webhook_response(hook)?)))
 }
@@ -478,7 +478,7 @@ async fn list_webhooks(
     let (limit, offset) = page(query.limit, query.offset, 0, 1000)?;
     let (total, hooks) = state
         .store
-        .webhook_http_page(&state.schema()?, &path.bank, limit, offset)
+        .webhook_http_page(&state.schema(&path.ctx)?, &path.bank, limit, offset)
         .await?;
     let items = hooks
         .into_iter()
@@ -501,7 +501,11 @@ fn webhook_id(path: &BankPath) -> ApiResult<Uuid> {
 async fn delete_webhook(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     if !state
         .store
-        .delete_webhook(&state.schema()?, Some(&path.bank), webhook_id(&path)?)
+        .delete_webhook(
+            &state.schema(&path.ctx)?,
+            Some(&path.bank),
+            webhook_id(&path)?,
+        )
         .await?
     {
         return Err(missing("Webhook not found"));
@@ -565,7 +569,7 @@ async fn update_webhook(
     }
     let hook = state
         .store
-        .patch_webhook(&state.schema()?, &path.bank, id, &changes)
+        .patch_webhook(&state.schema(&path.ctx)?, &path.bank, id, &changes)
         .await?
         .ok_or_else(|| missing("Webhook not found"))?;
     Ok(Json(webhook_response(hook)?))
@@ -595,7 +599,7 @@ async fn deliveries(
     let mut items = state
         .store
         .webhook_delivery_page(
-            &state.schema()?,
+            &state.schema(&path.ctx)?,
             &path.bank,
             webhook_id(&path)?,
             limit + 1,
@@ -625,7 +629,7 @@ async fn deliveries(
 async fn clear_observations(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     let count = state
         .store
-        .clear_observation_bank(&state.schema()?, &path.bank)
+        .clear_observation_bank(&state.schema(&path.ctx)?, &path.bank)
         .await?;
     Ok(Json(
         json!({"success":true,"message":format!("Cleared {count} observations"),"deleted_count":count}),
@@ -640,7 +644,13 @@ async fn observation_scopes(
     let (limit, offset) = page(query.limit, query.offset, 0, 1000)?;
     let (total, scopes) = state
         .store
-        .observation_scope_counts(&state.schema()?, &path.bank, limit, offset)
+        .observation_scope_counts_scoped(
+            &state.schema(&path.ctx)?,
+            &path.bank,
+            limit,
+            offset,
+            &path.scope(),
+        )
         .await?;
     let scopes: Vec<_> = scopes
         .into_iter()
@@ -676,7 +686,7 @@ async fn consolidate(
 async fn recover_consolidation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     let count = state
         .store
-        .recover_consolidation(&state.schema()?, &path.bank)
+        .recover_consolidation(&state.schema(&path.ctx)?, &path.bank)
         .await?;
     Ok(Json(json!({"retried_count":count})))
 }
@@ -687,7 +697,7 @@ async fn clear_source_observations(State(state): State<Arc<AppState>>, path: Ban
         .map_err(|_| Error::BadRequest(format!("Invalid memory_id: '{id}' is not a valid UUID")))?;
     let count = state
         .store
-        .clear_source_observations(&state.schema()?, &path.bank, id)
+        .clear_source_observations_scoped(&state.schema(&path.ctx)?, &path.bank, id, &path.ctx)
         .await?;
     let config = state.resolver.resolve(&path.bank, &path.ctx).await?;
     if config.enable_auto_consolidation {
@@ -784,7 +794,7 @@ async fn observation_tree(
     ApiQuery(query): ApiQuery<crate::query::TagQuery>,
 ) -> ApiResult<impl IntoResponse> {
     path.require_bank()?;
-    let filter = query.observation()?;
+    let filter = path.scoped(query.observation()?);
     let result = state
         .engine
         .observation_tree(&path.bank, &filter, &path.ctx)

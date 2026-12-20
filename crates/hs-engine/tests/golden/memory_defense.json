@@ -1,0 +1,170 @@
+[
+  {
+    "text": "No credentials here; 2026-12-16 12:30",
+    "exclude": [],
+    "expected": {
+      "content": "No credentials here; 2026-12-16 12:30",
+      "matched_types": [],
+      "hits": []
+    }
+  },
+  {
+    "text": "凭证为sk-ant-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA。 sk-BBBBBBBBBBBBBBBBBBBBBBBBB",
+    "exclude": [],
+    "expected": {
+      "content": "凭证为[REDACTED:anthropic_key]。 [REDACTED:openai_key]",
+      "matched_types": [
+        "anthropic_key",
+        "openai_key"
+      ],
+      "hits": [
+        {
+          "detector": "anthropic_key",
+          "preview": "sk-a...AAAA"
+        },
+        {
+          "detector": "openai_key",
+          "preview": "sk-B...BBBB"
+        }
+      ]
+    }
+  },
+  {
+    "text": "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ghp_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "exclude": [],
+    "expected": {
+      "content": "[REDACTED:github_token] [REDACTED:github_token]",
+      "matched_types": [
+        "github_token"
+      ],
+      "hits": [
+        {
+          "detector": "github_token",
+          "preview": "ghp_...AAAA"
+        },
+        {
+          "detector": "github_token",
+          "preview": "ghp_...BBBB"
+        }
+      ]
+    }
+  },
+  {
+    "text": "2026 4111 1111 1111 1111; １２３-４５-６７８９; 4444 4444 4444 4444",
+    "exclude": [],
+    "expected": {
+      "content": "2026 [REDACTED:credit_card]; [REDACTED:ssn_us]; 4444 4444 4444 4444",
+      "matched_types": [
+        "credit_card",
+        "ssn_us"
+      ],
+      "hits": [
+        {
+          "detector": "credit_card",
+          "preview": "4111...1111"
+        },
+        {
+          "detector": "ssn_us",
+          "preview": "１２...８９"
+        }
+      ]
+    }
+  },
+  {
+    "text": "４１１１ １１１１ １１１１ １１１１; 1234567890.4111111111111111; 4111111111111111.5",
+    "exclude": [],
+    "expected": {
+      "content": "[REDACTED:credit_card]; 1234567890.4111111111111111; 4111111111111111.5",
+      "matched_types": [
+        "credit_card"
+      ],
+      "hits": [
+        {
+          "detector": "credit_card",
+          "preview": "４１１１...１１１１"
+        }
+      ]
+    }
+  },
+  {
+    "text": "00000000-4111-1111-1111-111111111111 4111 1111 1111 1111",
+    "exclude": [],
+    "expected": {
+      "content": "00000000-4111-1111-1111-111111111111 [REDACTED:credit_card]",
+      "matched_types": [
+        "credit_card"
+      ],
+      "hits": [
+        {
+          "detector": "credit_card",
+          "preview": "4111...1111"
+        }
+      ]
+    }
+  },
+  {
+    "text": "aws secret access key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -----BEGIN PRIVATE KEY-----",
+    "exclude": [],
+    "expected": {
+      "content": "[REDACTED:aws_secret_key] [REDACTED:private_key_pem]",
+      "matched_types": [
+        "aws_secret_key",
+        "private_key_pem"
+      ],
+      "hits": [
+        {
+          "detector": "aws_secret_key",
+          "preview": "AAAA...AAAA"
+        }
+      ]
+    }
+  },
+  {
+    "text": "postgresql://someone:fictional@localhost/db and mysql://test:mock@host/db",
+    "exclude": [],
+    "expected": {
+      "content": "[REDACTED:db_url_postgres] and [REDACTED:db_url_mysql]",
+      "matched_types": [
+        "db_url_postgres",
+        "db_url_mysql"
+      ],
+      "hits": [
+        {
+          "detector": "db_url_postgres",
+          "preview": "post...t/db"
+        },
+        {
+          "detector": "db_url_mysql",
+          "preview": "mysq...t/db"
+        }
+      ]
+    }
+  },
+  {
+    "text": "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 123-45-6789",
+    "exclude": [
+      "github_token"
+    ],
+    "expected": {
+      "content": "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA [REDACTED:ssn_us]",
+      "matched_types": [
+        "ssn_us"
+      ],
+      "hits": [
+        {
+          "detector": "ssn_us",
+          "preview": "12...89"
+        }
+      ]
+    }
+  },
+  {
+    "text": "prefixghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAsuffix",
+    "exclude": [],
+    "expected": {
+      "content": "prefixghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAsuffix",
+      "matched_types": [],
+      "hits": []
+    }
+  }
+]

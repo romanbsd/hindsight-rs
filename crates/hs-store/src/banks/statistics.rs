@@ -29,6 +29,32 @@ impl PgStore {
         start: Timestamp,
         end: Option<Timestamp>,
     ) -> Result<BTreeMap<Timestamp, MemoryBucket>> {
+        self.bank_memory_timeseries_scoped(
+            s,
+            bank,
+            time_field,
+            trunc,
+            start,
+            end,
+            &crate::tags::TagFilter::default(),
+        )
+        .await
+    }
+
+    /// Count facts in UTC time buckets inside a tag scope.
+    /// # Errors
+    /// Rejects unsupported timestamps and invalid filters or database failures.
+    #[allow(clippy::too_many_arguments)] // Existing time-series request plus the trusted scope.
+    pub async fn bank_memory_timeseries_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        time_field: &str,
+        trunc: &str,
+        start: Timestamp,
+        end: Option<Timestamp>,
+        scope: &crate::tags::TagFilter,
+    ) -> Result<BTreeMap<Timestamp, MemoryBucket>> {
         let field = match time_field {
             "created_at" => "created_at",
             "mentioned_at" => "coalesce(mentioned_at,created_at)",
@@ -40,15 +66,16 @@ impl PgStore {
         }
         let units = s.qualify("memory_units");
         let mut conn = self.acquire().await?;
-        let rows=sqlx::query(&format!(
-            "SELECT date_trunc($2,{field},'UTC') AS bucket,
-              count(*) FILTER (WHERE fact_type='world') AS world,
-              count(*) FILTER (WHERE fact_type='experience') AS experience,
-              count(*) FILTER (WHERE fact_type='observation') AS observation
-             FROM {units} WHERE bank_id=$1 AND {field}>=$3 AND ($4::timestamptz IS NULL OR {field}<$4)
-             GROUP BY bucket ORDER BY bucket"
-        )).bind(bank).bind(trunc).bind(to_pg_time(start)?).bind(end.map(to_pg_time).transpose()?)
-            .fetch_all(&mut *conn).await.map_err(db)?;
+        let mut query = sqlx::QueryBuilder::new("SELECT date_trunc(");
+        query.push_bind(trunc).push(format!(",{field},'UTC') AS bucket,count(*) FILTER (WHERE fact_type='world') AS world,count(*) FILTER (WHERE fact_type='experience') AS experience,count(*) FILTER (WHERE fact_type='observation') AS observation FROM {units} WHERE bank_id=")).push_bind(bank).push(format!(" AND {field}>=")).push_bind(to_pg_time(start)?);
+        if let Some(end) = end {
+            query
+                .push(format!(" AND {field}<"))
+                .push_bind(to_pg_time(end)?);
+        }
+        scope.push_sql(&mut query, "tags")?;
+        query.push(" GROUP BY bucket ORDER BY bucket");
+        let rows = query.build().fetch_all(&mut *conn).await.map_err(db)?;
         rows.iter()
             .map(|row| {
                 Ok((

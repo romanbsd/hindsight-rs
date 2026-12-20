@@ -258,6 +258,19 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_WEBHOOK_EVENT_TYPES` | `webhook_event_types` | `Vec<String>` | `["consolidation.completed"]` | Comma-separated events delivered to the server-wide webhook. |
 | `HINDSIGHT_API_WEBHOOK_EXPOSE_RESPONSE_BODY` | `webhook_expose_response_body` | `bool` | `false` | Allow storage of bounded upstream webhook response bodies for delivery history. |
 | `HINDSIGHT_API_WEBHOOK_ALLOWED_HOSTS` | `webhook_allowed_hosts` | `Vec<String>` | `[]` | Comma-separated hosts or IP/CIDR ranges permitted as webhook destinations in addition to public addresses. |
+| `HINDSIGHT_API_TENANT_EXTENSION` | `tenant_extension` | `Option<String>` | Unset | Compiled tenant extension: default, api-key, static-keys or the corresponding Python class path (D-006). |
+| `HINDSIGHT_API_TENANT_API_KEY` | `tenant_api_key` | `Option<String>` | Unset | Credential for the API-key tenant extension. |
+| `HINDSIGHT_API_TENANT_MCP_AUTH_DISABLED` | `tenant_mcp_auth_disabled` | `bool` | `false` | Allow unauthenticated MCP access with the single-tenant API-key extension. |
+| `HINDSIGHT_API_TENANT_USERS` | `tenant_users` | `Option<String>` | Unset | Comma-separated `user_id:api_key` entries for the static-keys tenant extension. |
+| `HINDSIGHT_API_TENANT_SCHEMA_PREFIX` | `tenant_schema_prefix` | `String` | `"user"` | Schema prefix used by static-keys tenants. |
+| `HINDSIGHT_API_TENANT_SCHEMA` | `tenant_schema` | `Option<String>` | Unset | Optional schema override for the default tenant extension. |
+| `HINDSIGHT_API_MCP_LOCAL_API_KEY` | `mcp_local_api_key` | `Option<String>` | Unset | Tenant credential for the native stdio MCP process (D-101). |
+| `HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION` | `operation_validator_extension` | `Option<String>` | Unset | Operation validator extension selection. Custom extensions require a compiled implementation (D-006). |
+| `HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION` | `memory_defense_extension` | `Option<String>` | Unset | Memory defense extension selection. Defaults to the built-in regex extension (D-006). |
+| `HINDSIGHT_API_LLM_REQUEST_EXTENSION` | `llm_request_extension` | `Option<String>` | Unset | Dynamic Python LLM request extensions are unsupported (D-007). |
+| `HINDSIGHT_API_MODEL_CALL_EXTENSION` | `model_call_extension` | `Option<String>` | Unset | Dynamic Python model-call extensions are unsupported (D-007). |
+| `HINDSIGHT_API_HTTP_EXTENSION` | `http_extension` | `Option<String>` | Unset | Dynamic Python HTTP extensions are unsupported (D-007). |
+| `HINDSIGHT_API_MCP_EXTENSION` | `mcp_extension` | `Option<String>` | Unset | Dynamic Python MCP extensions are unsupported (D-007). |
 | `HINDSIGHT_API_EXTENSION_PASSTHROUGH_HEADERS` | `extension_passthrough_headers` | `Vec<String>` | `[]` | Comma-separated request headers available to extensions. |
 | `HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS` | `maintenance_start_jitter_seconds` | `i64` | `60` | Upper bound on a random delay applied before a process runs its first maintenance tick. |
 | `HINDSIGHT_API_EMBEDDINGS_MAX_RETRIES` | `embeddings_max_retries` | `i64` | `4` | Retries after the first attempt when a remote embedding call fails transiently (5xx, timeout, connection error). `0` disables retrying. |

@@ -23,7 +23,7 @@ macro_rules! tool_ids {
         #[repr(u8)]
         pub(super) enum ToolId { $($variant),+ }
         impl ToolId {
-            const COUNT: usize = [$(Self::$variant),+].len();
+            pub(super) const COUNT: usize = [$(Self::$variant),+].len();
             pub fn parse(name: &str) -> Option<Self> {
                 match name { $($name => Some(Self::$variant),)+ _ => None }
             }
@@ -95,6 +95,18 @@ impl ToolSet {
     }
     pub fn contains(self, id: ToolId) -> bool {
         self.0 & (1 << id as u8) != 0
+    }
+    pub fn write_names<'a>(
+        self,
+        ids: impl Iterator<Item = ToolId>,
+        names: &'a mut [&'static str; ToolId::COUNT],
+    ) -> &'a [&'static str] {
+        let mut count = 0;
+        for id in ids.filter(|id| self.contains(*id)) {
+            names[count] = id.name();
+            count += 1;
+        }
+        &names[..count]
     }
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)

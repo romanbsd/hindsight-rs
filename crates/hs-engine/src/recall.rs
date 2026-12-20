@@ -107,15 +107,66 @@ impl MemoryEngine {
     async fn recall_with_inputs(
         &self,
         bank: &str,
-        request: RecallRequest,
+        mut request: RecallRequest,
         ctx: &RequestContext,
         config: Option<&HindsightConfig>,
     ) -> Result<RecallResponse> {
-        let ctx = self.context(ctx);
-        tokio::select! {
+        let mut ctx = self.context(ctx);
+        self.resolve_access(bank, "recall", &mut ctx).await?;
+        if let Some(validator) = self.validator()
+            && !ctx.internal
+            && !ctx.sub_operation
+            && let Some(filter) = validator
+                .validate_recall(
+                    crate::ext::BankAccess {
+                        bank,
+                        operation: "recall",
+                        ctx: &ctx,
+                    },
+                    &request,
+                )
+                .await
+                .accepted()?
+        {
+            request.tags = Some(filter.tags);
+            request.tags_match = filter.mode;
+            request.tag_groups = Some(filter.groups);
+        }
+        if ctx.has_read_scope() {
+            request
+                .tag_groups
+                .get_or_insert_with(Vec::new)
+                .extend(ctx.tag_scope.iter().cloned());
+        }
+        let result = tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
             result = self.recall_inner(bank, request, &ctx, config) => result,
+        };
+        if let (Some(validator), Ok(response)) = (self.validator(), &result)
+            && !ctx.internal
+            && !ctx.sub_operation
+        {
+            self.post(|| {
+                let validator = validator.clone();
+                let ctx = ctx.clone();
+                let bank = bank.to_owned();
+                let response = response.clone();
+                async move {
+                    validator
+                        .on_recall_complete(
+                            crate::ext::BankAccess {
+                                bank: &bank,
+                                operation: "recall",
+                                ctx: &ctx,
+                            },
+                            &response,
+                        )
+                        .await
+                }
+            })
+            .await;
         }
+        result
     }
 
     async fn recall_inner(
@@ -336,7 +387,7 @@ impl MemoryEngine {
                 &schema,
                 bank,
                 RecallFilter {
-                    tags,
+                    tags: crate::ext::scoped_filter(ctx, tags),
                     ..Default::default()
                 },
             )

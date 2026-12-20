@@ -46,7 +46,7 @@ impl Job {
 
 pub(super) async fn run(
     engine: Arc<MemoryEngine>,
-    schemas: Option<Vec<String>>,
+    schemas: Option<Arc<[String]>>,
     stop: CancellationToken,
 ) {
     let mut tasks = JoinSet::new();
@@ -82,54 +82,58 @@ async fn run_once(
     schemas: Option<&[String]>,
     stop: &CancellationToken,
 ) -> Result<()> {
-    let Some(_lease) = engine
-        .store
-        .try_worker_lease(&format!("hs-maintenance:{}", job.name()))
-        .await?
-    else {
-        return Ok(());
-    };
-    let ctx = RequestContext {
-        internal: true,
-        cancel: stop.child_token(),
-        ..Default::default()
-    };
-    if matches!(job, Job::Consolidation | Job::Cron) {
-        if let Some(schemas) = schemas {
-            for schema in schemas {
-                ctx.check_cancelled()?;
-                let scoped = ctx.derive(|ctx| ctx.schema = Some(schema.clone()));
-                reconcile(engine, job, &scoped).await?;
-            }
-        } else {
-            reconcile(engine, job, &ctx).await?;
-        }
-        return Ok(());
-    }
-    if matches!(job, Job::Retention) {
-        return retention(engine, schemas, &ctx).await;
-    }
     let names = match schemas {
-        Some(schemas) => schemas.to_vec(),
-        None => engine.store.worker_schemas().await?,
+        Some(schemas) => std::borrow::Cow::Borrowed(schemas),
+        None => std::borrow::Cow::Owned(engine.worker_schemas().await?),
     };
+    if matches!(job, Job::Retention) {
+        return retention(engine, &names, stop).await;
+    }
     if matches!(job, Job::StaleWorkers) {
+        // Reaping already acquires a lease per stale worker ID. Preserve the
+        // batched candidate sweep across this process's authorized schemas.
+        let ctx = RequestContext {
+            internal: true,
+            transport: hs_core::Transport::System,
+            cancel: stop.child_token(),
+            ..Default::default()
+        };
         return reap(engine, &names, &ctx).await;
     }
-    for name in names {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut lease = engine.store.worker_lease_connection().await?;
+    for name in names.iter() {
+        let ctx = RequestContext {
+            cancel: stop.child_token(),
+            ..RequestContext::internal(name)
+        };
         ctx.check_cancelled()?;
-        let schema = Schema::new(&name)?;
+        let key = maintenance_key(job, name);
+        if !lease.try_lock(&key).await? {
+            continue;
+        }
+        let schema = Schema::new(name)?;
         let result = match job {
+            Job::Consolidation => engine.reconcile_consolidations(&ctx).await.map(|_| ()),
+            Job::Cron => engine
+                .reconcile_mental_model_refreshes(&ctx)
+                .await
+                .map(|_| ()),
             Job::Graph => engine
                 .store
                 .reconcile_graph_maintenance(&schema)
                 .await
                 .map(|_| ()),
             Job::Vector => engine.store.reconcile_vector_maintenance(&schema).await,
-            Job::Consolidation | Job::Cron | Job::Retention | Job::StaleWorkers => {
-                unreachable!("handled above")
-            }
+            Job::StaleWorkers | Job::Retention => unreachable!("batched jobs handled above"),
         };
+        // No unlock round trip is needed for a single schema; dropping the
+        // dedicated connection releases its final lock.
+        if names.len() > 1 {
+            lease.unlock(&key).await?;
+        }
         if let Err(error) = result
             && !missing_relation(&error)
         {
@@ -138,18 +142,15 @@ async fn run_once(
     }
     Ok(())
 }
-async fn reconcile(engine: &MemoryEngine, job: Job, ctx: &RequestContext) -> Result<()> {
-    match job {
-        Job::Consolidation => engine.reconcile_consolidations(ctx).await?,
-        Job::Cron => engine.reconcile_mental_model_refreshes(ctx).await?,
-        _ => 0,
-    };
-    Ok(())
+
+fn maintenance_key(job: Job, name: &str) -> String {
+    format!("hs-maintenance:{}:{name}", job.name())
 }
+
 async fn retention(
     engine: &MemoryEngine,
-    schemas: Option<&[String]>,
-    ctx: &RequestContext,
+    schemas: &[String],
+    stop: &CancellationToken,
 ) -> Result<()> {
     let config = &engine.config;
     let policies = [
@@ -161,23 +162,28 @@ async fn retention(
     .filter(|(_, days)| *days > 0)
     .map(|(table, days)| Ok((table, i32::try_from(days).map_err(anyhow::Error::from)?)))
     .collect::<Result<Vec<_>>>()?;
-    let groups = match schemas {
-        Some(schemas) => policies
-            .into_iter()
-            .map(|(table, days)| (table, days, schemas.to_vec()))
-            .collect(),
-        None => engine.store.retention_candidates(&policies).await?,
-    };
-    for (table, days, names) in groups {
-        let seconds = u64::try_from(days)
-            .map_err(anyhow::Error::from)?
-            .saturating_mul(86400);
-        let cutoff = jiff::Timestamp::now()
-            .checked_sub(Duration::from_secs(seconds))
-            .map_err(anyhow::Error::from)?;
-        for name in names {
+    let candidates = engine
+        .store
+        .scoped_retention_plan(schemas, &policies)
+        .await?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let multiple = candidates.len() > 1;
+    let mut lease = engine.store.worker_lease_connection().await?;
+    for (name, policies) in candidates {
+        let ctx = RequestContext {
+            cancel: stop.child_token(),
+            ..RequestContext::internal(&name)
+        };
+        ctx.check_cancelled()?;
+        let key = maintenance_key(Job::Retention, &name);
+        if !lease.try_lock(&key).await? {
+            continue;
+        }
+        let schema = Schema::new(&name)?;
+        for (table, cutoff) in policies {
             ctx.check_cancelled()?;
-            let schema = Schema::new(&name)?;
             if let Err(error) = engine
                 .store
                 .delete_expired_rows(
@@ -191,6 +197,9 @@ async fn retention(
             {
                 return Err(error);
             }
+        }
+        if multiple {
+            lease.unlock(&key).await?;
         }
     }
     Ok(())

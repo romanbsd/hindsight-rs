@@ -195,15 +195,17 @@ struct Options {
     minimum_interval: Option<i64>,
 }
 impl Options {
-    fn resolve(model: &ModelPlan, mode: Option<RefreshMode>, detailed: bool) -> Result<Self> {
-        Self::from_trigger(
-            &model.id,
-            model.tags.as_deref(),
-            &model.trigger,
-            mode,
-            detailed,
-        )
+    fn resolve_authorized(
+        model: &ModelPlan,
+        mode: Option<RefreshMode>,
+        detailed: bool,
+        ctx: &RequestContext,
+    ) -> Result<Self> {
+        let trigger = MentalModelTrigger::stored(&model.trigger)?;
+        validate_refresh_scope(model, &trigger, ctx)?;
+        Self::from_parsed(&model.id, model.tags.as_deref(), trigger, mode, detailed)
     }
+
     fn from_trigger(
         id: &str,
         tags: Option<&[String]>,
@@ -211,7 +213,16 @@ impl Options {
         mode: Option<RefreshMode>,
         detailed: bool,
     ) -> Result<Self> {
-        let trigger = MentalModelTrigger::stored(raw)?;
+        Self::from_parsed(id, tags, MentalModelTrigger::stored(raw)?, mode, detailed)
+    }
+
+    fn from_parsed(
+        id: &str,
+        tags: Option<&[String]>,
+        trigger: MentalModelTrigger,
+        mode: Option<RefreshMode>,
+        detailed: bool,
+    ) -> Result<Self> {
         let filter = model_tag_filter(tags, &trigger)?;
         let mut excludes = trigger.exclude_mental_model_ids.unwrap_or_default();
         excludes.push(id.to_owned());
@@ -257,6 +268,26 @@ impl Options {
     }
 }
 
+fn validate_refresh_scope(
+    model: &ModelPlan,
+    trigger: &MentalModelTrigger,
+    ctx: &RequestContext,
+) -> Result<()> {
+    crate::ext::check_write_tags(ctx, model.tags.as_deref().unwrap_or_default())?;
+    if ctx.has_read_scope() {
+        if !TagFilter::matches_groups(&ctx.tag_scope, model.tags.as_deref()) {
+            return Err(Error::NotFound("Mental model does not exist".into()));
+        }
+        let stored = trigger.scope_tag_groups.as_deref().unwrap_or_default();
+        if !ctx.tag_scope.iter().all(|group| stored.contains(group)) {
+            return Err(Error::Forbidden(
+                "Mental model refresh scope is broader than the caller's scope".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MemoryEngine {
     /// Submit an explicit refresh, folding a pending refresh without losing a full-mode request.
     /// # Errors
@@ -273,6 +304,14 @@ impl MemoryEngine {
         ctx.check_cancelled()?;
         scope.validate()?;
         let schema = self.schema(&ctx)?;
+        self.validate_model_refresh(bank, Some(id), &ctx).await?;
+        let baseline = if ctx.has_tag_scope() {
+            let model = self.refreshable(&schema, bank, id, scope).await?;
+            validate_refresh_scope(&model, &MentalModelTrigger::stored(&model.trigger)?, &ctx)?;
+            Some(model)
+        } else {
+            None
+        };
         self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 if !PgStore::mental_model_tags_in(tx, &schema, bank, id)
@@ -281,8 +320,15 @@ impl MemoryEngine {
                 {
                     return Err(Error::NotFound("Mental model does not exist".into()));
                 }
-                PgStore::enqueue_existing_mental_model_refresh_in(tx, &schema, bank, id, mode, true)
-                    .await
+                if let Some(baseline) = &baseline
+                    && !PgStore::validate_model_plan_in(tx, &schema, baseline).await?
+                {
+                    return Err(Error::Replan);
+                }
+                PgStore::enqueue_authorized_mental_model_refresh_in(
+                    tx, &schema, bank, id, mode, &ctx,
+                )
+                .await
             })
             .await
     }
@@ -316,12 +362,13 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         let model = self.refreshable(&schema, bank, id, scope).await?;
+        self.validate_model_refresh(bank, Some(id), &ctx).await?;
         let config = self.resolver.resolve(bank, &ctx).await?;
         Ok(self
             .execute_refresh(
                 &schema,
                 &model,
-                &Options::resolve(&model, mode, true)?,
+                &Options::resolve_authorized(&model, mode, true, &ctx)?,
                 &config,
                 &ctx,
             )
@@ -343,8 +390,9 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         let model = self.refreshable(&schema, bank, id, scope).await?;
+        self.validate_model_refresh(bank, Some(id), &ctx).await?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let options = Options::resolve(&model, mode, true)?;
+        let options = Options::resolve_authorized(&model, mode, true, &ctx)?;
         match self
             .refresh_and_commit(&schema, model, options, &config, None, &ctx)
             .await?
@@ -381,6 +429,26 @@ impl MemoryEngine {
             }
             ClaimedRefresh::Task(task) => task,
         };
+        let ctx = hs_core::QueuedAuthorization::worker_context(
+            Some(&task.authorization),
+            &ctx,
+            operation.operation_id,
+            !task.automatic,
+        )?;
+        if !task.automatic {
+            if let Some(validator) = self.validator() {
+                validator
+                    .validate_bank_write(crate::ext::BankAccess {
+                        bank,
+                        operation: "refresh_mental_model",
+                        ctx: &ctx,
+                    })
+                    .await
+                    .accepted()?;
+            }
+            self.validate_model_refresh(bank, Some(&task.model_id), &ctx)
+                .await?;
+        }
         let (config, model) = if task.automatic {
             let config = self.resolver.resolve(bank, &ctx).await?;
             let plan = self
@@ -422,7 +490,7 @@ impl MemoryEngine {
             let model = self.queued_plan(&schema, bank, &task.model_id).await?;
             (self.resolver.resolve(bank, &ctx).await?, model)
         };
-        let options = Options::resolve(&model, task.mode, false)?;
+        let options = Options::resolve_authorized(&model, task.mode, false, &ctx)?;
         if task.automatic
             && let Some(at) =
                 refresh_not_before(model.last_refreshed_at, options.minimum_interval, &config)?
@@ -430,9 +498,15 @@ impl MemoryEngine {
         {
             return Ok(QueuedMentalModelRefresh::Deferred { at });
         }
-        let result = self
-            .refresh_and_commit(&schema, model, options, &config, Some(operation), &ctx)
-            .await?;
+        let result = Box::pin(self.refresh_and_commit(
+            &schema,
+            model,
+            options,
+            &config,
+            Some(operation),
+            &ctx,
+        ))
+        .await?;
         match result {
             CommittedRefresh::Queued(result) => Ok(QueuedMentalModelRefresh::Completed { result }),
             CommittedRefresh::Detailed(_) => {
@@ -528,6 +602,24 @@ impl MemoryEngine {
             } else {
                 std::mem::take(&mut run.report.preview_content)
             };
+            if let Some(validator) = self.validator() {
+                let access = crate::ext::BankAccess {
+                    bank: &baseline.bank_id,
+                    operation: "refresh_mental_model",
+                    ctx,
+                };
+                let candidate = crate::ext::MentalModelCandidate {
+                    id: &baseline.id,
+                    name: &baseline.name,
+                    source_query: &baseline.source_query,
+                    current_content: &baseline.content,
+                    candidate_content: &content,
+                };
+                validator
+                    .validate_mental_model_candidate(access, candidate)
+                    .await
+                    .accepted()?;
+            }
             if let Some(doc) = run.document.take() {
                 let structured = Some(serde_json::to_value(doc).map_err(anyhow::Error::from)?);
                 if structured != baseline.structured_content {
@@ -641,6 +733,27 @@ impl MemoryEngine {
                 },
             )
             .await?;
+        if let Some(validator) = self.validator() {
+            self.post(|| {
+                let validator = validator.clone();
+                let ctx = ctx.clone();
+                let bank = baseline.bank_id.clone();
+                let id = baseline.id.clone();
+                async move {
+                    validator
+                        .on_mental_model_refresh_complete(
+                            crate::ext::BankAccess {
+                                bank: &bank,
+                                operation: "refresh_mental_model",
+                                ctx: &ctx,
+                            },
+                            &id,
+                        )
+                        .await
+                }
+            })
+            .await;
+        }
         Ok(match model {
             Some(model) => CommittedRefresh::Detailed(Box::new(MentalModelRefreshResult {
                 model,

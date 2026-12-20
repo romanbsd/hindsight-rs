@@ -117,7 +117,13 @@ pub(crate) async fn list(
     };
     let page = s
         .store
-        .browse_documents(&s.schema()?, &path.bank, &filter, offset, page_limit)
+        .browse_documents(
+            &s.schema(&path.ctx)?,
+            &path.bank,
+            &filter,
+            offset,
+            page_limit,
+        )
         .await?;
     let total = if is_search {
         page.total.min(1000)
@@ -202,10 +208,10 @@ impl DocumentCursor {
 
 pub(crate) async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = path.name("document_id")?;
-    let schema = s.schema()?;
+    let schema = s.schema(&path.ctx)?;
     let (doc, counts) = s
         .store
-        .document_details(&schema, &path.bank, id)
+        .document_details_scoped(&schema, &path.bank, id, &path.scope())
         .await?
         .ok_or_else(|| missing("Document not found"))?;
     let total: i64 = counts.values().sum();
@@ -220,10 +226,10 @@ pub(crate) async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Paylo
 
 pub(crate) async fn delete(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = path.name("document_id")?;
-    let schema = s.schema()?;
+    let schema = s.schema(&path.ctx)?;
     let deleted = s
         .store
-        .delete_document_counted(&schema, &path.bank, id)
+        .delete_document_counted_scoped(&schema, &path.bank, id, &path.ctx)
         .await?
         .ok_or_else(|| missing("Document not found"))?
         .len();
@@ -244,21 +250,47 @@ async fn chunks(
 ) -> ApiResult<Json<PageResponse<hs_store::ChunkListRow>>> {
     let id = path.name("document_id")?;
     let (offset, limit) = q.checked(1000, 1)?;
-    let schema = s.schema()?;
+    let schema = s.schema(&path.ctx)?;
     let page = s
         .store
-        .browse_document_chunks(&schema, &path.bank, id, offset, limit)
+        .browse_document_chunks_scoped(&schema, &path.bank, id, offset, limit, &path.scope())
         .await?
         .ok_or_else(|| missing("Document not found"))?;
     Ok(page_payload(page, offset, limit))
 }
 
-async fn chunk(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> Payload {
-    let row = s
+async fn chunk(
+    State(s): State<Arc<AppState>>,
+    axum::Extension(mut ctx): axum::Extension<hs_core::RequestContext>,
+    Path(id): Path<String>,
+) -> Payload {
+    if s.engine.validator().is_none() {
+        let row = s
+            .store
+            .browse_chunk(&s.schema(&ctx)?, &id)
+            .await?
+            .ok_or_else(|| missing("Chunk not found"))?;
+        return Ok(Json(chunk_payload(&row)));
+    }
+    let (row, tags) = s
         .store
-        .browse_chunk(&s.schema()?, &id)
+        .browse_chunk_with_tags(&s.schema(&ctx)?, &id)
         .await?
         .ok_or_else(|| missing("Chunk not found"))?;
+    if s.engine.validator().is_some() {
+        crate::extract::authorize_operation(
+            &s,
+            &row.bank_id,
+            crate::contract::OperationPolicy::new("get_chunk", false),
+            false,
+            &mut ctx,
+            None,
+        )
+        .await?;
+        if !hs_store::tags::TagFilter::matches_groups(&ctx.tag_scope, Some(&tags)) {
+            return Err(missing("Chunk not found"));
+        }
+    }
     Ok(Json(chunk_payload(&row)))
 }
 

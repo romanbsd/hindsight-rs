@@ -76,7 +76,48 @@ pub enum TagGroup {
     },
 }
 
+/// Maximum compound predicate nodes, shared with storage query batching.
+pub const MAX_TAG_FILTER_NODES: usize = 1024;
+
 impl TagGroup {
+    /// Validate the nesting and node count of a compound predicate.
+    /// # Errors
+    /// Rejects predicates too complex for storage or in-memory evaluation.
+    pub fn validate_groups(groups: &[Self]) -> crate::Result<()> {
+        let mut budget = MAX_TAG_FILTER_NODES;
+        for group in groups {
+            group.validate_group(0, &mut budget)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the shape and exact resolution required by trusted scopes.
+    /// # Errors
+    /// Rejects overly complex or fuzzy predicates.
+    pub fn validate_trusted_groups(groups: &[Self]) -> crate::Result<()> {
+        Self::validate_groups(groups)?;
+        if !groups.iter().all(Self::is_exact) {
+            return Err(crate::Error::BadRequest(
+                "Trusted read scopes require exact tag resolution".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_group(&self, depth: usize, budget: &mut usize) -> crate::Result<()> {
+        if depth > 32 || *budget == 0 {
+            return Err(crate::Error::BadRequest("Tag filter is too complex".into()));
+        }
+        *budget -= 1;
+        match self {
+            Self::Leaf { .. } => Ok(()),
+            Self::Not { not } => not.validate_group(depth + 1, budget),
+            Self::And { and: children } | Self::Or { or: children } => children
+                .iter()
+                .try_for_each(|child| child.validate_group(depth + 1, budget)),
+        }
+    }
+
     /// Whether every leaf uses exact tag resolution.
     #[must_use]
     pub fn is_exact(&self) -> bool {

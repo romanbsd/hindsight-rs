@@ -41,11 +41,19 @@ pub struct Fixture {
     state: Arc<hs_api::AppState>,
 }
 
+#[allow(dead_code)] // Some integration binaries supply their own extension fixture.
 pub async fn fixture() -> Fixture {
     fixture_with(|_| {}).await
 }
 
 pub async fn fixture_with(configure: impl FnOnce(&mut HindsightConfig)) -> Fixture {
+    fixture_with_extensions(configure, hs_engine::ext::ExtensionSet::default()).await
+}
+
+pub async fn fixture_with_extensions(
+    configure: impl FnOnce(&mut HindsightConfig),
+    extensions: hs_engine::ext::ExtensionSet,
+) -> Fixture {
     let mut config: HindsightConfig =
         serde_json::from_value(json!({"llm":{"provider":"none"},"reranker_provider":"none"}))
             .unwrap();
@@ -60,8 +68,15 @@ pub async fn fixture_with(configure: impl FnOnce(&mut HindsightConfig)) -> Fixtu
     store.migrate(&schema).await.unwrap();
     store.ensure_embedding_dimension(&schema, 3).await.unwrap();
     let engine = Arc::new(
-        MemoryEngine::new(store.clone(), config.clone(), Arc::new(EmbeddingFixture)).unwrap(),
+        MemoryEngine::with_extensions(
+            store.clone(),
+            config.clone(),
+            Arc::new(EmbeddingFixture),
+            extensions,
+        )
+        .unwrap(),
     );
+    engine.initialize_tenants().await.unwrap();
     let state = hs_api::AppState::new(
         store.clone(),
         engine.clone(),

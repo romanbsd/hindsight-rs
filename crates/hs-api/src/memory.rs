@@ -84,36 +84,25 @@ async fn retain(
         operation_id: operation,
     };
     if body.asynchronous {
-        let operation_id = if items_count == 0 {
+        let (operation_id, accepted) = if items_count == 0 {
             if operation.is_some() {
                 return Err(Error::BadRequest(
                     "operation_id requires at least one retain item".into(),
                 )
                 .into());
             }
-            None
+            (None, Some(0))
         } else {
-            Some(
-                s.engine
-                    .submit_batch_retain(&path.bank, body.items, opts, &path.ctx)
-                    .await?,
-            )
+            let (id, count) = s
+                .engine
+                .submit_batch_retain_receipt(&path.bank, body.items, opts, &path.ctx)
+                .await?;
+            (Some(id), count)
         };
-        let mut result_count = u64::try_from(items_count)
-            .map_err(|_| Error::BadRequest("Too many retain items".into()))?;
-        if let Some(id) = operation_id
-            && let Some(accepted) = s
-                .store
-                .get_operation(&s.schema()?, &path.bank, id)
-                .await?
-                .and_then(|row| {
-                    row.result_metadata
-                        .get("items_count")
-                        .and_then(Value::as_u64)
-                })
-        {
-            result_count = accepted;
-        }
+        let result_count = accepted.unwrap_or(
+            u64::try_from(items_count)
+                .map_err(|_| Error::BadRequest("Too many retain items".into()))?,
+        );
         Ok(Json(
             json!({"success":true,"bank_id":path.bank,"items_count":result_count,"async":true,"operation_id":operation_id,"operation_ids":null,"usage":null}),
         ))
@@ -182,7 +171,7 @@ pub(crate) async fn clear(
     let fact = fact_type(q.fact_type.as_deref())?;
     let deleted = s
         .store
-        .clear_bank_memories(&s.schema()?, &path.bank, fact)
+        .clear_bank_memories(&s.schema(&path.ctx)?, &path.bank, fact)
         .await?;
     let scope = q
         .fact_type
@@ -292,7 +281,7 @@ pub(crate) async fn list_memories(
             Uuid::parse_str(value).map_err(|_| Error::BadRequest("Invalid entity_id".into()))
         })
         .transpose()?;
-    let tags = q.tags.filter()?;
+    let tags = path.scoped(q.tags.filter()?);
     let time_axis = if q.time_field.is_some() || q.start_date.is_some() || q.end_date.is_some() {
         Some(
             q.time_field
@@ -327,7 +316,7 @@ pub(crate) async fn list_memories(
     };
     let page = s
         .store
-        .browse_memories(&s.schema()?, &path.bank, &filter, offset, limit)
+        .browse_memories(&s.schema(&path.ctx)?, &path.bank, &filter, offset, limit)
         .await?;
     Ok(page_payload(page, offset, limit))
 }
@@ -341,7 +330,7 @@ async fn lookup(s: &AppState, path: &BankPath, ids: &[Uuid]) -> ApiResult<BTreeM
     path.require_bank()?;
     let mut read = s
         .store
-        .lookup_memories(&s.schema()?, &path.bank, ids)
+        .lookup_memories_scoped(&s.schema(&path.ctx)?, &path.bank, ids, &path.scope())
         .await?;
     for source in read.sources.values_mut() {
         iso_fields(source, &["occurred_start", "mentioned_at"]);
@@ -400,7 +389,7 @@ async fn history(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     path.require_bank()?;
     let read = s
         .store
-        .observation_history_details(&s.schema()?, &path.bank, id)
+        .observation_history_details_scoped(&s.schema(&path.ctx)?, &path.bank, id, &path.scope())
         .await?
         .ok_or_else(|| missing("Memory unit not found"))?;
     let mut entries = read.entries;
@@ -477,7 +466,7 @@ async fn graph(
     let (page, edges) = s
         .store
         .browse_memory_graph(
-            &s.schema()?,
+            &s.schema(&path.ctx)?,
             &path.bank,
             &MemoryBrowse {
                 graph: true,
@@ -485,11 +474,11 @@ async fn graph(
                 q: q.q,
                 document_id: q.document_id,
                 chunk_id: q.chunk_id,
-                tags: TagFilter {
+                tags: path.scoped(TagFilter {
                     tags: q.tags,
                     mode: q.tags_match,
                     ..Default::default()
-                },
+                }),
                 ..Default::default()
             },
             limit,
@@ -516,7 +505,7 @@ async fn entities(
     let page = s
         .store
         .browse_entities(
-            &s.schema()?,
+            &s.schema(&path.ctx)?,
             &path.bank,
             &q.tags.resolved(&s, &path).await?,
             None,
@@ -536,7 +525,7 @@ async fn entity(
     let page = s
         .store
         .browse_entities(
-            &s.schema()?,
+            &s.schema(&path.ctx)?,
             &path.bank,
             &q.resolved(&s, &path).await?,
             Some(id),
@@ -599,7 +588,7 @@ async fn entity_graph(
     let rows = s
         .store
         .browse_entity_graph(
-            &s.schema()?,
+            &s.schema(&path.ctx)?,
             &path.bank,
             &q.tags.resolved(&s, &path).await?,
             q.min_count,
@@ -654,13 +643,14 @@ pub(crate) async fn tags(
     };
     let page = s
         .store
-        .browse_tags(
-            &s.schema()?,
+        .browse_tags_scoped(
+            &s.schema(&path.ctx)?,
             &path.bank,
             mental_models,
             q.q.as_deref(),
             offset,
             limit,
+            &path.scope(),
         )
         .await?;
     Ok(page_payload(page, offset, limit))

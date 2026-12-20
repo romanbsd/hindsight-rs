@@ -1,12 +1,14 @@
 //! Retain source items, extract facts and commit them to the bank.
 
 mod chunk;
+mod defense;
 mod dry_run;
 mod entities;
 mod extract;
 mod normalize;
 mod plan;
 mod types;
+mod validation;
 
 use std::{
     borrow::Cow,
@@ -100,7 +102,51 @@ impl MemoryEngine {
         opts: RetainOptions,
         ctx: &RequestContext,
     ) -> Result<RetainOutcome> {
-        self.retain(bank, items, &opts, ctx, None).await
+        self.retain_batch_with_config(bank, items, opts, ctx, None)
+            .await
+    }
+
+    /// Retain with a configuration already resolved for this authorized bank.
+    /// Custom tenant providers still resolve against the updated context.
+    /// # Errors
+    /// Returns input, provider, cancellation or storage errors.
+    pub async fn retain_batch_with_config(
+        &self,
+        bank: &str,
+        items: Vec<RetainItem>,
+        opts: RetainOptions,
+        ctx: &RequestContext,
+        config: Option<&Arc<HindsightConfig>>,
+    ) -> Result<RetainOutcome> {
+        let mut ctx = self.context(ctx);
+        let items = self
+            .validate_retain_input(bank, items, &opts, &mut ctx)
+            .await?;
+        let result = self.retain(bank, items, &opts, &ctx, None, config).await;
+        if let (Some(validator), Ok(response)) = (self.validator(), &result)
+            && !ctx.sub_operation
+        {
+            self.post(|| {
+                let validator = validator.clone();
+                let ctx = ctx.clone();
+                let bank = bank.to_owned();
+                let response = response.clone();
+                async move {
+                    validator
+                        .on_retain_complete(
+                            crate::ext::BankAccess {
+                                bank: &bank,
+                                operation: "retain",
+                                ctx: &ctx,
+                            },
+                            &response,
+                        )
+                        .await
+                }
+            })
+            .await;
+        }
+        result
     }
 
     /// Enqueue an explicit re-extraction of the document in its FIFO sequence.
@@ -124,6 +170,10 @@ impl MemoryEngine {
             .get_document(&schema, bank, id)
             .await?
             .ok_or_else(|| Error::NotFound("Document not found".into()))?;
+        if !hs_store::tags::TagFilter::matches_groups(&ctx.tag_scope, Some(&doc.tags)) {
+            return Err(Error::NotFound("Document not found".into()));
+        }
+        crate::ext::check_write_tags(ctx, &doc.tags)?;
         if doc.original_text.as_ref().is_none_or(String::is_empty) {
             return Err(Error::NotFound(
                 "Document source text is unavailable".into(),
@@ -138,8 +188,7 @@ impl MemoryEngine {
                     id: operation,
                     operation_type: "retain".into(),
                     serialization_key: Some(id.into()),
-                    payload: json!({"type":"batch_retain","bank_id":bank,"operation_id":operation,
-                "reprocess_document":id,"_tenant_id":ctx.tenant_id,"_api_key_id":ctx.api_key_id}),
+                    payload: hs_core::QueuedAuthorization::attach(ctx, json!({"type":"batch_retain","bank_id":bank,"operation_id":operation,"reprocess_document":id}))?,
                 },
             )
             .await?;
@@ -203,6 +252,7 @@ impl MemoryEngine {
             },
             ctx,
             Some(doc.updated_at),
+            None,
         )
         .await
     }
@@ -214,6 +264,7 @@ impl MemoryEngine {
         opts: &RetainOptions,
         ctx: &RequestContext,
         reprocess: Option<Timestamp>,
+        config: Option<&Arc<HindsightConfig>>,
     ) -> Result<RetainOutcome> {
         ctx.check_cancelled()?;
         validate_bank(bank)?;
@@ -244,7 +295,10 @@ impl MemoryEngine {
         {
             return Ok(result);
         }
-        let bank_config = self.resolver.resolve(bank, &scoped).await?;
+        let bank_config = self.retain_config(bank, &scoped, config).await?;
+        let groups = self
+            .screen_retain_groups(groups, &request, &bank_config)
+            .await?;
         let document_tags = opts
             .document_tags
             .iter()
@@ -260,6 +314,7 @@ impl MemoryEngine {
             &document_tags,
             operation.is_some(),
         )?;
+        Self::validate_prepared_tags(&prepared, &scoped)?;
         let bank_identity = if let Some(identity) = existing_bank {
             identity
         } else {
@@ -460,6 +515,7 @@ impl MemoryEngine {
                 &self.cpu_slots,
             )
             .await?;
+            Self::validate_prior_tags(&plan, scope.ctx)?;
             let version = plan.prior.as_ref().map(DocumentVersion::from);
             if let Some(expected) = scope.input.reprocess
                 && plan.prior.as_ref().map(|doc| doc.updated_at) != Some(expected)
@@ -608,7 +664,7 @@ impl MemoryEngine {
             let mut embed_texts = Vec::new();
             for ExtractedChunk {
                 chunk,
-                facts,
+                mut facts,
                 usage,
                 mut reservation,
             } in facts
@@ -621,16 +677,19 @@ impl MemoryEngine {
                         .tokens
                         .saturating_add(u64::try_from(tokens).unwrap_or(u64::MAX));
                 }
+                for fact in &mut facts {
+                    reservation.release(fact.owned_bytes());
+                    fact.with_caller_entities(item);
+                }
+                self.review_facts(&mut facts, item, scope).await?;
                 let offset = prepared.facts.len();
                 for mut fact in facts {
                     if charged_items.insert(chunk.item) {
                         budget.charge(item.shared_storage_bytes)?;
                     }
-                    reservation.release(fact.owned_bytes());
                     for (target, _) in &mut fact.causal {
                         *target += offset;
                     }
-                    fact.with_caller_entities(item);
                     let base = chunk.date();
                     let offset = temporal_offset(position.saturating_add(prepared.facts.len()));
                     let dates = FactDates {
@@ -778,6 +837,12 @@ impl MemoryEngine {
             .store
             .with_bank_commit(schema, bank, async |tx| {
                 scope.ctx.check_cancelled()?;
+                if plan.prior.is_some()
+                    && !PgStore::document_write_visible_in(tx, schema, bank, input.id, scope.ctx)
+                        .await?
+                {
+                    return Err(Error::NotFound("Document not found".into()));
+                }
                 let version = persist_document(tx, scope, plan, &window).await?;
                 let reclassified = persist_chunks(tx, scope, plan, &window).await?;
                 let entity_ids = entities.apply(&self.store, tx, schema, bank).await?;
@@ -933,7 +998,25 @@ impl MemoryEngine {
         opts: RetainOptions,
         ctx: &RequestContext,
     ) -> Result<Vec<OperationId>> {
-        let work = self.prepare_async_retain(bank, items, opts, ctx).await?;
+        self.submit_async_retain_with_config(bank, items, opts, ctx, None)
+            .await
+    }
+
+    /// Queue retain using the effective configuration already resolved for this bank.
+    /// Custom tenant providers still resolve against the current caller context.
+    /// # Errors
+    /// Returns validation, cancellation or database errors.
+    pub async fn submit_async_retain_with_config(
+        &self,
+        bank: &str,
+        items: Vec<RetainItem>,
+        opts: RetainOptions,
+        ctx: &RequestContext,
+        config: Option<&Arc<HindsightConfig>>,
+    ) -> Result<Vec<OperationId>> {
+        let work = self
+            .prepare_async_retain(bank, items, opts, ctx, config)
+            .await?;
         if work.is_empty() {
             return Ok(Vec::new());
         }
@@ -950,6 +1033,22 @@ impl MemoryEngine {
             .await
     }
 
+    async fn retain_config(
+        &self,
+        bank: &str,
+        ctx: &RequestContext,
+        config: Option<&Arc<HindsightConfig>>,
+    ) -> Result<Arc<HindsightConfig>> {
+        if let Some(config) = config
+            && self.resolver.can_reuse_effective_config()
+        {
+            ctx.check_cancelled()?;
+            Ok(Arc::clone(config))
+        } else {
+            self.resolver.resolve(bank, ctx).await
+        }
+    }
+
     /// Queue a batch parent and serialized document operations together.
     /// # Errors
     /// Returns validation, cancellation and database errors.
@@ -960,8 +1059,25 @@ impl MemoryEngine {
         opts: RetainOptions,
         ctx: &RequestContext,
     ) -> Result<OperationId> {
+        self.submit_batch_retain_receipt(bank, items, opts, ctx)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// Submit a batch and return the stored accepted count, including on replay.
+    /// # Errors
+    /// Returns validation, cancellation and database errors.
+    pub async fn submit_batch_retain_receipt(
+        &self,
+        bank: &str,
+        items: Vec<RetainItem>,
+        opts: RetainOptions,
+        ctx: &RequestContext,
+    ) -> Result<(OperationId, Option<u64>)> {
         let parent = opts.operation_id.unwrap_or_else(Uuid::new_v4);
-        let work = self.prepare_async_retain(bank, items, opts, ctx).await?;
+        let work = self
+            .prepare_async_retain(bank, items, opts, ctx, None)
+            .await?;
         if work.is_empty() {
             return Err(Error::BadRequest(
                 "Batch retain requires at least one document".into(),
@@ -969,16 +1085,17 @@ impl MemoryEngine {
         }
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
-        self.store
+        let count = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 scoped.check_cancelled()?;
                 self.store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
-                PgStore::insert_batch_retain_in(tx, &schema, bank, parent, &work).await
+                PgStore::insert_batch_retain_receipt_in(tx, &schema, bank, parent, &work).await
             })
             .await?;
-        Ok(parent)
+        Ok((parent, count))
     }
 
     async fn prepare_async_retain(
@@ -987,17 +1104,32 @@ impl MemoryEngine {
         items: Vec<RetainItem>,
         mut opts: RetainOptions,
         ctx: &RequestContext,
+        config: Option<&Arc<HindsightConfig>>,
     ) -> Result<Vec<NewOperation>> {
         ctx.check_cancelled()?;
         validate_bank(bank)?;
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let scoped = self.context(ctx);
-        self.schema(&scoped)?;
-        let config = self.resolver.resolve(bank, &scoped).await?;
+        let mut scoped = self.context(ctx);
+        let items = self
+            .validate_retain_input(bank, items, &opts, &mut scoped)
+            .await?;
+        let schema = self.schema(&scoped)?;
+        let config = self.retain_config(bank, &scoped, config).await?;
         positive(config.retain_batch_tokens, "RETAIN_BATCH_TOKENS")?;
-        let groups = group_items(items)?;
+        let groups = self
+            .screen_retain_groups(
+                group_items(items)?,
+                &RetainRequestScope {
+                    schema: &schema,
+                    bank,
+                    operation: opts.operation_id,
+                    ctx: &scoped,
+                },
+                &config,
+            )
+            .await?;
         if let Some(tags) = &mut opts.document_tags {
             for tag in tags {
                 *tag = clean(std::mem::take(tag));
@@ -1005,16 +1137,32 @@ impl MemoryEngine {
         }
         let now = Timestamp::now();
         let mut configs = HashMap::new();
+        let mut checked_labels = HashSet::new();
         let mut work = Vec::with_capacity(groups.len());
         for (id, items) in groups {
             let mut batch = Vec::with_capacity(items.len());
             for (_, item) in items {
-                let mut item = validate_item(item, &config, now, &mut configs)?.input;
+                let validated = validate_item(item, &config, now, &mut configs)?;
+                if scoped.has_write_scope() && checked_labels.insert(validated.strategy.clone()) {
+                    Self::validate_item_config(&validated.config, &scoped)?;
+                }
+                let mut item = validated.input;
+                if scoped.has_tag_scope() {
+                    let tags = types::effective_tags(
+                        &item,
+                        opts.document_tags.as_deref().unwrap_or_default(),
+                    );
+                    Self::validate_effective_tags(
+                        &scoped,
+                        &tags,
+                        types::effective_scopes(&item, &validated.config),
+                    )?;
+                }
                 item.document_id = Some(id.clone());
                 batch.push(item);
             }
             // D-069: keep each document intact. The worker partitions extraction internally.
-            work.push(queued(bank, &id, &batch, &opts, &scoped));
+            work.push(queued(bank, &id, &batch, &opts, &scoped)?);
         }
         Ok(work)
     }
@@ -1040,11 +1188,16 @@ impl MemoryEngine {
             .task_payload
             .as_ref()
             .ok_or_else(|| Error::BadRequest("Retain task has no payload".into()))?;
+        let ctx = hs_core::QueuedAuthorization::worker_context(
+            Some(payload),
+            ctx,
+            operation.operation_id,
+            true,
+        )?;
         if let Some(document) = payload
             .get("reprocess_document")
             .and_then(serde_json::Value::as_str)
         {
-            let ctx = ctx.derive(|ctx| ctx.operation_id = Some(operation.operation_id));
             return self.reprocess_document(bank, document, &ctx).await;
         }
         let task = QueuedTask::deserialize(payload).map_err(anyhow::Error::from)?;
@@ -1060,7 +1213,7 @@ impl MemoryEngine {
                 document_tags: task.document_tags,
                 operation_id: Some(operation.operation_id),
             },
-            ctx,
+            &ctx,
         )
         .await
     }
@@ -1204,6 +1357,11 @@ fn prepared_fact_bytes(
     size_of::<PreparedFact>()
         .saturating_sub(size_of::<Fact>())
         .saturating_add(fact.owned_bytes())
+        .saturating_add(
+            fact.reviewed_tags
+                .as_ref()
+                .map_or(0, |tags| tags.iter().map(String::capacity).sum()),
+        )
         .saturating_add(fact.text.len())
         .saturating_add(augmented.len())
         .saturating_add(entity_bytes.saturating_mul(2))
@@ -1228,14 +1386,7 @@ struct PreparedFact {
 impl PreparedFact {
     fn row<'a>(&'a self, input: &'a DocumentInput<'_>, plan: &'a Plan) -> FactWrite<'a> {
         let item = &input.items[self.item];
-        let mut tags = Cow::Borrowed(item.tags.as_slice());
-        for label in item.profile.labels.tags(&self.fact) {
-            tags.to_mut().push(label);
-        }
-        if let Cow::Owned(tags) = &mut tags {
-            tags.sort_unstable();
-            tags.dedup();
-        }
+        let tags = validation::fact_tags(item, &self.fact);
         let fact = &self.fact;
         let text_signals = (!fact.entities.is_empty()).then(|| {
             Cow::Owned(
@@ -1803,7 +1954,17 @@ fn item_zone(config: &HindsightConfig, timestamp: &TimestampArg) -> Result<TimeZ
 }
 
 fn sanitize_item(mut item: RetainItem) -> Result<RetainItem> {
-    item.content = Content::Text(item.content.into_text()?);
+    normalize_content(&mut item.content)?;
+    Ok(sanitize_item_fields(item))
+}
+
+fn normalize_content(content: &mut Content) -> Result<()> {
+    let text = std::mem::replace(content, Content::Text(String::new())).into_text()?;
+    *content = Content::Text(text);
+    Ok(())
+}
+
+fn sanitize_item_fields(mut item: RetainItem) -> RetainItem {
     item.context = item.context.map(clean);
     item.strategy = item.strategy.map(clean);
     if let TimestampArg::At(value) = &mut item.timestamp {
@@ -1830,7 +1991,7 @@ fn sanitize_item(mut item: RetainItem) -> Result<RetainItem> {
             entity.text = clean(std::mem::take(&mut entity.text));
         }
     }
-    Ok(item)
+    item
 }
 
 struct RetainProfile {
@@ -1894,7 +2055,7 @@ fn validate_item(
     now: Timestamp,
     configs: &mut HashMap<Option<String>, Arc<HindsightConfig>>,
 ) -> Result<ValidatedItem> {
-    let input = sanitize_item(input)?;
+    let input = sanitize_item_fields(input);
     let strategy = input
         .strategy
         .as_deref()
@@ -2028,16 +2189,18 @@ fn queued(
     items: &[RetainItem],
     opts: &RetainOptions,
     ctx: &RequestContext,
-) -> NewOperation {
+) -> Result<NewOperation> {
     let id = Uuid::new_v4();
     let contents: Vec<_> = items.iter().map(QueuedItemRef).collect();
-    NewOperation {
+    Ok(NewOperation {
         id,
         operation_type: "retain".into(),
         serialization_key: Some(doc.into()),
-        payload: json!({"type":"batch_retain","bank_id":bank,"operation_id":id,"contents":contents,"document_tags":opts.document_tags,
-            "_tenant_id":ctx.tenant_id,"_api_key_id":ctx.api_key_id}),
-    }
+        payload: hs_core::QueuedAuthorization::attach(
+            ctx,
+            json!({"type":"batch_retain","bank_id":bank,"operation_id":id,"contents":contents,"document_tags":opts.document_tags}),
+        )?,
+    })
 }
 
 fn validate_append_ids(items: &[RetainItem]) -> Result<()> {

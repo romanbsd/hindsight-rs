@@ -504,18 +504,21 @@ async fn source_summaries(
     s: &Schema<'_>,
     bank: &str,
     ids: &[Uuid],
+    scope: &TagFilter,
 ) -> Result<SourceSummaries> {
     let mut sources = BTreeMap::new();
     let table = s.qualify("memory_units");
-    let sql = format!(
-        "SELECT id,jsonb_build_object('id',id,'text',text,'type',fact_type,
-        'context',coalesce(context,''),'occurred_start',occurred_start,'mentioned_at',mentioned_at)
-        FROM {table} WHERE bank_id=$1 AND id=ANY($2)"
-    );
     for chunk in ids.chunks(1000) {
-        let rows: Vec<(Uuid, Value)> = sqlx::query_as(&sql)
-            .bind(bank)
-            .bind(chunk)
+        let mut sql = QueryBuilder::new(format!(
+            "SELECT id,jsonb_build_object('id',id,'text',text,'type',fact_type,'context',coalesce(context,''),'occurred_start',occurred_start,'mentioned_at',mentioned_at) FROM {table} WHERE bank_id="
+        ));
+        sql.push_bind(bank)
+            .push(" AND id=ANY(")
+            .push_bind(chunk)
+            .push(")");
+        scope.push_sql(&mut sql, "tags")?;
+        let rows: Vec<(Uuid, Value)> = sql
+            .build_query_as()
             .fetch_all(&mut *conn)
             .await
             .map_err(db)?;
@@ -618,6 +621,20 @@ impl PgStore {
         bank: &str,
         ids: &[Uuid],
     ) -> Result<MemoryDetailRead> {
+        self.lookup_memories_scoped(s, bank, ids, &TagFilter::default())
+            .await
+    }
+
+    /// Read only visible active or archived memories and their visible source summaries.
+    /// # Errors
+    /// Propagates invalid filters and database failures.
+    pub async fn lookup_memories_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[Uuid],
+        scope: &TagFilter,
+    ) -> Result<MemoryDetailRead> {
         if ids.is_empty() {
             return Ok(MemoryDetailRead {
                 items: Vec::new(),
@@ -628,20 +645,47 @@ impl PgStore {
         let archived = s.qualify("invalidated_memory_units");
         let current = memory_projection(s, false);
         let invalid = memory_projection(s, true);
-        let rows: Vec<(bool,Uuid,Vec<Uuid>,Value)> = sqlx::query_as(&format!(
-            "WITH live AS MATERIALIZED (
-                SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]) AS sources,{current} AS value
-                FROM {units} m WHERE m.bank_id=$1 AND m.id=ANY($2)
-            ), missing AS (SELECT unnest($2::uuid[]) AS id EXCEPT SELECT id FROM live),
-            found AS MATERIALIZED (
-                SELECT * FROM live UNION ALL SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]),{invalid}
-                FROM missing JOIN {archived} m ON m.id=missing.id AND m.bank_id=$1
-            ), source_ids AS (SELECT DISTINCT unnest(sources) AS id FROM found)
-            SELECT false,id,sources,value FROM found UNION ALL
-            SELECT true,m.id,ARRAY[]::uuid[],jsonb_build_object('id',m.id,'text',m.text,'type',m.fact_type,
-                'context',coalesce(m.context,''),'occurred_start',m.occurred_start,'mentioned_at',m.mentioned_at)
-            FROM source_ids JOIN {units} m ON m.id=source_ids.id AND m.bank_id=$1"))
-            .bind(bank).bind(ids).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        let mut query = QueryBuilder::new(format!(
+            "WITH live AS MATERIALIZED (SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]) AS sources,{current} AS value FROM {units} m WHERE m.bank_id="
+        ));
+        query
+            .push_bind(bank)
+            .push(" AND m.id=ANY(")
+            .push_bind(ids)
+            .push(")");
+        scope.push_sql(&mut query, "m.tags")?;
+        query
+            .push("), missing AS (SELECT unnest(")
+            .push_bind(ids)
+            .push("::uuid[]) AS id EXCEPT SELECT id FROM ");
+        if scope.is_active() {
+            // A hidden current memory still takes precedence over its archived
+            // version. Only genuinely absent IDs can fall back to the archive.
+            query
+                .push(&units)
+                .push(" WHERE bank_id=")
+                .push_bind(bank)
+                .push(" AND id=ANY(")
+                .push_bind(ids)
+                .push(")");
+        } else {
+            query.push("live");
+        }
+        query.push("), found AS MATERIALIZED (SELECT * FROM live UNION ALL SELECT m.id,coalesce(m.source_memory_ids,ARRAY[]::uuid[]),");
+        query
+            .push(invalid)
+            .push(format!(
+                " FROM missing JOIN {archived} m ON m.id=missing.id AND m.bank_id="
+            ))
+            .push_bind(bank);
+        scope.push_sql(&mut query, "m.tags")?;
+        query.push(format!("), source_ids AS (SELECT DISTINCT unnest(sources) AS id FROM found) SELECT false,id,sources,value FROM found UNION ALL SELECT true,m.id,ARRAY[]::uuid[],jsonb_build_object('id',m.id,'text',m.text,'type',m.fact_type,'context',coalesce(m.context,''),'occurred_start',m.occurred_start,'mentioned_at',m.mentioned_at) FROM source_ids JOIN {units} m ON m.id=source_ids.id AND m.bank_id=")).push_bind(bank);
+        scope.push_sql(&mut query, "m.tags")?;
+        let rows: Vec<(bool, Uuid, Vec<Uuid>, Value)> = query
+            .build_query_as()
+            .fetch_all(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
         let mut items = Vec::with_capacity(ids.len());
         let mut sources = BTreeMap::new();
         for (is_source, id, source_ids, value) in rows {
@@ -649,6 +693,12 @@ impl PgStore {
                 sources.insert(id, value);
             } else {
                 items.push((id, source_ids, value));
+            }
+        }
+        if scope.is_active() {
+            for (_, ids, value) in &mut items {
+                ids.retain(|id| sources.contains_key(id));
+                value["source_memory_ids"] = serde_json::json!(ids);
             }
         }
         Ok(MemoryDetailRead { items, sources })
@@ -663,6 +713,20 @@ impl PgStore {
         bank: &str,
         id: Uuid,
     ) -> Result<Option<ObservationHistoryRead>> {
+        self.observation_history_details_scoped(s, bank, id, &TagFilter::default())
+            .await
+    }
+
+    /// Read visible observation history and source summaries in a single snapshot.
+    /// # Errors
+    /// Propagates scope or database errors.
+    pub async fn observation_history_details_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: Uuid,
+        scope: &TagFilter,
+    ) -> Result<Option<ObservationHistoryRead>> {
         let units = s.qualify("memory_units");
         let archived = s.qualify("invalidated_memory_units");
         let history = s.qualify("observation_history");
@@ -671,15 +735,18 @@ impl PgStore {
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(db)?;
-        let row: Option<(String,Vec<Uuid>)> = sqlx::query_as(&format!(
-            "WITH live AS MATERIALIZED (SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]) AS sources FROM {units} WHERE bank_id=$1 AND id=$2)
-             SELECT * FROM live UNION ALL SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]) FROM {archived}
+        let row: Option<(String,Vec<Uuid>,Option<Vec<String>>)> = sqlx::query_as(&format!(
+            "WITH live AS MATERIALIZED (SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]) AS sources,tags FROM {units} WHERE bank_id=$1 AND id=$2)
+             SELECT * FROM live UNION ALL SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]),tags FROM {archived}
              WHERE bank_id=$1 AND id=$2 AND NOT EXISTS(SELECT 1 FROM live)"))
             .bind(bank).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
-        let Some((kind, current_sources)) = row else {
+        let Some((kind, mut current_sources, tags)) = row else {
             return Ok(None);
         };
-        let entries: Vec<Value> = if kind == "observation" {
+        if !scope.matches(tags.as_deref()) {
+            return Ok(None);
+        }
+        let mut entries: Vec<Value> = if kind == "observation" {
             sqlx::query_scalar(&format!(
                 "SELECT content || jsonb_build_object('changed_at',changed_at) FROM {history}
                 WHERE bank_id=$1 AND observation_id=$2 ORDER BY changed_at DESC,id DESC"
@@ -704,8 +771,28 @@ impl PgStore {
                     .filter_map(|id| Uuid::parse_str(id).ok()),
             );
         }
-        let sources =
-            source_summaries(&mut tx, s, bank, &ids.into_iter().collect::<Vec<_>>()).await?;
+        let sources = source_summaries(
+            &mut tx,
+            s,
+            bank,
+            &ids.into_iter().collect::<Vec<_>>(),
+            scope,
+        )
+        .await?;
+        if scope.is_active() {
+            current_sources.retain(|id| sources.contains_key(id));
+            for entry in &mut entries {
+                for key in ["new_source_memory_ids", "previous_source_memory_ids"] {
+                    if let Some(ids) = entry.get_mut(key).and_then(Value::as_array_mut) {
+                        ids.retain(|id| {
+                            id.as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                                .is_some_and(|id| sources.contains_key(&id))
+                        });
+                    }
+                }
+            }
+        }
         tx.commit().await.map_err(db)?;
         Ok(Some(ObservationHistoryRead {
             current_sources,
@@ -795,16 +882,37 @@ impl PgStore {
         offset: i64,
         limit: i64,
     ) -> Result<Option<BrowsePage<ChunkListRow>>> {
+        self.browse_document_chunks_scoped(s, bank, id, offset, limit, &TagFilter::default())
+            .await
+    }
+
+    /// Browse chunks only if the containing document is visible in the same snapshot.
+    /// # Errors
+    /// Propagates invalid filters or storage errors.
+    pub async fn browse_document_chunks_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        offset: i64,
+        limit: i64,
+        scope: &TagFilter,
+    ) -> Result<Option<BrowsePage<ChunkListRow>>> {
         let (offset, limit) = pagination(offset, limit, 1000)?;
         let chunks = s.qualify("chunks");
         let docs = s.qualify("documents");
-        let rows=sqlx::query(&format!("WITH page AS (SELECT chunk_id,document_id,bank_id,chunk_index,chunk_text,created_at
-            FROM {chunks} WHERE bank_id=$1 AND document_id=$2 ORDER BY chunk_index LIMIT $3 OFFSET $4)
-            SELECT p.*,p.chunk_id IS NOT NULL AS present,c.total,c.document_exists
-            FROM (SELECT (SELECT count(*) FROM {chunks} WHERE bank_id=$1 AND document_id=$2) AS total,
-                EXISTS(SELECT 1 FROM {docs} WHERE bank_id=$1 AND id=$2) AS document_exists)c
-            LEFT JOIN page p ON true ORDER BY p.chunk_index"))
-            .bind(bank).bind(id).bind(limit).bind(offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        let mut query = QueryBuilder::new(format!(
+            "WITH visible AS MATERIALIZED (SELECT d.id,d.bank_id FROM {docs} d WHERE d.bank_id="
+        ));
+        query.push_bind(bank).push(" AND d.id=").push_bind(id);
+        scope.push_sql(&mut query, "d.tags")?;
+        query.push(format!("), all_chunks AS NOT MATERIALIZED (SELECT c.chunk_id,c.document_id,c.bank_id,c.chunk_index,c.chunk_text,c.created_at FROM {chunks} c JOIN visible d ON c.bank_id=d.bank_id AND c.document_id=d.id), page AS (SELECT * FROM all_chunks ORDER BY chunk_index LIMIT ")).push_bind(limit).push(" OFFSET ").push_bind(offset);
+        query.push(") SELECT p.*,p.chunk_id IS NOT NULL AS present,c.total,c.document_exists FROM (SELECT (SELECT count(*) FROM all_chunks) AS total,EXISTS(SELECT 1 FROM visible) AS document_exists)c LEFT JOIN page p ON true ORDER BY p.chunk_index");
+        let rows = query
+            .build()
+            .fetch_all(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
         let exists = rows
             .first()
             .map_or(Ok(false), |row| row.try_get("document_exists").map_err(db))?;
@@ -830,6 +938,27 @@ impl PgStore {
         row.as_ref().map(crate::documents::decode_chunk).transpose()
     }
 
+    /// Retrieve a chunk and its parent document tags in a single snapshot.
+    /// # Errors
+    /// Propagates storage and decoding failures.
+    pub async fn browse_chunk_with_tags(
+        &self,
+        s: &Schema<'_>,
+        id: &str,
+    ) -> Result<Option<(hs_core::types::Chunk, Vec<String>)>> {
+        let chunks = s.qualify("chunks");
+        let docs = s.qualify("documents");
+        let row = sqlx::query(&format!("SELECT c.*,coalesce(d.tags,ARRAY[]::varchar[]) AS document_tags FROM {chunks} c JOIN {docs} d ON d.bank_id=c.bank_id AND d.id=c.document_id WHERE c.chunk_id=$1")).bind(id).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
+        row.as_ref()
+            .map(|row| {
+                Ok((
+                    crate::documents::decode_chunk(row)?,
+                    row.try_get("document_tags").map_err(db)?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Paginated entity listing with tag visibility and exact count.
     /// # Errors
     /// Propagates invalid filter and PostgreSQL errors.
@@ -845,7 +974,7 @@ impl PgStore {
         let (offset, limit) = pagination(offset, limit, 5000)?;
         let entities = s.qualify("entities");
         let mut sql = QueryBuilder::new("WITH ");
-        if tag_filter_active(tags) {
+        if tags.is_active() {
             visible_mentions(&mut sql, s, bank, tags)?;
             sql.push(format!(", filtered AS (SELECT e.id,e.canonical_name,e.entity_kind,e.metadata,count(*) AS mention_count,min(vm.seen_at) AS first_seen,max(vm.seen_at) AS last_seen FROM {entities} e JOIN visible_mentions vm ON vm.entity_id=e.id WHERE e.bank_id="));
             sql.push_bind(bank);
@@ -883,6 +1012,32 @@ impl PgStore {
         offset: i64,
         limit: i64,
     ) -> Result<BrowsePage> {
+        self.browse_tags_scoped(
+            s,
+            bank,
+            mental_models,
+            q,
+            offset,
+            limit,
+            &TagFilter::default(),
+        )
+        .await
+    }
+
+    /// List tags from rows visible to the supplied scope.
+    /// # Errors
+    /// Propagates invalid filters, pagination or storage failures.
+    #[allow(clippy::too_many_arguments)] // Mirror the existing browse contract plus tag scope.
+    pub async fn browse_tags_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        mental_models: bool,
+        q: Option<&str>,
+        offset: i64,
+        limit: i64,
+        scope: &TagFilter,
+    ) -> Result<BrowsePage> {
         let (offset, limit) = pagination(offset, limit, 1000)?;
         let table = s.qualify(if mental_models {
             "mental_models"
@@ -893,6 +1048,7 @@ impl PgStore {
             "WITH counted AS (SELECT tag,count(*) AS count FROM {table},LATERAL (SELECT DISTINCT unnest(tags) AS tag) t WHERE bank_id="
         ));
         sql.push_bind(bank);
+        scope.push_sql(&mut sql, "tags")?;
         if let Some(pattern) = q.filter(|pattern| !pattern.is_empty()) {
             let pattern = pattern
                 .replace('\\', "\\\\")
@@ -930,7 +1086,7 @@ impl PgStore {
     ) -> Result<Vec<Value>> {
         let (_, limit) = pagination(0, limit, 5000)?;
         let entities = s.qualify("entities");
-        let scope = tag_filter_active(tags);
+        let scope = tags.is_active();
         let mut sql = QueryBuilder::new("");
         if scope {
             sql.push("WITH ");
@@ -971,12 +1127,6 @@ impl PgStore {
     }
 }
 
-fn tag_filter_active(tags: &TagFilter) -> bool {
-    !tags.tags.is_empty()
-        || !tags.groups.is_empty()
-        || tags.mode == hs_core::types::TagsMatch::Exact
-}
-
 fn visible_mentions<'a>(
     sql: &mut QueryBuilder<'a, Postgres>,
     s: &Schema<'_>,
@@ -999,3 +1149,7 @@ fn visible_mentions<'a>(
     ));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "http_reads_bench.rs"]
+mod pass1_bench;

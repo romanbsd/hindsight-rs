@@ -3293,3 +3293,56 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
     assert!(result.queues_drained);
     clean(&store, &s).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn scoped_detail_respects_hidden_live_precedence_and_visible_sources() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let bank_id = "scoped";
+    bank(&store, &schema, bank_id).await;
+    let [hidden, visible, archived, good, bad, unrelated] = std::array::from_fn(|_| Uuid::new_v4());
+    let units = schema.qualify("memory_units");
+    let archive = schema.qualify("invalidated_memory_units");
+    for (id, tag, sources) in [
+        (hidden, "hidden", vec![unrelated]),
+        (visible, "allowed", vec![good, bad]),
+        (good, "allowed", Vec::new()),
+        (bad, "hidden", Vec::new()),
+        (unrelated, "allowed", Vec::new()),
+    ] {
+        sqlx::query(&format!("INSERT INTO {units}(id,bank_id,text,tags,source_memory_ids) VALUES($1,$2,'live',ARRAY[$3]::varchar[],$4)"))
+            .bind(id).bind(bank_id).bind(tag).bind(&sources).execute(store.pool()).await.unwrap();
+    }
+    for id in [hidden, archived] {
+        sqlx::query(&format!(
+            "INSERT INTO {archive}(id,bank_id,text,tags) VALUES($1,$2,'archived',ARRAY['allowed'])"
+        ))
+        .bind(id)
+        .bind(bank_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let scope = TagFilter {
+        tags: vec!["allowed".into()],
+        mode: TagsMatch::AnyStrict,
+        groups: Vec::new(),
+    };
+    let read = store
+        .lookup_memories_scoped(&schema, bank_id, &[hidden, visible, archived], &scope)
+        .await
+        .unwrap();
+    assert_eq!(read.items.len(), 2);
+    assert!(!read.items.iter().any(|item| item.0 == hidden));
+    let (_, sources, body) = read.items.iter().find(|row| row.0 == visible).unwrap();
+    assert_eq!(sources, &[good]);
+    assert_eq!(body["source_memory_ids"], json!([good]));
+    assert_eq!(read.sources.keys().copied().collect::<Vec<_>>(), vec![good]);
+    let unrestricted = store
+        .lookup_memories(&schema, bank_id, &[hidden])
+        .await
+        .unwrap();
+    assert_eq!(unrestricted.items[0].2["text"], "live");
+    clean(&store, &schema).await;
+}

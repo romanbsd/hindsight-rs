@@ -480,7 +480,7 @@ async fn direct_retain_shares_http_admission() {
         ..Default::default()
     };
     for id in [ToolId::Retain, ToolId::SyncRetain] {
-        let bank = ResolvedBank::resolve(&state, "bench").await.unwrap();
+        let bank = ResolvedBank::resolve(&state, "bench", &ctx).await.unwrap();
         let config = state.resolver.resolve(&bank.bank, &ctx).await.unwrap();
         let result = Box::pin(server.dispatch(
             id,
@@ -539,7 +539,7 @@ async fn direct(
     id: ToolId,
     args: Value,
 ) -> Value {
-    let bank = ResolvedBank::resolve(state, "bench").await.unwrap();
+    let bank = ResolvedBank::resolve(state, "bench", ctx).await.unwrap();
     let config = state.resolver.resolve(&bank.bank, ctx).await.unwrap();
     Box::pin(server.dispatch(
         id,
@@ -566,7 +566,7 @@ async fn benchmark_mcp_endpoints_and_resolution() {
     type IdentityProfile = (String, Uuid, String, Option<String>, Value, Option<String>);
     for ttl in [0., 60.] {
         let state = fixture(ttl).await;
-        let schema = state.schema().unwrap();
+        let schema = hs_store::Schema::new(&state.config.database_schema).unwrap();
         let ctx = RequestContext {
             schema: Some(state.config.database_schema.clone()),
             ..Default::default()
@@ -801,9 +801,9 @@ async fn benchmark_mcp_endpoints_and_resolution() {
             let mut new = Vec::new();
             for _ in 0..50 {
                 let start = Instant::now();
-                let bank = ResolvedBank::resolve(&state, session).await.unwrap();
+                let bank = ResolvedBank::resolve(&state, session, &ctx).await.unwrap();
                 let config = state.resolver.resolve(&bank.bank, &ctx).await.unwrap();
-                let explicit = ResolvedBank::resolve(&state, target).await.unwrap();
+                let explicit = ResolvedBank::resolve(&state, target, &ctx).await.unwrap();
                 let config = if explicit.bank == bank.bank {
                     config
                 } else {
@@ -820,12 +820,12 @@ async fn benchmark_mcp_endpoints_and_resolution() {
                 black_box(config);
                 old.push(start.elapsed());
                 let start = Instant::now();
-                let bank = ResolvedBank::resolve(&state, session).await.unwrap();
+                let bank = ResolvedBank::resolve(&state, session, &ctx).await.unwrap();
                 let config = state.resolver.resolve(&bank.bank, &ctx).await.unwrap();
                 let config = if target == session || target == bank.bank {
                     config
                 } else {
-                    let explicit = ResolvedBank::resolve(&state, target).await.unwrap();
+                    let explicit = ResolvedBank::resolve(&state, target, &ctx).await.unwrap();
                     state.resolver.resolve(&explicit.bank, &ctx).await.unwrap()
                 };
                 black_box(config);
@@ -1161,3 +1161,49 @@ async fn benchmark_mcp_pass2_cpu() {
 
 #[path = "pass3_bench.rs"]
 mod third;
+
+#[tokio::test]
+#[ignore = "release benchmark, PostgreSQL 18"]
+async fn doc13_pass3_benchmark_retain_config_reuse() {
+    use hs_store::BankDefaults;
+    for ttl in [0., 60.] {
+        let state = fixture(ttl).await;
+        let ctx = RequestContext {
+            schema: Some(state.config.database_schema.clone()),
+            ..Default::default()
+        };
+        let schema = Schema::new(&state.config.database_schema).unwrap();
+        state
+            .store
+            .ensure_bank(&schema, "bench", &BankDefaults::default())
+            .await
+            .unwrap();
+        let mut samples = [vec![], vec![]];
+        for round in 0..7 {
+            for new in [round % 2 == 0, round % 2 != 0] {
+                let start = std::time::Instant::now();
+                for _ in 0..100 {
+                    let config = state.resolver.resolve("bench", &ctx).await.unwrap();
+                    let retained = if new && state.resolver.can_reuse_effective_config() {
+                        config.clone()
+                    } else {
+                        state.resolver.resolve("bench", &ctx).await.unwrap()
+                    };
+                    assert_eq!(
+                        std::hint::black_box(retained.retain_batch_tokens),
+                        config.retain_batch_tokens
+                    );
+                }
+                samples[usize::from(new)].push(start.elapsed());
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_unstable();
+        }
+        eprintln!(
+            "doc13 pass3 13 100 MCP config resolutions ttl={ttl}: {:?} -> {:?}",
+            samples[0][3], samples[1][3]
+        );
+        cleanup(&state).await;
+    }
+}

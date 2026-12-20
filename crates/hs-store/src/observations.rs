@@ -779,29 +779,57 @@ impl PgStore {
         limit: i64,
         offset: i64,
     ) -> Result<(i64, Vec<(Vec<String>, i64)>)> {
+        self.observation_scope_counts_scoped(
+            s,
+            bank,
+            limit,
+            offset,
+            &crate::tags::TagFilter::default(),
+        )
+        .await
+    }
+
+    /// Count visibility-scoped observation tag groups before pagination.
+    /// # Errors
+    /// Propagates storage and invalid filter errors.
+    pub async fn observation_scope_counts_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        limit: i64,
+        offset: i64,
+        scope: &crate::tags::TagFilter,
+    ) -> Result<(i64, Vec<(Vec<String>, i64)>)> {
         let mut tx = self.pool().begin().await.map_err(db)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         let units = s.qualify("memory_units");
-        let groups = format!(
-            "SELECT ARRAY(SELECT DISTINCT tag FROM unnest(m.tags) tag ORDER BY tag) AS scope,count(*) AS population FROM {units} m WHERE bank_id=$1 AND fact_type='observation' GROUP BY scope"
-        );
-        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM ({groups}) scopes"))
-            .bind(bank)
+        let groups = |query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>| {
+            query.push(format!("SELECT ARRAY(SELECT DISTINCT tag FROM unnest(m.tags) tag ORDER BY tag) AS scope,count(*) AS population FROM {units} m WHERE bank_id=")).push_bind(bank.to_owned()).push(" AND fact_type='observation'");
+        };
+        let mut total = sqlx::QueryBuilder::new("SELECT count(*) FROM (");
+        groups(&mut total);
+        scope.push_sql(&mut total, "m.tags")?;
+        total.push(" GROUP BY scope) scopes");
+        let total: i64 = total
+            .build_query_scalar()
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
-        let rows = sqlx::query_as(&format!(
-            "{groups} ORDER BY population DESC,scope LIMIT $2 OFFSET $3"
-        ))
-        .bind(bank)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
+        let mut rows = sqlx::QueryBuilder::new("");
+        groups(&mut rows);
+        scope.push_sql(&mut rows, "m.tags")?;
+        rows.push(" GROUP BY scope ORDER BY population DESC,scope LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = rows
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok((total, rows))
     }
@@ -837,7 +865,26 @@ impl PgStore {
         bank: &str,
         id: MemoryId,
     ) -> Result<u64> {
+        self.clear_source_observations_scoped(s, bank, id, &hs_core::RequestContext::default())
+            .await
+    }
+
+    /// Authorize the source memory and clear its derived observations atomically.
+    /// # Errors
+    /// Rejects an invisible or unwritable source, and propagates storage errors.
+    pub async fn clear_source_observations_scoped(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: MemoryId,
+        ctx: &hs_core::RequestContext,
+    ) -> Result<u64> {
         self.with_bank_commit(s,bank,async |tx|{
+            if ctx.has_tag_scope() {
+                let tags: Option<Vec<String>> = sqlx::query_scalar(&format!("SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",s.qualify("memory_units"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+                let tags = tags.filter(|tags|crate::tags::TagFilter::matches_groups(&ctx.tag_scope,Some(tags))).ok_or_else(|| Error::NotFound("Memory unit not found".into()))?;
+                hs_core::scopes::check_write_tags(ctx,&tags)?;
+            }
             let count: i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND fact_type='observation' AND $2=ANY(source_memory_ids)",s.qualify("memory_units")))
                 .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
             crate::retain::invalidate_retain_observations(tx,s,bank,&[id]).await?;

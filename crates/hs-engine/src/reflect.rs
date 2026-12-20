@@ -163,11 +163,41 @@ impl MemoryEngine {
     async fn reflect_with_inputs(
         &self,
         bank: &str,
-        request: ReflectRequest,
+        mut request: ReflectRequest,
         ctx: &RequestContext,
         inputs: ReflectInputs<'_>,
     ) -> Result<ReflectResponse> {
-        let ctx = self.context(ctx);
+        let mut ctx = self.context(ctx);
+        self.resolve_access(bank, "reflect", &mut ctx).await?;
+        if let Some(validator) = self.validator()
+            && !ctx.internal
+            && !ctx.sub_operation
+            && let Some(filter) = validator
+                .validate_reflect(
+                    crate::ext::BankAccess {
+                        bank,
+                        operation: "reflect",
+                        ctx: &ctx,
+                    },
+                    &request,
+                )
+                .await
+                .accepted()?
+        {
+            request.tags = Some(filter.tags);
+            request.tags_match = filter.mode;
+            request.tag_groups = Some(filter.groups);
+        }
+        if request.apply_all_directives && ctx.has_read_scope() {
+            request.apply_all_directives = false;
+        }
+        if inputs.tags.is_none() && ctx.has_read_scope() {
+            request
+                .tag_groups
+                .get_or_insert_with(Vec::new)
+                .extend(ctx.tag_scope.iter().cloned());
+        }
+
         ctx.check_cancelled()?;
         let timeout = Duration::from_secs(
             u64::try_from(positive(
@@ -176,12 +206,37 @@ impl MemoryEngine {
             )?)
             .map_err(anyhow::Error::from)?,
         );
-        tokio::select! {
+        let result = tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
             result = tokio::time::timeout(timeout, self.reflect_inner(bank, request, &ctx, inputs)) => {
                 result.map_err(|_| Error::Upstream("Reflect exceeded its wall-clock timeout".into()))?
             }
+        };
+        if let (Some(validator), Ok(response)) = (self.validator(), &result)
+            && !ctx.internal
+            && !ctx.sub_operation
+        {
+            self.post(|| {
+                let validator = validator.clone();
+                let ctx = ctx.clone();
+                let bank = bank.to_owned();
+                let response = response.clone();
+                async move {
+                    validator
+                        .on_reflect_complete(
+                            crate::ext::BankAccess {
+                                bank: &bank,
+                                operation: "reflect",
+                                ctx: &ctx,
+                            },
+                            &response,
+                        )
+                        .await
+                }
+            })
+            .await;
         }
+        result
     }
 
     #[allow(clippy::too_many_lines)] // Shared resolved inputs and the single Reflect execution flow.

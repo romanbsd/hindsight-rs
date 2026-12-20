@@ -247,10 +247,10 @@ impl Server {
         let engine = self.state.engine.clone();
         self.state.local_executor.execute(move || async move {
             let result: hs_core::Result<Value> = if asynchronous {
-                engine.submit_async_retain(&scope.bank.bank, vec![item], RetainOptions::default(), &scope.ctx).await
+                engine.submit_async_retain_with_config(&scope.bank.bank, vec![item], RetainOptions::default(), &scope.ctx, Some(&scope.config)).await
                     .map(|ids| json!({"status":"accepted","message":"Memory storage initiated","operation_id":ids.first()}))
             } else {
-                engine.retain_batch(&scope.bank.bank, vec![item], RetainOptions::default(), &scope.ctx).await
+                engine.retain_batch_with_config(&scope.bank.bank, vec![item], RetainOptions::default(), &scope.ctx, Some(&scope.config)).await
                     .map(|outcome| json!({"status":"completed","message":"Memory stored successfully","memory_ids":outcome.unit_ids.into_iter().flatten().collect::<Vec<_>>()}))
             };
             result.map_err(ApiError)
@@ -261,7 +261,7 @@ impl Server {
     pub(super) async fn dispatch(
         &self,
         id: ToolId,
-        scope: CallScope,
+        mut scope: CallScope,
         mut args: JsonObject,
         structured: bool,
     ) -> ApiResult<ToolOutput> {
@@ -282,7 +282,18 @@ impl Server {
             args.insert("q".into(), query);
         }
 
-        // Shared HTTP handlers receive their typed extractors directly. The
+        // Apply the operation policy before dispatching directly to shared HTTP handlers.
+        if id != ToolId::ListBanks && self.state.engine.validator().is_some() {
+            crate::extract::authorize_operation(
+                &self.state,
+                &scope.bank.bank,
+                contract::OperationPolicy::new(id.name(), true),
+                scope.bank.identity.is_none(),
+                &mut scope.ctx,
+                None,
+            )
+            .await?;
+        }
         // child token belongs to this operation, including a cancelled waiter.
         let _cancel = scope.ctx.cancel.clone().drop_guard();
         let limit = self.state.body_limit();
@@ -432,7 +443,7 @@ impl Server {
                         let profile = self
                             .state
                             .store
-                            .get_bank_profile(&self.state.schema()?, &scope.bank.bank)
+                            .get_bank_profile(&self.state.schema(&scope.ctx)?, &scope.bank.bank)
                             .await?
                             .ok_or_else(|| {
                                 Error::NotFound(format!("Bank '{}' not found", scope.bank.bank))

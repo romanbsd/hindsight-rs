@@ -68,7 +68,7 @@ async fn run() -> Result<()> {
     let config = Arc::new(HindsightConfig::from_env()?);
     hindsight::initialize_logging(&config)?;
     let runtime = hindsight::initialize_engine(config.clone()).await?;
-    let worker = Worker::new(runtime.engine)?;
+    let worker = Worker::new(runtime.engine.clone())?;
     let store = runtime.store;
     let port = u16::try_from(config.worker_http_port)
         .map_err(|_| Error::BadRequest("Invalid worker HTTP port".into()))?;
@@ -105,6 +105,7 @@ async fn run() -> Result<()> {
     if !server.is_finished() {
         let _ = server.await;
     }
+    runtime.engine.drain_extensions().await;
     store.pool().close().await;
     result
 }

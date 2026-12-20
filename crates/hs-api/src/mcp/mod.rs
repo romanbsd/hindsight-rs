@@ -41,7 +41,7 @@ pub(crate) struct ForwardedContext(pub RequestContext);
 #[derive(Clone)]
 struct AuthenticatedBank {
     bank: String,
-    api_key: Option<String>,
+    ctx: RequestContext,
 }
 
 struct Scope {
@@ -86,45 +86,50 @@ impl Server {
         }
     }
 
-    fn scope(&self, context: &mut McpContext<RoleServer>) -> Result<Scope, ErrorData> {
+    async fn scope(&self, context: &mut McpContext<RoleServer>) -> Result<Scope, ErrorData> {
         let cancel = context.ct.child_token();
         if let Some(parts) = context.extensions.get_mut::<Parts>()
             && let Some(auth) = parts.extensions.remove::<AuthenticatedBank>()
         {
-            let mut ctx = crate::http::context_with_key(
-                &self.state.config,
-                &parts.headers,
-                auth.api_key,
-                cancel,
-            );
-            ctx.transport = Transport::Mcp;
-            ctx.mcp_authenticated = true;
+            let mut ctx = auth.ctx;
+            ctx.cancel = cancel;
             return Ok(Scope {
                 bank: auth.bank,
                 ctx,
             });
         }
-        self.local_bank
+        let bank = self
+            .local_bank
             .as_ref()
-            .map(|bank| Scope {
-                bank: bank.clone(),
-                ctx: RequestContext {
-                    transport: Transport::Mcp,
-                    mcp_authenticated: true,
-                    schema: Some(self.state.config.database_schema.clone()),
-                    user_initiated: true,
-                    cancel,
-                    ..Default::default()
-                },
-            })
-            .ok_or_else(|| ErrorData::internal_error("MCP request scope missing", None))
+            .ok_or_else(|| ErrorData::internal_error("MCP request scope missing", None))?;
+        let ctx = RequestContext {
+            transport: Transport::Mcp,
+            api_key: self
+                .state
+                .config
+                .mcp_local_api_key
+                .as_deref()
+                .map(Arc::from),
+            user_initiated: true,
+            cancel,
+            ..Default::default()
+        };
+        let ctx = self
+            .state
+            .authenticate(ctx)
+            .await
+            .map_err(|error| Self::protocol_error(&error))?;
+        Ok(Scope {
+            bank: bank.clone(),
+            ctx,
+        })
     }
 
-    async fn resolve_bank(&self, bank: &str) -> ApiResult<ResolvedBank> {
+    async fn resolve_bank(&self, bank: &str, ctx: &RequestContext) -> ApiResult<ResolvedBank> {
         if bank.is_empty() || bank.contains('\0') {
             return Err(Error::BadRequest("Invalid bank ID".into()).into());
         }
-        ResolvedBank::resolve(&self.state, bank).await
+        ResolvedBank::resolve(&self.state, bank, ctx).await
     }
     async fn bank_config(
         &self,
@@ -132,6 +137,49 @@ impl Server {
         bank: &str,
     ) -> ApiResult<Arc<hs_core::config::HindsightConfig>> {
         Ok(self.state.resolver.resolve(bank, &scope.ctx).await?)
+    }
+    async fn available_policy(
+        &self,
+        scope: &Scope,
+        bank: &str,
+        config: &hs_core::config::HindsightConfig,
+    ) -> ApiResult<ToolSet> {
+        let mut policy = self
+            .global_policy
+            .intersect(ToolSet::from_names(config.mcp_enabled_tools.as_deref()));
+        if let Some(validator) = self.state.engine.validator() {
+            let mut storage = [""; ToolId::COUNT];
+            let names = policy.write_names(self.listed.iter().map(|(id, _)| *id), &mut storage);
+            if let Some(names) = validator
+                .filter_mcp_tools(
+                    hs_engine::ext::BankAccess {
+                        bank,
+                        operation: "mcp_tools",
+                        ctx: &scope.ctx,
+                    },
+                    names,
+                )
+                .await?
+            {
+                policy = policy.intersect(ToolSet::from_names(Some(&names)));
+            }
+        }
+        Ok(policy)
+    }
+    async fn tool_allowed(
+        &self,
+        scope: &Scope,
+        bank: &str,
+        config: &hs_core::config::HindsightConfig,
+        id: ToolId,
+    ) -> ApiResult<bool> {
+        if self.state.engine.validator().is_none() {
+            return Ok(ToolSet::allows(config.mcp_enabled_tools.as_deref(), id));
+        }
+        Ok(self
+            .available_policy(scope, bank, config)
+            .await?
+            .contains(id))
     }
     fn protocol_error(error: &crate::ApiError) -> ErrorData {
         ErrorData::internal_error(error_message(&error.0), None)
@@ -164,9 +212,9 @@ impl ServerHandler for Server {
         context.peer.set_peer_info(request.clone());
         let mut result = self.negotiate_initialize(&request)?;
         if self.mode != Mode::Multi {
-            let scope = self.scope(&mut context)?;
+            let scope = self.scope(&mut context).await?;
             let bank = self
-                .resolve_bank(&scope.bank)
+                .resolve_bank(&scope.bank, &scope.ctx)
                 .await
                 .map_err(|error| Self::protocol_error(&error))?;
             let config = self
@@ -185,9 +233,9 @@ impl ServerHandler for Server {
         _: Option<PaginatedRequestParams>,
         mut context: McpContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let scope = self.scope(&mut context)?;
+        let scope = self.scope(&mut context).await?;
         let bank = self
-            .resolve_bank(&scope.bank)
+            .resolve_bank(&scope.bank, &scope.ctx)
             .await
             .map_err(|error| Self::protocol_error(&error))?;
         let config = self
@@ -195,8 +243,9 @@ impl ServerHandler for Server {
             .await
             .map_err(|error| Self::protocol_error(&error))?;
         let policy = self
-            .global_policy
-            .intersect(ToolSet::from_names(config.mcp_enabled_tools.as_deref()));
+            .available_policy(&scope, &bank.bank, &config)
+            .await
+            .map_err(|error| Self::protocol_error(&error))?;
         let listed = self
             .listed
             .iter()
@@ -219,8 +268,8 @@ impl ServerHandler for Server {
         let definition = definition(self.mode, id).ok_or_else(unknown)?;
         debug_assert_eq!(id.name(), name);
         let structured = definition.tool.output_schema.is_some();
-        let scope = self.scope(&mut context)?;
-        let bank = match self.resolve_bank(&scope.bank).await {
+        let scope = self.scope(&mut context).await?;
+        let bank = match self.resolve_bank(&scope.bank, &scope.ctx).await {
             Ok(value) => value,
             Err(error) => return Ok(tool_error(id, &error_message(&error.0), structured).into()),
         };
@@ -228,7 +277,11 @@ impl ServerHandler for Server {
             .bank_config(&scope, &bank.bank)
             .await
             .map_err(|error| Self::protocol_error(&error))?;
-        if !ToolSet::allows(config.mcp_enabled_tools.as_deref(), id) {
+        if !self
+            .tool_allowed(&scope, &bank.bank, &config, id)
+            .await
+            .map_err(|error| Self::protocol_error(&error))?
+        {
             return Err(unknown());
         }
         let arguments = match definition.arguments(request.arguments.unwrap_or_default()) {
@@ -239,7 +292,7 @@ impl ServerHandler for Server {
         // session's tool policy. The same bank identity reuses its resolved configuration.
         let (target, config) = match arguments.bank_id.as_deref() {
             Some(target) if target != scope.bank && target != bank.bank => {
-                let target = match self.resolve_bank(target).await {
+                let target = match self.resolve_bank(target, &scope.ctx).await {
                     Ok(value) => value,
                     Err(error) => {
                         return Ok(tool_error(id, &error_message(&error.0), structured).into());
@@ -250,7 +303,11 @@ impl ServerHandler for Server {
                         .bank_config(&scope, &target.bank)
                         .await
                         .map_err(|error| Self::protocol_error(&error))?;
-                    if !ToolSet::allows(config.mcp_enabled_tools.as_deref(), id) {
+                    if !self
+                        .tool_allowed(&scope, &target.bank, &config, id)
+                        .await
+                        .map_err(|error| Self::protocol_error(&error))?
+                    {
                         return Err(unknown());
                     }
                     config

@@ -1635,3 +1635,297 @@ async fn export_tree_and_documents_share_the_snapshot() {
     }
     clean(&store, &ctx).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_requests() {
+    use hs_core::types::{TagGroup, TagResolution};
+    let (engine, store, ctx) = fixture().await;
+    let s = Schema::from_context(&ctx).unwrap();
+    let scope = scope("private:a");
+    let caller = ctx.derive(|ctx| {
+        ctx.tenant_id = Some("first-user".into());
+        ctx.api_key_id = Some("first-key".into());
+        ctx.tag_scope = vec![TagGroup::Leaf {
+            tags: scope.tags.clone(),
+            r#match: scope.mode,
+            resolve: TagResolution::Exact,
+        }]
+        .into();
+        ctx.write_tag_scope = Some(vec!["private:a".into()].into());
+    });
+    let trusted = TagFilter {
+        groups: caller.tag_scope.to_vec(),
+        ..Default::default()
+    };
+    let created = engine
+        .create_mental_model("scoped", request("Scoped", "private:a"), &trusted, &caller)
+        .await
+        .unwrap();
+    let folded = engine
+        .submit_mental_model_refresh("scoped", &created.model.id, None, &trusted, &caller)
+        .await
+        .unwrap();
+    assert_eq!(folded, created.operation_id);
+    let other = caller.derive(|ctx| ctx.api_key_id = Some("second-key".into()));
+    let other_id = engine
+        .submit_mental_model_refresh("scoped", &created.model.id, None, &trusted, &other)
+        .await
+        .unwrap();
+    assert_ne!(other_id, created.operation_id);
+    let automatic = store
+        .with_bank_commit(&s, "scoped", async |tx| {
+            PgStore::enqueue_mental_model_refresh_in(
+                tx,
+                &s,
+                "scoped",
+                &created.model.id,
+                None,
+                false,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_ne!(automatic, created.operation_id);
+    assert_ne!(automatic, other_id);
+    let first = store
+        .get_operation(&s, "scoped", created.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.task_payload.as_ref().unwrap()["_api_key_id"],
+        "first-key"
+    );
+    assert_eq!(
+        first.task_payload.as_ref().unwrap()["_tag_scope"],
+        json!(&*caller.tag_scope)
+    );
+    assert_eq!(
+        first.task_payload.as_ref().unwrap()["_write_tag_scope"],
+        json!(["private:a"])
+    );
+    // A model can change before the worker obtains its claim. Persisted
+    // authorization must be checked against the freshly loaded plan.
+    sqlx::query(&format!(
+        "UPDATE {} SET tags=ARRAY['private:b']::varchar[] WHERE bank_id='scoped' AND id=$1",
+        s.qualify("mental_models")
+    ))
+    .bind(&created.model.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let job = store
+        .claim_batch(&s, "worker", &["refresh_mental_model".into()], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(job.operation_id, first.operation_id);
+    let worker = RequestContext::internal(s.as_str());
+    assert!(matches!(
+        engine
+            .run_queued_mental_model_refresh("scoped", &job, &worker)
+            .await,
+        Err(Error::Forbidden(_) | Error::NotFound(_))
+    ));
+    let after = store
+        .get_mental_model(&s, "scoped", &created.model.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.content, created.model.content);
+    clean(&store, &ctx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn queued_refresh_rechecks_persisted_read_scope() {
+    use hs_core::types::{TagGroup, TagResolution};
+    let (engine, store, ctx) = fixture().await;
+    let s = Schema::from_context(&ctx).unwrap();
+    let caller = ctx.derive(|ctx| {
+        ctx.tag_scope = vec![TagGroup::Leaf {
+            tags: vec!["private:a".into()],
+            r#match: TagsMatch::AllStrict,
+            resolve: TagResolution::Exact,
+        }]
+        .into();
+    });
+    let filter = TagFilter {
+        groups: caller.tag_scope.to_vec(),
+        ..Default::default()
+    };
+    let created = engine
+        .create_mental_model("scoped", request("Scoped", "private:a"), &filter, &caller)
+        .await
+        .unwrap();
+    let job = store
+        .claim_batch(&s, "worker", &["refresh_mental_model".into()], 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(job.operation_id, created.operation_id);
+    let worker = RequestContext::internal(s.as_str());
+    // Remove the persisted grounding restriction while the task is pending.
+    sqlx::query(&format!(
+        "UPDATE {} SET trigger=trigger-'scope_tag_groups' WHERE bank_id='scoped' AND id=$1",
+        s.qualify("mental_models")
+    ))
+    .bind(&created.model.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        engine
+            .run_queued_mental_model_refresh("scoped", &job, &worker)
+            .await,
+        Err(Error::Forbidden(_))
+    ));
+    // A read-only restriction must also reject a now invisible model.
+    sqlx::query(&format!(
+        "UPDATE {} SET tags=ARRAY['private:b']::varchar[] WHERE bank_id='scoped' AND id=$1",
+        s.qualify("mental_models")
+    ))
+    .bind(&created.model.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        engine
+            .run_queued_mental_model_refresh("scoped", &job, &worker)
+            .await,
+        Err(Error::NotFound(_))
+    ));
+    clean(&store, &ctx).await;
+}
+
+struct ScopedPolicy(std::sync::atomic::AtomicUsize);
+#[async_trait::async_trait]
+impl hs_engine::ext::OperationValidator for ScopedPolicy {
+    async fn validate_bank_write(
+        &self,
+        access: hs_engine::ext::BankAccess<'_>,
+    ) -> hs_engine::ext::Validation {
+        if access.ctx.internal
+            && access.ctx.user_initiated
+            && access.ctx.api_key_id.as_deref() == Some("revoked")
+        {
+            return hs_engine::ext::Validation::reject("Caller write permission revoked");
+        }
+        hs_engine::ext::Validation::Accept
+    }
+
+    async fn resolve_scopes(
+        &self,
+        access: hs_engine::ext::BankAccess<'_>,
+    ) -> Result<(Option<Vec<hs_core::types::TagGroup>>, Option<Vec<String>>)> {
+        use hs_core::types::{TagGroup, TagResolution};
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tag = format!("{}:{}", access.bank, access.operation);
+        Ok((
+            Some(vec![TagGroup::Leaf {
+                tags: vec![tag.clone()],
+                r#match: TagsMatch::AllStrict,
+                resolve: if access.bank == "fuzzy" {
+                    TagResolution::Fuzzy
+                } else {
+                    TagResolution::Exact
+                },
+            }]),
+            Some(vec![tag]),
+        ))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn resolved_access_tracks_bank_operation_and_identity() {
+    use std::sync::atomic::Ordering;
+    let (_, store, ctx) = fixture().await;
+    let policy = Arc::new(ScopedPolicy(std::sync::atomic::AtomicUsize::new(0)));
+    let config = Arc::new(HindsightConfig {
+        database_schema: ctx.schema.clone().unwrap(),
+        ..serde_json::from_value(json!({"llm":{"provider":"none"}})).unwrap()
+    });
+    let engine = MemoryEngine::with_extensions(
+        store.clone(),
+        config,
+        Arc::new(EmbeddingFixture),
+        hs_engine::ext::ExtensionSet {
+            validator: Some(policy.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut context = ctx.clone();
+    engine
+        .resolve_access("first", "retain", &mut context)
+        .await
+        .unwrap();
+    engine
+        .resolve_access("first", "retain", &mut context)
+        .await
+        .unwrap();
+    assert_eq!(policy.0.load(Ordering::SeqCst), 1);
+    let mut child = context.derive(|ctx| ctx.sub_operation = true);
+    engine
+        .resolve_access("first", "recall", &mut child)
+        .await
+        .unwrap();
+    assert_eq!(policy.0.load(Ordering::SeqCst), 1);
+    assert_eq!(child.tag_scope, context.tag_scope);
+    engine
+        .resolve_access("second", "retain", &mut context)
+        .await
+        .unwrap();
+    assert!(hs_core::scopes::check_write_tags(&context, &["first:retain".into()]).is_err());
+    assert!(hs_core::scopes::check_write_tags(&context, &["second:retain".into()]).is_ok());
+    engine
+        .resolve_access("second", "recall", &mut context)
+        .await
+        .unwrap();
+    assert!(hs_core::scopes::check_write_tags(&context, &["second:recall".into()]).is_ok());
+    context.api_key_id = Some("new-key".into());
+    engine
+        .resolve_access("second", "recall", &mut context)
+        .await
+        .unwrap();
+    assert_eq!(policy.0.load(Ordering::SeqCst), 4);
+    Arc::make_mut(&mut context.extra_headers).insert("permission".into(), "changed".into());
+    engine
+        .resolve_access("second", "recall", &mut context)
+        .await
+        .unwrap();
+    assert_eq!(policy.0.load(Ordering::SeqCst), 5);
+    assert!(matches!(
+        engine.resolve_access("fuzzy", "recall", &mut context).await,
+        Err(Error::BadRequest(_))
+    ));
+    assert!(hs_core::scopes::check_write_tags(&context, &["second:recall".into()]).is_ok());
+    let caller = ctx.derive(|ctx| ctx.api_key_id = Some("revoked".into()));
+    let created = engine
+        .create_mental_model(
+            "policy",
+            request("Scoped", "private:a"),
+            &TagFilter::default(),
+            &caller,
+        )
+        .await
+        .unwrap();
+    let s = Schema::from_context(&ctx).unwrap();
+    let job = store
+        .claim_batch(&s, "worker", &["refresh_mental_model".into()], 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(job.operation_id, created.operation_id);
+    assert!(matches!(
+        engine
+            .run_queued_mental_model_refresh("policy", &job, &RequestContext::internal(s.as_str()))
+            .await,
+        Err(Error::Rejected { status: 403, .. })
+    ));
+    clean(&store, &ctx).await;
+}
