@@ -1,7 +1,7 @@
 //! Atomic refresh scheduling, snapshot bounds, grounded staleness, and write guards.
 use crate::{
     AuditRecord, ModelMutation, ModelPlan, NewOperation, PgStore, PgTx, Schema, db, from_pg_time,
-    tags::TagFilter, to_pg_time,
+    tags::TagFilter, to_pg_time, webhooks::WebhookEvent,
 };
 use hs_core::{
     Error, Result,
@@ -580,12 +580,9 @@ impl PgStore {
             // D-087: queuing the logical event and document write together makes
             // successful worker replay idempotent. The delivery task keeps its own ID.
             let data=json!({"mental_model_id":id,"name":commit.baseline.name,"outcome":outcome.get("outcome"),"failure_reason":failure,"error_message":outcome.get("error_message")});
-            let mut tasks=Self::webhook_delivery_tasks_in(tx,s,bank,&["mental_model.refreshed"],&[&data]).await?.pop().unwrap_or_default();
-            let event_id=Uuid::new_v4();
+            let mut tasks=self.webhook_delivery_tasks_in(tx,s,bank,&[WebhookEvent::new("mental_model.refreshed",&data)],commit.operation.map(|op|op.operation_id)).await?.pop().unwrap_or_default();
             for task in &mut tasks {
-                task.payload["event_id"]=json!(event_id);
                 task.payload["status"]=json!(if failure.is_some(){"failed"}else{"completed"});
-                task.payload["source_operation_id"]=json!(commit.operation.map(|op|op.operation_id));
             }
             Self::insert_operations_in(tx,s,bank,&tasks).await?;
             if let Some(audit)=commit.audit{Self::insert_audit_in(tx,s,audit).await?;}

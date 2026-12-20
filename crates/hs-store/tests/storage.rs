@@ -95,6 +95,55 @@ fn chunk(bank: &str, document: &str) -> Chunk {
     }
 }
 
+async fn verify_worker_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
+    let ledger = schema.qualify("_sqlx_migrations");
+    // Replay the migration from a version-3 index layout, preserving imported rows.
+    sqlx::query(&format!("DELETE FROM {ledger} WHERE version=4"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    for index in [
+        "idx_async_operations_effective_serialization_key",
+        "idx_async_operations_worker_id",
+    ] {
+        sqlx::query(&format!("DROP INDEX {}", schema.qualify(index)))
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query(&format!(
+        "CREATE INDEX idx_async_operations_worker_id ON {}(worker_id) WHERE worker_id IS NOT NULL",
+        schema.qualify("async_operations")
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store.migrate(schema).await.unwrap();
+    let indexes: Vec<String> = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname=$1 AND indexname IN ('idx_async_operations_effective_serialization_key','idx_async_operations_worker_id')")
+        .bind(schema.as_str()).fetch_all(store.pool()).await.unwrap();
+    assert_eq!(indexes.len(), 2);
+    assert!(
+        indexes
+            .iter()
+            .any(|definition| definition.contains("COALESCE(serialization_key"))
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|definition| definition.contains("worker_id IS NOT NULL")
+                && definition.contains("status = 'processing'"))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*) FROM {ledger} WHERE version=4 AND success"
+        ))
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        1
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn baseline_adoption_and_tenancy() {
@@ -136,6 +185,8 @@ async fn baseline_adoption_and_tenancy() {
             .await
             .unwrap()
     );
+
+    verify_worker_index_upgrade(&store, &schema).await;
 
     sqlx::query(&format!("DROP TABLE {ledger}"))
         .execute(store.pool())
@@ -404,6 +455,46 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
         })
         .await
         .unwrap();
+    // Remove the scheduled job without building indexes, so the sweep must
+    // rediscover only the eligible bank. A bank with one row stays unqueued.
+    let small = "small-vectors";
+    store
+        .ensure_bank(&schema, small, &BankDefaults::default())
+        .await
+        .unwrap();
+    store
+        .with_bank_commit(&schema, small, async |tx| {
+            store
+                .insert_facts_batch(
+                    tx,
+                    &schema,
+                    small,
+                    &[fact("below threshold", FactType::World)],
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "DELETE FROM {} WHERE bank_id=$1 AND operation_type='vector_index_maintenance'",
+        schema.qualify("async_operations")
+    ))
+    .bind(bank_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store.reconcile_vector_maintenance(&schema).await.unwrap();
+    store.reconcile_vector_maintenance(&schema).await.unwrap();
+    assert_eq!(
+        store
+            .list_operations(&schema, small, None, Page::default())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        0
+    );
     let jobs = store
         .list_operations(&schema, bank_id, None, Page::default())
         .await
@@ -1390,6 +1481,24 @@ async fn exercise_retention(store: &PgStore, s: &Schema<'_>, bank: &str) {
             .iter()
             .all(|name| name != s.as_str())
     );
+    let policies = [
+        (RetentionTable::Operations, 1),
+        (RetentionTable::AuditLog, 1),
+        (RetentionTable::LlmRequests, 0),
+    ];
+    let groups = store.retention_candidates(&policies).await.unwrap();
+    assert_eq!(groups.len(), 2);
+    for (table, days, mut names) in groups {
+        let mut expected = store.schemas_with_expired_rows(table, days).await.unwrap();
+        names.sort_unstable();
+        expected.sort_unstable();
+        // This fixture may run alongside other tenant tests; only its own
+        // membership is stable across the independent discovery snapshots.
+        assert_eq!(
+            names.iter().any(|name| name == s.as_str()),
+            expected.iter().any(|name| name == s.as_str())
+        );
+    }
     let cutoff = utc_now()
         .checked_sub(jiff::SignedDuration::from_hours(24))
         .unwrap();
@@ -1605,6 +1714,32 @@ async fn operation_claims_webhooks_and_observability() {
             .status,
         OperationStatus::Cancelled
     );
+    assert!(matches!(
+        store
+            .consolidation_task_payload(&schema, bank_id, second.id)
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+    assert!(matches!(
+        store
+            .consolidation_task_payload(&schema, bank_id, Uuid::new_v4())
+            .await,
+        Err(Error::Cancelled)
+    ));
+    let invalid: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO {}(bank_id,operation_type) VALUES($1,'consolidation') RETURNING operation_id",
+        schema.qualify("async_operations")
+    ))
+    .bind(bank_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .consolidation_task_payload(&schema, bank_id, invalid)
+            .await,
+        Err(Error::BadRequest(_))
+    ));
     exercise_delivery(&store, &schema, bank_id).await;
     exercise_observability(&store, &schema, bank_id).await;
     clean(&store, &schema).await;
@@ -1635,6 +1770,27 @@ async fn exercise_delivery(store: &PgStore, schema: &Schema<'_>, bank_id: &str) 
         )
         .await
         .unwrap();
+    sqlx::query(&format!("UPDATE {} SET result_metadata=jsonb_build_object('last_response_body','upstream body','last_status_code',200) WHERE operation_id=$1",schema.qualify("async_operations")))
+        .bind(delivery.operation_id).execute(store.pool()).await.unwrap();
+    let visible = store
+        .get_operation_view(schema, bank_id, delivery.operation_id, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let hidden = store
+        .get_operation_view(schema, bank_id, delivery.operation_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        visible.result_metadata["last_response_body"],
+        "upstream body"
+    );
+    assert!(!hidden.result_metadata.contains_key("last_response_body"));
+    assert_eq!(
+        visible.result_metadata["last_status_code"],
+        hidden.result_metadata["last_status_code"]
+    );
     let payload = delivery.task_payload.unwrap();
     assert_eq!(payload["webhook_id"], hook.id.to_string());
     assert!(
@@ -2857,4 +3013,244 @@ async fn consolidation_rewrites_require_a_live_locked_target_and_disjoint_delete
         1
     );
     clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result() {
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    let bank_id = "entity-only";
+    bank(&store, &s, bank_id).await;
+    let (id, entities) = store
+        .with_bank_commit(&s, bank_id, async |tx| {
+            let entities = store
+                .insert_entities(
+                    tx,
+                    &s,
+                    bank_id,
+                    &[
+                        NewEntity {
+                            canonical_name: "First".into(),
+                            metadata: JsonObject::new(),
+                            label: false,
+                        },
+                        NewEntity {
+                            canonical_name: "Second".into(),
+                            metadata: JsonObject::new(),
+                            label: false,
+                        },
+                    ],
+                )
+                .await?;
+            store
+                .upsert_cooccurrences(tx, &s, bank_id, &[(entities[0], entities[1])])
+                .await?;
+            let mut unit = fact("Entity-only graph victim", FactType::World);
+            unit.entity_ids = entities.clone();
+            let ids = store.insert_facts_batch(tx, &s, bank_id, &[unit]).await?;
+            Ok((ids[0], entities))
+        })
+        .await
+        .unwrap();
+    store.delete_units(&s, bank_id, &[id]).await.unwrap();
+    let repaired = store
+        .graph_maintenance_batch(&s, bank_id, None, 0.5)
+        .await
+        .unwrap();
+    assert_eq!(repaired.relink_units_processed, 0);
+    assert_eq!(repaired.entities_examined, 2);
+    assert_eq!(repaired.orphan_entities_pruned, 2);
+    assert_eq!(repaired.stale_cooccurrences_pruned, 1);
+    assert!(repaired.queues_drained);
+    for entity in &entities {
+        assert!(
+            store
+                .get_entity(&s, bank_id, *entity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let empty = store
+        .graph_maintenance_batch(&s, bank_id, None, 0.5)
+        .await
+        .unwrap();
+    assert_eq!(empty.entities_examined, 0);
+    assert_eq!(empty.relink_units_processed, 0);
+    assert!(empty.queues_drained);
+    clean(&store, &s).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn prioritized_claim_preserves_legacy_consolidation_fifo() {
+    use std::collections::BTreeMap;
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "ordinary").await;
+    bank(&store, &s, "priority").await;
+    let ordinary = Uuid::new_v4();
+    let legacy = Uuid::new_v4();
+    let keyed = Uuid::new_v4();
+    for (bank, id, key) in [
+        ("ordinary", ordinary, Some("consolidation".into())),
+        ("priority", legacy, None),
+        ("priority", keyed, Some("consolidation".into())),
+    ] {
+        store
+            .insert_operation(
+                &s,
+                bank,
+                &NewOperation {
+                    id,
+                    operation_type: "consolidation".into(),
+                    payload: json!({"type":"consolidation"}),
+                    serialization_key: key,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let priority = BTreeMap::from([("priority".into(), 3), ("*".into(), 1)]);
+    let types = ["consolidation"];
+    let first = store
+        .claim_batch_prioritized(&s, "worker", &types, 1, &priority)
+        .await
+        .unwrap();
+    assert_eq!(first[0].operation_id, legacy);
+    let second = store
+        .claim_batch_prioritized(&s, "worker", &types, 1, &priority)
+        .await
+        .unwrap();
+    assert_eq!(second[0].operation_id, ordinary);
+    assert_eq!(
+        store
+            .claim_batch_prioritized(&s, "worker", &types, 1, &priority)
+            .await
+            .unwrap(),
+        [] as [hs_core::types::AsyncOperation; 0]
+    );
+    store
+        .finish_owned_claim(
+            &s,
+            &first[0].bank_id,
+            &hs_core::WorkerClaim::from_operation(&first[0]).unwrap(),
+            hs_store::OperationOutcome::Completed(JsonObject::new()),
+            JsonObject::new(),
+        )
+        .await
+        .unwrap();
+    let next = store
+        .claim_batch_prioritized(&s, "worker", &types, 1, &priority)
+        .await
+        .unwrap();
+    assert_eq!(next[0].operation_id, keyed);
+    clean(&store, &s).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
+    let (store, name) = fixture().await;
+    let s = Schema::new(&name).unwrap();
+    bank(&store, &s, "graph").await;
+    let units = s.qualify("memory_units");
+    let graph = s.qualify("graph_maintenance_queue");
+    let entities = s.qualify("entities");
+    let entity_queue = s.qualify("entity_maintenance_queue");
+    let mut seeds = Vec::new();
+    for kind in ["world", "experience", "observation"] {
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,fact_type,embedding) VALUES ('graph','seed',$1,'[1,0,0]'::public.vector),('graph','neighbor',$1,'[1,0.1,0]'::public.vector) RETURNING id"))
+            .bind(kind).fetch_all(store.pool()).await.unwrap();
+        seeds.push(ids[0]);
+    }
+    assert_eq!(
+        store
+            .retain_semantic_links_by_id(&s, "graph", &[], &[], 0.7, true)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(matches!(
+        store
+            .retain_semantic_links_by_id(&s, "graph", &seeds, &[], -1.0, true)
+            .await,
+        Err(Error::BadRequest(_))
+    ));
+    let expected = store
+        .retain_semantic_links_by_id(&s, "graph", &seeds, &[], 0.7, true)
+        .await
+        .unwrap();
+    let expected_edges: std::collections::BTreeSet<_> = expected
+        .iter()
+        .map(|link| (link.from_unit_id, link.to_unit_id))
+        .collect();
+    assert_eq!(expected_edges.len(), 3);
+    // A deleted seed is still a queue item, but generates no new edges.
+    seeds.push(Uuid::new_v4());
+    sqlx::query(&format!(
+        "INSERT INTO {graph}(bank_id,unit_id) SELECT 'graph',unnest($1::uuid[])"
+    ))
+    .bind(&seeds)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let result = store
+        .graph_maintenance_batch(&s, "graph", None, 0.7)
+        .await
+        .unwrap();
+    assert_eq!(result.relink_units_processed, 4);
+    assert_eq!(result.relink_links_added, 3);
+    assert!(result.queues_drained);
+    let edges: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+        "SELECT from_unit_id,to_unit_id FROM {} WHERE bank_id='graph'",
+        s.qualify("memory_links")
+    ))
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        edges.into_iter().collect::<std::collections::BTreeSet<_>>(),
+        expected_edges
+    );
+
+    sqlx::query(&format!(
+        "INSERT INTO {graph}(bank_id,unit_id) VALUES ('graph',$1)"
+    ))
+    .bind(Uuid::new_v4())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let stale = store
+        .graph_maintenance_batch(&s, "graph", None, 0.7)
+        .await
+        .unwrap();
+    assert_eq!(stale.relink_units_processed, 1);
+    assert_eq!(stale.relink_links_added, 0);
+    assert!(stale.queues_drained);
+
+    let entity: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO {entities}(bank_id,canonical_name) VALUES ('graph','orphan') RETURNING id"
+    ))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO {entity_queue}(bank_id,entity_id) VALUES ('graph',$1)"
+    ))
+    .bind(entity)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let result = store
+        .graph_maintenance_batch(&s, "graph", None, 0.7)
+        .await
+        .unwrap();
+    assert_eq!(result.relink_units_processed, 0);
+    assert_eq!(result.entities_examined, 1);
+    assert_eq!(result.orphan_entities_pruned, 1);
+    assert!(result.queues_drained);
+    clean(&store, &s).await;
 }

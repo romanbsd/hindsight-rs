@@ -822,6 +822,7 @@ async fn queued_oversized_document_preserves_disabled_source_text_policy() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback for the mock provider"]
+#[allow(clippy::too_many_lines)] // One lifecycle verifies the intermediate and recovered queue state.
 async fn recovered_deletion_only_part_queues_consolidation() {
     let provider = MockServer::start().await;
     let fail = Arc::new(AtomicBool::new(false));
@@ -892,25 +893,39 @@ async fn recovered_deletion_only_part_queues_consolidation() {
     let wait = wait_for_deleted_prefix(&store, &schema, ops[0], &embedder);
     let (first, ()) = tokio::join!(engine.run_queued_retain("bank", &op, &ctx), wait);
     assert!(matches!(first, Err(Error::Upstream(_))));
-    assert_eq!(
-        store
-            .bank_stats(&schema, "bank")
-            .await
-            .unwrap()
-            .pending_operations,
-        1
-    ); // retain only
+    let pending = |operations: Vec<hs_core::types::AsyncOperation>| {
+        let mut kinds: Vec<_> = operations.into_iter().map(|op| op.operation_type).collect();
+        kinds.sort_unstable();
+        kinds
+    };
+    let before = store
+        .list_operations(
+            &schema,
+            "bank",
+            Some(OperationStatus::Pending),
+            Page::default(),
+        )
+        .await
+        .unwrap();
+    // D-092: graph repair is queued with the committed deletes, while
+    // consolidation still waits for the final part of the retain.
+    assert_eq!(pending(before.items), ["graph_maintenance", "retain"]);
     fail.store(false, Ordering::Relaxed);
     embedder.fail_on_retry_text.store(false, Ordering::Relaxed);
     let result = engine.run_queued_retain("bank", &op, &ctx).await.unwrap();
     assert_eq!(result.unit_ids[0], vec![original.unit_ids[0][2]]);
+    let after = store
+        .list_operations(
+            &schema,
+            "bank",
+            Some(OperationStatus::Pending),
+            Page::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        store
-            .bank_stats(&schema, "bank")
-            .await
-            .unwrap()
-            .pending_operations,
-        2
+        pending(after.items),
+        ["consolidation", "graph_maintenance", "retain"]
     );
 }
 

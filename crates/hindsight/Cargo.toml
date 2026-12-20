@@ -8,8 +8,19 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["local-models"]
+local-models = ["hs-engine/local-models", "hs-models/local-models"]
+cuda = ["local-models", "hs-engine/cuda", "hs-models/cuda"]
+vertexai = ["hs-engine/vertexai", "hs-models/vertexai"]
 
 [dependencies]
+anyhow.workspace = true
+hs-engine = { version = "0.1.0", path = "../hs-engine", default-features = false }
+hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+serde_json.workspace = true
+tokio-util.workspace = true
 hs-core.workspace = true
 hs-store.workspace = true
 tokio.workspace = true

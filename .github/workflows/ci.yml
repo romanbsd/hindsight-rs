@@ -73,16 +73,20 @@ jobs:
       - run: cargo test --locked -p hs-store --lib -- --ignored
       - run: cargo test --locked -p hs-engine --test retain -- --ignored
       - run: cargo test --locked -p hs-engine --test recall -- --ignored --skip native_temporal_recall
-      - run: cargo test --locked -p hs-engine --test reflect -- --ignored
+      # Mental-model refresh uses a database-wide transaction-start watermark.
+      - run: cargo test --locked -p hs-engine --test reflect -- --ignored --test-threads=1
       - run: cargo test --locked -p hs-engine --test consolidation -- --ignored
       - run: cargo test --locked -p hs-engine --test mental_model_crud -- --ignored
-      - name: Compare baseline with the reference schema
+      - run: cargo test --locked -p hs-engine --test worker -- --ignored
+      - name: Compare fresh and adopted reference schemas
         env:
           PG18_CONTAINER: ${{ job.services.postgres.id }}
           HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:test@127.0.0.1:5432/hindsight
         run: |
           docker exec "$PG18_CONTAINER" createdb -U hindsight reference
           docker exec -i "$PG18_CONTAINER" psql -Xq -v ON_ERROR_STOP=1 -U hindsight -d reference < docs/reference/schema.sql
+          docker exec "$PG18_CONTAINER" psql -Xq -v ON_ERROR_STOP=1 -U hindsight -d reference -c "INSERT INTO alembic_version(version_num) VALUES ('d8f3b1a6c2e9')"
+          HINDSIGHT_API_DATABASE_URL=postgresql://hindsight:test@127.0.0.1:5432/reference cargo run --locked --bin hindsight-admin -- run-db-migration
           cargo run --locked --bin hindsight-admin -- run-db-migration
           for database in reference hindsight; do
             docker exec "$PG18_CONTAINER" pg_dump -s -O -x -U hindsight --exclude-table=public._sqlx_migrations "$database" |

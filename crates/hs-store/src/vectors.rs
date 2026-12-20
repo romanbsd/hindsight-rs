@@ -76,22 +76,14 @@ impl PgStore {
         if self.vector_index_min_rows == 0
             || facts.is_empty()
             || self
-                .index_candidates(tx, s, bank, facts, true)
+                .index_candidates(tx, s, Some(bank), facts, true)
                 .await?
                 .is_empty()
         {
             return Ok(());
         }
-        let id = Uuid::new_v4();
-        let operation = NewOperation {
-            id,
-            operation_type: VECTOR_MAINTENANCE.into(),
-            serialization_key: Some(VECTOR_MAINTENANCE.into()),
-            payload: serde_json::json!({
-                "type": VECTOR_MAINTENANCE, "bank_id": bank, "operation_id": id,
-            }),
-        };
-        Self::insert_operation_in(tx, s, bank, &operation).await?;
+        let operation = NewOperation::maintenance(bank, VECTOR_MAINTENANCE);
+        Self::insert_operations_in(tx, s, bank, &[operation]).await?;
         Ok(())
     }
 
@@ -99,32 +91,39 @@ impl PgStore {
         &self,
         conn: &mut PgConnection,
         s: &Schema<'_>,
-        bank: &str,
+        bank: Option<&str>,
         facts: &[FactType],
         for_enqueue: bool,
-    ) -> Result<Vec<(Uuid, PgFactType, bool)>> {
+    ) -> Result<Vec<(String, Uuid, PgFactType, bool)>> {
         let table = s.qualify("memory_units");
         let banks = s.qualify("banks");
         let operations = s.qualify("async_operations");
         let fact_types: Vec<_> = facts.iter().map(|fact| fact.as_str()).collect();
         let prefixes: Vec<_> = facts.iter().copied().map(index_prefix).collect();
+        // Keep the common bank-specific enqueue/DDL lookup indexable even
+        // with a generic prepared plan. The sweep uses a separate SQL shape.
+        let bank_filter = if bank.is_some() {
+            "b.bank_id = $2"
+        } else {
+            "$2::text IS NULL"
+        };
         sqlx::query_as(&format!(
             "WITH target AS MATERIALIZED (
-                SELECT internal_id FROM {banks} WHERE bank_id = $2
+                SELECT b.bank_id, b.internal_id FROM {banks} b WHERE {bank_filter}
                   AND ({EMBEDDING_DIMENSIONS}) BETWEEN 1 AND $3
                   AND (NOT $4 OR NOT EXISTS (
-                      SELECT 1 FROM {operations} WHERE bank_id = $2 AND operation_type = $5
+                      SELECT 1 FROM {operations} o WHERE o.bank_id = b.bank_id AND operation_type = $5
                         AND status IN ('pending', 'processing')
                   ))
              )
-             SELECT target.internal_id, request.fact_type, i.indisvalid IS FALSE
+             SELECT target.bank_id, target.internal_id, request.fact_type, i.indisvalid IS FALSE
              FROM target CROSS JOIN unnest($6::text[], $7::text[]) request(fact_type, prefix)
              LEFT JOIN pg_catalog.pg_index i ON i.indrelid = $1::regclass
                AND i.indexrelid = to_regclass(format('%I.%I', $8::text,
                    request.prefix || left(replace(target.internal_id::text, '-', ''), 16)))
              WHERE CASE WHEN i.indisvalid IS TRUE THEN false ELSE
                  (SELECT count(*) FROM (SELECT 1 FROM {table}
-                     WHERE bank_id = $2 AND fact_type = request.fact_type AND embedding IS NOT NULL
+                     WHERE bank_id = target.bank_id AND fact_type = request.fact_type AND embedding IS NOT NULL
                      LIMIT $9) eligible) >= $9
                END
              LIMIT $10",
@@ -138,10 +137,36 @@ impl PgStore {
         .bind(&prefixes)
         .bind(s.as_str())
         .bind(self.vector_index_min_rows)
-        .bind(for_enqueue.then_some(1_i64))
+        .bind((for_enqueue && bank.is_some()).then_some(1_i64))
         .fetch_all(conn)
         .await
         .map_err(db)
+    }
+
+    /// Reconcile only banks with an eligible missing or invalid index.
+    /// Recheck eligibility under each bank's commit lock before scheduling.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn reconcile_vector_maintenance(&self, s: &Schema<'_>) -> Result<()> {
+        if self.vector_index_min_rows == 0 {
+            return Ok(());
+        }
+        let banks = {
+            let mut conn = self.acquire().await?;
+            self.index_candidates(&mut conn, s, None, &FACT_TYPES, true)
+                .await?
+                .into_iter()
+                .map(|(bank, _, _, _)| bank)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for bank in banks {
+            self.with_bank_commit(s, &bank, async |tx| {
+                self.enqueue_vector_indexes_in(tx, s, &bank, &FACT_TYPES)
+                    .await
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Build missing eligible vector indexes without holding open a bank write transaction.
@@ -162,10 +187,10 @@ impl PgStore {
             return Ok(0);
         }
         let candidates = self
-            .index_candidates(&mut conn, s, bank, &FACT_TYPES, false)
+            .index_candidates(&mut conn, s, Some(bank), &FACT_TYPES, false)
             .await?;
         let mut built = 0;
-        for (id, PgFactType(fact), invalid) in candidates {
+        for (_, id, PgFactType(fact), invalid) in candidates {
             let index = bank_index_name(fact, id);
             if invalid {
                 drop_index(&mut conn, s, &index).await?;

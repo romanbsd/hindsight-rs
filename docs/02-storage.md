@@ -148,6 +148,10 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   extractor (D-088). This follows writes from all clients and normalizes legacy UUID spellings;
   the internal column is excluded from API output. Response writes recompute the citation array.
   Doc 09 records paired PostgreSQL 18 measurements of the read savings and the write overhead.
+  Migration `0004_worker_claim_indexes.sql` indexes the effective bank-scoped serialization key
+  (including legacy null-key consolidation operations) and restricts the worker-ID index
+  to processing operations (D-090). Operation rows and their historical ownership fields are
+  preserved. Doc 10 records claim, recovery and write-cost measurements.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
   where appropriate. The baseline deliberately fails on conflicts with an unrecognized

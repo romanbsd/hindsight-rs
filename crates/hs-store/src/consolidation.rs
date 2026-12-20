@@ -15,6 +15,7 @@ use crate::{
     NewOperation, PgStore, PgTx, Schema, Vector, db,
     recall::{RecallSource, tokenize_query},
     to_pg_time,
+    webhooks::WebhookEvent,
 };
 
 /// Persisted scheduling inputs. Missing scope filters mean the whole bank.
@@ -625,19 +626,27 @@ impl PgStore {
     /// # Errors
     /// Propagates database failures.
     pub async fn queue_consolidation_completion_in(
+        &self,
         tx: &mut PgTx,
         s: &Schema<'_>,
         bank: &str,
         tags: &[String],
         data: &Value,
+        source: OperationId,
     ) -> Result<usize> {
-        let names = [
-            "consolidation.refreshing_mental_models",
-            "consolidation.completed",
-        ];
-        let mut events =
-            Self::webhook_delivery_tasks_in(tx, s, bank, &names, &[&json!({"bank_id":bank}), data])
-                .await?;
+        let refreshing = json!({"bank_id":bank});
+        let mut events = self
+            .webhook_delivery_tasks_in(
+                tx,
+                s,
+                bank,
+                &[
+                    WebhookEvent::new("consolidation.refreshing_mental_models", &refreshing),
+                    WebhookEvent::new("consolidation.completed", data),
+                ],
+                Some(source),
+            )
+            .await?;
         let refreshes = Self::due_consolidation_models_in(tx, s, bank, tags).await?;
         let scheduled = refreshes.len();
         let completed = events.pop().unwrap_or_default();
@@ -652,40 +661,19 @@ impl PgStore {
     /// # Errors
     /// Propagates database failures.
     pub async fn queue_consolidation_event_in(
+        &self,
         tx: &mut PgTx,
         s: &Schema<'_>,
         bank: &str,
         event: &str,
         data: &Value,
+        source: OperationId,
     ) -> Result<()> {
-        let tasks = Self::webhook_delivery_tasks_in(tx, s, bank, &[event], &[data]).await?;
+        let tasks = self
+            .webhook_delivery_tasks_in(tx, s, bank, &[WebhookEvent::new(event, data)], Some(source))
+            .await?;
         Self::insert_operations_in(tx, s, bank, tasks.first().map_or(&[], Vec::as_slice)).await?;
         Ok(())
-    }
-
-    pub(crate) async fn webhook_delivery_tasks_in(
-        tx: &mut PgTx,
-        s: &Schema<'_>,
-        bank: &str,
-        events: &[&str],
-        data: &[&Value],
-    ) -> Result<Vec<Vec<NewOperation>>> {
-        let rows:Vec<(i64,Uuid)>=sqlx::query_as(&format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id",s.qualify("webhooks")))
-            .bind(bank).bind(events).fetch_all(&mut **tx).await.map_err(db)?;
-        let mut groups: Vec<Vec<NewOperation>> = (0..events.len()).map(|_| Vec::new()).collect();
-        for (position, webhook_id) in rows {
-            let index = usize::try_from(position - 1).map_err(anyhow::Error::from)?;
-            let event = events
-                .get(index)
-                .ok_or_else(|| anyhow::anyhow!("Invalid event position"))?;
-            let data = data
-                .get(index)
-                .ok_or_else(|| anyhow::anyhow!("Missing event payload"))?;
-            let id = Uuid::new_v4();
-            groups[index].push(NewOperation{id,operation_type:"webhook_delivery".into(),serialization_key:None,
-                payload:json!({"type":"webhook_delivery","operation_id":id,"bank_id":bank,"webhook_id":webhook_id,"event":event,"data":data})});
-        }
-        Ok(groups)
     }
 
     /// Check the final backlog under the bank commit lock.

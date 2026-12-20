@@ -701,6 +701,7 @@ impl MemoryEngine {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // Fact writes and durable checkpoints share one transaction.
     async fn commit(
         &self,
         scope: &CommitScope<'_>,
@@ -765,6 +766,18 @@ impl MemoryEngine {
                     mutated,
                 };
                 let ann = persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
+                if window.final_part {
+                    self.store
+                        .queue_retain_events_in(
+                            tx,
+                            schema,
+                            bank,
+                            input.id,
+                            input.document_tags,
+                            scope.operation,
+                        )
+                        .await?;
+                }
                 Ok((part, ann))
             })
             .await?;
@@ -825,6 +838,13 @@ impl MemoryEngine {
                 if !links.is_empty() {
                     self.store
                         .with_bank_commit(schema, bank, async |tx| {
+                            PgStore::require_worker_claim_in(
+                                tx,
+                                schema,
+                                bank,
+                                request.ctx.worker_claim.as_ref(),
+                            )
+                            .await?;
                             PgStore::insert_retain_links_in(tx, schema, bank, &links).await
                         })
                         .await?;
@@ -832,7 +852,16 @@ impl MemoryEngine {
             }
             if let Some(operation) = request.operation {
                 self.store
-                    .complete_retain_ann(schema, bank, operation, document)
+                    .with_bank_commit(schema, bank, async |tx| {
+                        PgStore::require_worker_claim_in(
+                            tx,
+                            schema,
+                            bank,
+                            request.ctx.worker_claim.as_ref(),
+                        )
+                        .await?;
+                        PgStore::complete_retain_ann_in(tx, schema, bank, operation, document).await
+                    })
                     .await?;
             }
             Ok(())
@@ -856,16 +885,71 @@ impl MemoryEngine {
         &self,
         bank: &str,
         items: Vec<RetainItem>,
-        mut opts: RetainOptions,
+        opts: RetainOptions,
         ctx: &RequestContext,
     ) -> Result<Vec<OperationId>> {
+        let work = self.prepare_async_retain(bank, items, opts, ctx).await?;
+        if work.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scoped = self.context(ctx);
+        let schema = self.schema(&scoped)?;
+        self.store
+            .ensure_bank(&schema, bank, &BankDefaults::default())
+            .await?;
+        self.store
+            .with_bank_commit(&schema, bank, async |tx| {
+                scoped.check_cancelled()?;
+                PgStore::insert_operations_in(tx, &schema, bank, &work).await
+            })
+            .await
+    }
+
+    /// Queue a batch parent and serialized document operations together.
+    /// # Errors
+    /// Returns validation, cancellation and database errors.
+    pub async fn submit_batch_retain(
+        &self,
+        bank: &str,
+        items: Vec<RetainItem>,
+        opts: RetainOptions,
+        ctx: &RequestContext,
+    ) -> Result<OperationId> {
+        let work = self.prepare_async_retain(bank, items, opts, ctx).await?;
+        if work.is_empty() {
+            return Err(Error::BadRequest(
+                "Batch retain requires at least one document".into(),
+            ));
+        }
+        let scoped = self.context(ctx);
+        let schema = self.schema(&scoped)?;
+        self.store
+            .ensure_bank(&schema, bank, &BankDefaults::default())
+            .await?;
+        let parent = Uuid::new_v4();
+        self.store
+            .with_bank_commit(&schema, bank, async |tx| {
+                scoped.check_cancelled()?;
+                PgStore::insert_batch_retain_in(tx, &schema, bank, parent, &work).await
+            })
+            .await?;
+        Ok(parent)
+    }
+
+    async fn prepare_async_retain(
+        &self,
+        bank: &str,
+        items: Vec<RetainItem>,
+        mut opts: RetainOptions,
+        ctx: &RequestContext,
+    ) -> Result<Vec<NewOperation>> {
         ctx.check_cancelled()?;
         validate_bank(bank)?;
         if items.is_empty() {
             return Ok(Vec::new());
         }
         let scoped = self.context(ctx);
-        let schema = self.schema(&scoped)?;
+        self.schema(&scoped)?;
         let config = self.resolver.resolve(bank, &scoped).await?;
         positive(config.retain_batch_tokens, "RETAIN_BATCH_TOKENS")?;
         let groups = group_items(items)?;
@@ -887,15 +971,7 @@ impl MemoryEngine {
             // D-069: keep each document intact. The worker partitions extraction internally.
             work.push(queued(bank, &id, &batch, &opts, &scoped));
         }
-        self.store
-            .ensure_bank(&schema, bank, &BankDefaults::default())
-            .await?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                scoped.check_cancelled()?;
-                PgStore::insert_operations_in(tx, &schema, bank, &work).await
-            })
-            .await
+        Ok(work)
     }
 
     /// Execute a queued Doc 05 retain with the worker's request context.
@@ -908,7 +984,9 @@ impl MemoryEngine {
         operation: &hs_core::types::AsyncOperation,
         ctx: &RequestContext,
     ) -> Result<RetainOutcome> {
-        if operation.operation_type != "retain" || operation.bank_id != bank {
+        if !matches!(operation.operation_type.as_str(), "retain" | "batch_retain")
+            || operation.bank_id != bank
+        {
             return Err(Error::BadRequest(
                 "Operation is not a retain for this bank".into(),
             ));
@@ -1229,6 +1307,8 @@ async fn persist_document(
         window.expected,
     )
     .await?;
+    PgStore::require_worker_claim_in(tx, schema, bank, scope.ctx.worker_claim.as_ref()).await?;
+    PgStore::queue_graph_victims_in(tx, schema, bank, window.remove).await?;
     PgStore::remove_retain_facts_in(tx, schema, bank, window.remove).await?;
     if window.write_document {
         PgStore::upsert_retain_document_in(tx, schema, &plan.document).await

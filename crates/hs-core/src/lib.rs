@@ -11,5 +11,5 @@ pub mod types;
 
 mod context;
 
-pub use context::{RequestContext, Transport};
+pub use context::{ClaimStamp, RequestContext, Transport, WorkerClaim};
 pub use error::{Error, Result};

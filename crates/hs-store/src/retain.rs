@@ -2,7 +2,7 @@
 
 use hs_core::{
     Error, Result,
-    types::{EntityId, JsonObject, LinkType, MemoryId, OperationId},
+    types::{EntityId, FactType, JsonObject, LinkType, MemoryId, OperationId},
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -434,6 +434,29 @@ impl PgStore {
         minimum: f64,
         streaming: bool,
     ) -> Result<Vec<NewLink>> {
+        self.retain_semantic_links_for_types(
+            s,
+            bank,
+            seeds,
+            excluded,
+            minimum,
+            streaming,
+            &crate::vectors::FACT_TYPES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // Use the same ANN query for retain and its typed graph repair seeds.
+    pub(crate) async fn retain_semantic_links_for_types(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        seeds: &[MemoryId],
+        excluded: &[MemoryId],
+        minimum: f64,
+        streaming: bool,
+        facts: &[FactType],
+    ) -> Result<Vec<NewLink>> {
         if seeds.is_empty() {
             return Ok(Vec::new());
         }
@@ -442,12 +465,15 @@ impl PgStore {
                 "SEMANTIC_LINK_MIN_SIMILARITY must be between 0 and 1".into(),
             ));
         }
+        if facts.is_empty() {
+            return Ok(Vec::new());
+        }
         let units = s.qualify("memory_units");
         let mut tx = self.pool.begin().await.map_err(db)?;
         let limit = if streaming { 20 } else { 50 };
         crate::vectors::set_ann_tuning(&mut tx, limit, self.ann_scan_tuples).await?;
         let mut links = Vec::new();
-        for kind in crate::vectors::FACT_TYPES {
+        for kind in facts {
             let query = semantic_query(&units, SemanticSeeds::Committed, limit);
             let rows: Vec<(MemoryId, MemoryId, f64)> = sqlx::query_as(&query)
                 .bind(bank)
@@ -560,7 +586,7 @@ impl PgStore {
         let row: Option<(Uuid, Option<Json<Value>>)> = sqlx::query_as(&format!(
             "SELECT b.internal_id,o.result_metadata FROM {} o
              JOIN {} b ON b.bank_id=o.bank_id
-             WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type='retain'",
+             WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type IN ('retain','batch_retain')",
             s.qualify("async_operations"),
             s.qualify("banks"),
         ))
@@ -681,8 +707,24 @@ impl PgStore {
         operation: OperationId,
         doc: &str,
     ) -> Result<()> {
+        self.with_bank_commit(s, bank, async |tx| {
+            Self::complete_retain_ann_in(tx, s, bank, operation, doc).await
+        })
+        .await
+    }
+
+    /// Clear the semantic refresh checkpoint in a bank transaction.
+    /// # Errors
+    /// Propagates storage errors and reports a missing operation.
+    pub async fn complete_retain_ann_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        operation: OperationId,
+        doc: &str,
+    ) -> Result<()> {
         let changed = sqlx::query(&format!("UPDATE {} SET result_metadata=result_metadata #- ARRAY['retain_ann_pending',$3::text],updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
-            .bind(bank).bind(operation).bind(doc).execute(&self.pool).await.map_err(db)?.rows_affected();
+            .bind(bank).bind(operation).bind(doc).execute(&mut **tx).await.map_err(db)?.rows_affected();
         if changed != 1 {
             return Err(Error::NotFound("Retain operation no longer exists".into()));
         }

@@ -211,10 +211,13 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` | `session_save_every_turns` | `i64` | `10` | With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle. |
 | `HINDSIGHT_API_WORKER_MAX_RETRIES` | `worker_max_retries` | `i64` | `3` | Max retries before marking task failed. |
 | `HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS` | `worker_task_retry_backoff_seconds` | `i64` | `60` | Seconds between retries on transient task failure. |
+| `HINDSIGHT_API_BACKPRESSURE_DEFER_SECONDS` | `backpressure_defer_seconds` | `i64` | `120` | Delay a worker operation when its storage is overloaded without spending a retry. |
 | `HINDSIGHT_API_WORKER_HTTP_PORT` | `worker_http_port` | `i64` | `8889` | HTTP port for worker metrics/health (worker CLI only). |
 | `HINDSIGHT_API_WORKER_MAX_SLOTS` | `worker_max_slots` | `i64` | `10` | Maximum concurrent tasks per worker (total across all operation types). |
 | `HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS` | `worker_shutdown_drain_seconds` | `f64` | `20.0` | On SIGTERM a worker (the API's embedded one included) stops claiming at once, then waits this long for in-flight tasks before cancelling them and handing them back to `pending` for another worker. |
 | `HINDSIGHT_API_OPERATION_RETENTION_DAYS` | `operation_retention_days` | `i64` | `0` | Static server-wide retention window for completed, failed, and cancelled operation rows, including their task payload and result metadata. `0` (the default) keeps them indefinitely; set a positive number of days to enable automatic pruning. |
+| `HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS` | `audit_log_retention_days` | `i64` | `-1` | Retention of audit rows in days; nonpositive keeps them. |
+| `HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS` | `llm_trace_retention_days` | `i64` | `1` | Retention of LLM request traces in days; nonpositive keeps them. |
 | `HINDSIGHT_API_OPERATION_CLEANUP_BATCH_SIZE` | `operation_cleanup_batch_size` | `i64` | `1000` | Maximum expired terminal operation rows deleted per tenant schema during each cleanup cycle. |
 | `HINDSIGHT_API_RETAIN_MAX_CONCURRENT` | `retain_max_concurrent` | `i64` | `4` | Max concurrent retain DB phases (HNSW reads + writes). |
 | `HINDSIGHT_API_RETAIN_SUBBATCH_CONCURRENCY` | `retain_subbatch_concurrency` | `i64` | `1` | Sub-batches of one document processed at a time. |
@@ -234,6 +237,10 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_BM25_MAX_QUERY_TERMS` | `bm25_max_query_terms` | `i64` | `16` | Cap on the number of terms in the native PostgreSQL BM25 `tsquery`. |
 | `HINDSIGHT_API_BM25_SELECTIVE_TERMS` | `bm25_selective_terms` | `bool` | `true` | When the cap above trims a query, whether to keep the most selective terms (lowest document frequency, from `pg_stats`) rather than the first N. `true` is strictly better for recall at no extra cost when stats exist; set `false` to opt out of the catalog read and cap by position. |
 | `HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ` | `text_search_extension_native_max_term_doc_freq` | `f64` | `1.0` | Drop native BM25 query terms found in more than this share of the searched table's rows (memories, and pages for page search) (tenant-wide document frequency from `pg_stats`, `0.0`–`1.0`), whatever the query length. |
+| `HINDSIGHT_API_WEBHOOK_URL` | `webhook_url` | `Option<String>` | Unset | Optional server-wide webhook destination. |
+| `HINDSIGHT_API_WEBHOOK_SECRET` | `webhook_secret` | `Option<String>` | Unset | Signing secret for the server-wide webhook. |
+| `HINDSIGHT_API_WEBHOOK_EVENT_TYPES` | `webhook_event_types` | `Vec<String>` | `["consolidation.completed"]` | Comma-separated events delivered to the server-wide webhook. |
+| `HINDSIGHT_API_WEBHOOK_EXPOSE_RESPONSE_BODY` | `webhook_expose_response_body` | `bool` | `false` | Allow storage of bounded upstream webhook response bodies for delivery history. |
 | `HINDSIGHT_API_WEBHOOK_ALLOWED_HOSTS` | `webhook_allowed_hosts` | `Vec<String>` | `[]` | Comma-separated hosts or IP/CIDR ranges permitted as webhook destinations in addition to public addresses. |
 | `HINDSIGHT_API_EXTENSION_PASSTHROUGH_HEADERS` | `extension_passthrough_headers` | `Vec<String>` | `[]` | Comma-separated request headers available to extensions. |
 | `HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS` | `maintenance_start_jitter_seconds` | `i64` | `60` | Upper bound on a random delay applied before a process runs its first maintenance tick. |

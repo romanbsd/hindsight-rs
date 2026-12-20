@@ -35,6 +35,12 @@ sha1 = "0.10"
 croner.workspace = true
 zip = { version = "9.9", default-features = false }
 tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+hmac = "0.12"
+hex = "0.4"
+ipnet = "2"
+url.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

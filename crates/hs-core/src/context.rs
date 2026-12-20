@@ -15,6 +15,42 @@ pub enum Transport {
     System,
 }
 
+/// Exact worker ownership of a persisted operation.
+#[derive(Clone, Debug)]
+pub struct WorkerClaim {
+    pub operation_id: OperationId,
+    pub worker_id: String,
+    pub claimed_at: jiff::Timestamp,
+}
+
+/// Operation and timestamp within a worker's schema-specific claim registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClaimStamp {
+    pub operation_id: OperationId,
+    pub claimed_at: jiff::Timestamp,
+}
+
+impl WorkerClaim {
+    /// Identify this claim within its worker and schema.
+    #[must_use]
+    pub fn stamp(&self) -> ClaimStamp {
+        ClaimStamp {
+            operation_id: self.operation_id,
+            claimed_at: self.claimed_at,
+        }
+    }
+
+    /// Extract ownership only when both the worker and timestamp are present.
+    #[must_use]
+    pub fn from_operation(operation: &crate::types::AsyncOperation) -> Option<Self> {
+        Some(Self {
+            operation_id: operation.operation_id,
+            worker_id: operation.worker_id.clone()?,
+            claimed_at: operation.claimed_at?,
+        })
+    }
+}
+
 /// Credentials, tenant scope, and cooperative cancellation for an operation.
 // These are independent protocol flags, including for background user requests.
 #[allow(clippy::struct_excessive_bools)]
@@ -36,6 +72,7 @@ pub struct RequestContext {
     pub sub_operation: bool,
     pub retry_count: u32,
     pub operation_id: Option<OperationId>,
+    pub worker_claim: Option<WorkerClaim>,
 }
 
 impl fmt::Debug for RequestContext {

@@ -5,6 +5,7 @@ mod consolidation;
 mod discovery;
 mod documents;
 mod entities;
+mod graph_maintenance;
 mod mental_models;
 mod migrations;
 mod observability;
@@ -22,6 +23,7 @@ mod types;
 mod units;
 mod vectors;
 mod webhooks;
+mod worker;
 
 pub use banks::{BankDefaults, BankListFilter, BankPatch, BankStats};
 pub use consolidation::{
@@ -40,7 +42,7 @@ pub use mental_models::{
 pub use migrations::run_migrations;
 pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
 pub use observations::{ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite};
-pub use operations::{NewOperation, OperationOutcome};
+pub use operations::{DeleteOperationOutcome, NewOperation, OperationOutcome, OperationView};
 pub use pages::{
     AutomaticModelPlan, ExportPage, ExportRow, KnowledgePage, KnowledgePageKind,
     MentalModelHistory, ModelMutation, ModelPlan, ModelRefreshSchedule, ModelResponseMutation,
@@ -65,7 +67,12 @@ pub use units::{
     UnitListQuery,
 };
 pub use vectors::bank_index_name;
+pub use webhooks::WebhookDestination;
 
 fn db(error: sqlx::Error) -> hs_core::Error {
     hs_core::Error::Db(Box::new(error))
 }
+
+pub use worker::{WorkListener, WorkerLease, missing_relation};
+
+pub use graph_maintenance::GraphMaintenanceBatch;

@@ -1,15 +1,38 @@
 use hs_core::{
     Error, Result,
-    types::{AsyncOperation, Webhook},
+    types::{AsyncOperation, JsonObject, OperationId, Webhook},
 };
 use serde_json::Value;
 use sqlx::{PgConnection, Row, postgres::PgRow, types::Json};
 use uuid::Uuid;
 
 use crate::{
-    NewOperation, Page, Paged, PgStore, Schema, db,
+    NewOperation, Page, Paged, PgStore, PgTx, Schema, db,
     types::{json, moment},
 };
+
+/// Current delivery settings for an enabled webhook.
+pub struct WebhookDestination {
+    pub url: String,
+    pub secret: Option<String>,
+    pub http_config: JsonObject,
+}
+
+pub(crate) struct WebhookEvent<'a> {
+    pub name: &'a str,
+    pub data: &'a Value,
+}
+
+impl<'a> WebhookEvent<'a> {
+    pub(crate) fn new(name: &'a str, data: &'a Value) -> Self {
+        Self { name, data }
+    }
+}
+
+enum WebhookRecipient {
+    Subscription(Uuid),
+    Global,
+}
 
 impl PgStore {
     /// List webhook subscriptions belonging to the requested bank or global scope.
@@ -51,6 +74,30 @@ impl PgStore {
     ) -> Result<Option<Webhook>> {
         let mut conn = self.acquire().await?;
         get_webhook_in(&mut conn, s, bank, id).await
+    }
+
+    /// Resolve one enabled subscription visible from a bank, including schema-wide hooks.
+    /// # Errors
+    /// Propagates PostgreSQL and decoding errors.
+    pub async fn delivery_webhook(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: Uuid,
+    ) -> Result<Option<WebhookDestination>> {
+        let mut conn = self.acquire().await?;
+        let row: Option<(String, Option<String>, Json<JsonObject>)> = sqlx::query_as(&format!(
+            "SELECT url,secret,http_config FROM {} WHERE id=$1 AND enabled AND (bank_id=$2 OR bank_id IS NULL)",
+            s.qualify("webhooks")
+        ))
+        .bind(id).bind(bank).fetch_optional(&mut *conn).await.map_err(db)?;
+        Ok(
+            row.map(|(url, secret, Json(http_config))| WebhookDestination {
+                url,
+                secret,
+                http_config,
+            }),
+        )
     }
 
     /// Create or update a webhook without allowing an ID to change scope.
@@ -124,19 +171,154 @@ impl PgStore {
                             || hook.event_types.iter().any(|ty| ty == event))
                 })
                 .ok_or_else(|| Error::NotFound("Webhook is not subscribed to the event".into()))?;
-            let id = Uuid::new_v4();
-            let operation = NewOperation {
-                id,
-                operation_type: "webhook_delivery".into(),
-                serialization_key: None,
-                payload: serde_json::json!({
-                    "type": "webhook_delivery", "operation_id": id, "bank_id": bank,
-                    "webhook_id": subscription.id, "event": event, "data": data,
-                }),
-            };
+            let operation = delivery_task(
+                bank,
+                &serde_json::json!(subscription.id),
+                event,
+                &data,
+                Uuid::new_v4(),
+                None,
+                hs_core::time::utc_now(),
+            );
             Self::insert_operation_in(tx, s, bank, &operation).await
         })
         .await
+    }
+    // Build one stable event identity across subscriptions without placing any
+    // secret or destination URL in durable tasks (D-034).
+    pub(crate) async fn webhook_delivery_tasks_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        events: &[WebhookEvent<'_>],
+        source: Option<OperationId>,
+    ) -> Result<Vec<Vec<NewOperation>>> {
+        let names = events.iter().map(|event| event.name).collect::<Vec<_>>();
+        let recipients = self
+            .matching_webhook_recipients(tx, s, bank, &names)
+            .await?;
+        Ok(delivery_tasks(
+            bank,
+            events,
+            recipients,
+            source,
+            hs_core::time::utc_now(),
+        ))
+    }
+
+    async fn matching_webhook_recipients(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        names: &[&str],
+    ) -> Result<Vec<Vec<WebhookRecipient>>> {
+        let rows:Vec<(i64,Uuid)>=sqlx::query_as(&format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id",s.qualify("webhooks")))
+            .bind(bank).bind(names).fetch_all(&mut **tx).await.map_err(db)?;
+        let mut groups: Vec<Vec<WebhookRecipient>> = names.iter().map(|_| Vec::new()).collect();
+        for (position, id) in rows {
+            let index = usize::try_from(position - 1).map_err(anyhow::Error::from)?;
+            let group = groups
+                .get_mut(index)
+                .ok_or_else(|| anyhow::anyhow!("Invalid event position"))?;
+            group.push(WebhookRecipient::Subscription(id));
+        }
+        if let Some(global) = &self.global_webhook_events {
+            for (name, group) in names.iter().zip(&mut groups) {
+                if global.iter().any(|kind| kind == name) {
+                    group.push(WebhookRecipient::Global);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Persist document-retain events in the same transaction as its final fact checkpoint.
+    /// # Errors
+    /// Propagates storage failures.
+    pub async fn queue_retain_events_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        document: &str,
+        tags: &[String],
+        source: Option<OperationId>,
+    ) -> Result<()> {
+        let names = ["retain.extract_and_embed", "retain.completed"];
+        let recipients = self
+            .matching_webhook_recipients(tx, s, bank, &names)
+            .await?;
+        if recipients.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        let at = hs_core::time::utc_now();
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {} WHERE bank_id=$1 AND document_id=$2",
+            s.qualify("memory_units")
+        ))
+        .bind(bank)
+        .bind(document)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+        let data =
+            serde_json::json!({"document_id":document,"tags":tags,"memory_unit_count":count});
+        let events = names.map(|name| WebhookEvent::new(name, &data));
+        let tasks = delivery_tasks(bank, &events, recipients, source, at)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        Self::insert_operations_in(tx, s, bank, &tasks).await?;
+        Ok(())
+    }
+}
+
+fn delivery_tasks(
+    bank: &str,
+    events: &[WebhookEvent<'_>],
+    recipients: Vec<Vec<WebhookRecipient>>,
+    source: Option<OperationId>,
+    at: jiff::Timestamp,
+) -> Vec<Vec<NewOperation>> {
+    events
+        .iter()
+        .zip(recipients)
+        .map(|(event, group)| {
+            if group.is_empty() {
+                return Vec::new();
+            }
+            let event_id = Uuid::new_v4();
+            group
+                .into_iter()
+                .map(|recipient| {
+                    let id = match recipient {
+                        WebhookRecipient::Subscription(id) => serde_json::json!(id),
+                        WebhookRecipient::Global => serde_json::json!("global"),
+                    };
+                    delivery_task(bank, &id, event.name, event.data, event_id, source, at)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn delivery_task(
+    bank: &str,
+    webhook_id: &Value,
+    event: &str,
+    data: &Value,
+    event_id: Uuid,
+    source: Option<OperationId>,
+    at: jiff::Timestamp,
+) -> NewOperation {
+    let id = Uuid::new_v4();
+    NewOperation {
+        id,
+        operation_type: "webhook_delivery".into(),
+        serialization_key: None,
+        payload: serde_json::json!({"type":"webhook_delivery","operation_id":id,"bank_id":bank,"webhook_id":webhook_id,"event":event,"data":data,"event_id":event_id,"source_operation_id":source.unwrap_or(event_id),"timestamp":at,"status":"completed"}),
     }
 }
 

@@ -8,6 +8,7 @@ pub mod recall;
 pub mod reflect;
 pub mod retain;
 mod trigram;
+pub mod worker;
 
 pub use engine::MemoryEngine;
 

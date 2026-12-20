@@ -2,7 +2,7 @@ use hs_core::{Error, Result, types::JsonObject};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, types::Json};
+use sqlx::{PgConnection, QueryBuilder, types::Json};
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
@@ -185,7 +185,11 @@ impl PgStore {
         Ok(LlmRequestWriter { sender, task })
     }
 
-    /// Discover schemas with rows eligible for the retention sweep.
+    /// Discover candidate schemas for the retention sweep.
+    ///
+    /// A tenant-only migration can omit the public discovery functions. In
+    /// that case scan migrated tenant schemas and let the indexed pruning
+    /// statement determine which rows are expired (D-092).
     ///
     /// Nonpositive retention keeps all rows and returns an empty list.
     ///
@@ -210,7 +214,103 @@ impl PgStore {
                     .bind(days)
             }
         };
-        query.fetch_all(&mut *conn).await.map_err(db)
+        let result = query.fetch_all(&mut *conn).await;
+        if matches!(&result, Err(sqlx::Error::Database(error)) if error.code().is_some_and(|code| code == "42883"))
+        {
+            drop(conn);
+            return self.worker_schemas().await;
+        }
+        result.map_err(db)
+    }
+
+    /// Discover schemas for all active retention policies in one sweep.
+    /// Existing public helpers keep their DDL-safe table probes. Tenant-only
+    /// deployments share one catalog discovery across unavailable helpers.
+    /// # Errors
+    /// Propagates PostgreSQL and schema discovery errors.
+    pub async fn retention_candidates(
+        &self,
+        policies: &[(RetentionTable, i32)],
+    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
+        let mut groups: Vec<_> = policies
+            .iter()
+            .filter(|(_, days)| *days > 0)
+            .map(|&(table, days)| (table, days, Vec::new()))
+            .collect();
+        if groups.is_empty() {
+            return Ok(groups);
+        }
+        let mut conn = self.acquire().await?;
+        let (operations, other):(bool,bool) = sqlx::query_as("SELECT to_regprocedure('public.schemas_with_expired_operations(integer)') IS NOT NULL,to_regprocedure('public.schemas_with_expired_rows(text,text,integer)') IS NOT NULL")
+            .fetch_one(&mut *conn).await.map_err(db)?;
+        let mut query = QueryBuilder::new("");
+        let mut has_query = false;
+        let mut fallback = Vec::new();
+        for (index, (table, days, _)) in groups.iter().enumerate() {
+            let available = match table {
+                RetentionTable::Operations => operations,
+                _ => other,
+            };
+            if !available {
+                fallback.push(index);
+                continue;
+            }
+            if has_query {
+                query.push(" UNION ALL ");
+            }
+            has_query = true;
+            query
+                .push("SELECT ")
+                .push_bind(i64::try_from(index).map_err(anyhow::Error::from)?)
+                .push("::bigint AS policy,schema_name FROM ");
+            match table {
+                RetentionTable::Operations => {
+                    query
+                        .push("public.schemas_with_expired_operations(")
+                        .push_bind(*days)
+                        .push(") AS schema_name");
+                }
+                _ => {
+                    query
+                        .push("public.schemas_with_expired_rows(")
+                        .push_bind(table.name())
+                        .push(",'started_at',")
+                        .push_bind(*days)
+                        .push(") AS schema_name");
+                }
+            }
+        }
+        if has_query {
+            let rows = query
+                .build_query_as::<(i64, String)>()
+                .fetch_all(&mut *conn)
+                .await;
+            // A public helper may disappear after the catalog check.
+            if matches!(&rows, Err(sqlx::Error::Database(error)) if error.code().is_some_and(|code|code=="42883"))
+            {
+                drop(conn);
+                for (table, days, names) in &mut groups {
+                    *names = self.schemas_with_expired_rows(*table, *days).await?;
+                }
+                return Ok(groups);
+            }
+            for (index, name) in rows.map_err(db)? {
+                let index = usize::try_from(index).map_err(anyhow::Error::from)?;
+                groups
+                    .get_mut(index)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid retention policy index"))?
+                    .2
+                    .push(name);
+            }
+        }
+        drop(conn);
+        if !fallback.is_empty() {
+            let names = self.worker_schemas().await?;
+            for index in fallback {
+                groups[index].2.clone_from(&names);
+            }
+        }
+        Ok(groups)
     }
 
     /// Delete rows older than a retention cutoff in bounded batches.

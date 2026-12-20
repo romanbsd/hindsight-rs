@@ -204,10 +204,13 @@ config_fields! {
         session_save_every_turns: i64 = 10, "SESSION_SAVE_EVERY_TURNS", "With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle.";
         worker_max_retries: i64 = 3, "WORKER_MAX_RETRIES", "Max retries before marking task failed.";
         worker_task_retry_backoff_seconds: i64 = 60, "WORKER_TASK_RETRY_BACKOFF_SECONDS", "Seconds between retries on transient task failure.";
+        backpressure_defer_seconds: i64 = 120, "BACKPRESSURE_DEFER_SECONDS", "Delay a worker operation when its storage is overloaded without spending a retry.";
         worker_http_port: i64 = 8889, "WORKER_HTTP_PORT", "HTTP port for worker metrics/health (worker CLI only).";
         worker_max_slots: i64 = 10, "WORKER_MAX_SLOTS", "Maximum concurrent tasks per worker (total across all operation types).";
         worker_shutdown_drain_seconds: f64 = 20.0, "WORKER_SHUTDOWN_DRAIN_SECONDS", "On SIGTERM a worker (the API's embedded one included) stops claiming at once, then waits this long for in-flight tasks before cancelling them and handing them back to `pending` for another worker.";
         operation_retention_days: i64 = 0, "OPERATION_RETENTION_DAYS", "Static server-wide retention window for completed, failed, and cancelled operation rows, including their task payload and result metadata. `0` (the default) keeps them indefinitely; set a positive number of days to enable automatic pruning.";
+        audit_log_retention_days: i64 = -1, "AUDIT_LOG_RETENTION_DAYS", "Retention of audit rows in days; nonpositive keeps them.";
+        llm_trace_retention_days: i64 = 1, "LLM_TRACE_RETENTION_DAYS", "Retention of LLM request traces in days; nonpositive keeps them.";
         operation_cleanup_batch_size: i64 = 1000, "OPERATION_CLEANUP_BATCH_SIZE", "Maximum expired terminal operation rows deleted per tenant schema during each cleanup cycle.";
         retain_max_concurrent: i64 = 4, "RETAIN_MAX_CONCURRENT", "Max concurrent retain DB phases (HNSW reads + writes).";
         retain_subbatch_concurrency: i64 = 1, "RETAIN_SUBBATCH_CONCURRENCY", "Sub-batches of one document processed at a time.";
@@ -227,6 +230,10 @@ config_fields! {
         bm25_max_query_terms: i64 = 16, "BM25_MAX_QUERY_TERMS", "Cap on the number of terms in the native PostgreSQL BM25 `tsquery`.";
         bm25_selective_terms: bool = true, "BM25_SELECTIVE_TERMS", "When the cap above trims a query, whether to keep the most selective terms (lowest document frequency, from `pg_stats`) rather than the first N. `true` is strictly better for recall at no extra cost when stats exist; set `false` to opt out of the catalog read and cap by position.";
         text_search_extension_native_max_term_doc_freq: f64 = 1.0, "TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ", "Drop native BM25 query terms found in more than this share of the searched table's rows (memories, and pages for page search) (tenant-wide document frequency from `pg_stats`, `0.0`–`1.0`), whatever the query length.";
+        webhook_url: Option<String> = None, "WEBHOOK_URL", "Optional server-wide webhook destination.";
+        webhook_secret: Option<String> = None, "WEBHOOK_SECRET", "Signing secret for the server-wide webhook.";
+        webhook_event_types: Vec<String> = vec!["consolidation.completed".into()], "WEBHOOK_EVENT_TYPES", "Comma-separated events delivered to the server-wide webhook.";
+        webhook_expose_response_body: bool = false, "WEBHOOK_EXPOSE_RESPONSE_BODY", "Allow storage of bounded upstream webhook response bodies for delivery history.";
         webhook_allowed_hosts: Vec<String> = Vec::new(), "WEBHOOK_ALLOWED_HOSTS", "Comma-separated hosts or IP/CIDR ranges permitted as webhook destinations in addition to public addresses.";
         extension_passthrough_headers: Vec<String> = Vec::new(), "EXTENSION_PASSTHROUGH_HEADERS", "Comma-separated request headers available to extensions.";
         maintenance_start_jitter_seconds: i64 = 60, "MAINTENANCE_START_JITTER_SECONDS", "Upper bound on a random delay applied before a process runs its first maintenance tick.";

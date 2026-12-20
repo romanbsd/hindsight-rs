@@ -25,6 +25,7 @@ pub struct PgStore {
     pub(crate) ann_scan_tuples: Option<i32>,
     pub(crate) observation_history: bool,
     pub(crate) observation_history_limit: i64,
+    pub(crate) global_webhook_events: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,11 @@ impl PgStore {
             ann_scan_tuples,
             observation_history: config.enable_observation_history,
             observation_history_limit: config.observation_history_max_entries.max(0),
+            global_webhook_events: config
+                .webhook_url
+                .as_ref()
+                .filter(|url| !url.is_empty())
+                .map(|_| config.webhook_event_types.clone()),
         })
     }
 

@@ -169,22 +169,18 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
         let schema = self.schema(&ctx)?;
-        let live = self
+        let (status, mut payload) = self
             .store
-            .get_operation(&schema, bank, operation.operation_id)
-            .await?
-            .ok_or(Error::Cancelled)?;
-        if live.operation_type != "consolidation" {
-            return Err(Error::BadRequest("Operation is not consolidation".into()));
-        }
-        let payload = live
-            .task_payload
-            .ok_or_else(|| Error::BadRequest("Consolidation operation has no payload".into()))?;
-        if let Some(outcome) = payload.get("round_outcome") {
-            return serde_json::from_value(outcome.clone())
+            .consolidation_task_payload(&schema, bank, operation.operation_id)
+            .await?;
+        if let Some(outcome) = payload
+            .as_object_mut()
+            .and_then(|payload| payload.remove("round_outcome"))
+        {
+            return serde_json::from_value(outcome)
                 .map_err(|error| anyhow::Error::from(error).into());
         }
-        if live.status != hs_core::types::OperationStatus::Processing {
+        if status != hs_core::types::OperationStatus::Processing {
             return Err(Error::Cancelled);
         }
         let task =
@@ -423,6 +419,13 @@ impl Run<'_> {
                     .await?;
                     false
                 };
+                PgStore::require_worker_claim_in(
+                    tx,
+                    self.schema,
+                    self.bank,
+                    self.context.worker_claim.as_ref(),
+                )
+                .await?;
                 write(tx, tags_persisted).await
             })
             .await
@@ -447,14 +450,18 @@ impl Run<'_> {
                     "observations_updated": outcome.updated,
                     "observations_deleted": outcome.deleted,
                 });
-                outcome.mental_models_scheduled = PgStore::queue_consolidation_completion_in(
-                    tx,
-                    self.schema,
-                    self.bank,
-                    &task.pending_refresh_tags,
-                    &data,
-                )
-                .await?;
+                outcome.mental_models_scheduled = self
+                    .engine
+                    .store
+                    .queue_consolidation_completion_in(
+                        tx,
+                        self.schema,
+                        self.bank,
+                        &task.pending_refresh_tags,
+                        &data,
+                        self.operation,
+                    )
+                    .await?;
             }
             PgStore::checkpoint_consolidation_round_in(
                 tx,
@@ -510,7 +517,17 @@ impl Run<'_> {
 
     async fn event(&self, event: &str, data: &serde_json::Value) -> Result<()> {
         self.with_checked_commit(None, async |tx, _| {
-            PgStore::queue_consolidation_event_in(tx, self.schema, self.bank, event, data).await
+            self.engine
+                .store
+                .queue_consolidation_event_in(
+                    tx,
+                    self.schema,
+                    self.bank,
+                    event,
+                    data,
+                    self.operation,
+                )
+                .await
         })
         .await
     }

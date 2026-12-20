@@ -718,6 +718,7 @@ impl PgStore {
         let outcome = self
             .with_bank_commit(s, bank, async |tx| {
                 // D-066: a fact deletion invalidates concurrent document retain plans.
+                Self::queue_graph_victims_in(tx, s, bank, ids).await?;
                 crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
                 sqlx::query(&format!(
                     "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
