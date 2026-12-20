@@ -339,6 +339,17 @@ impl Routes {
         self.operations.insert((spec_path, "get"));
     }
 
+    /// Register a static POST alias for a reserved dynamic path.
+    pub fn post_path<H, T>(&mut self, spec_path: &'static str, route_path: &'static str, handler: H)
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        assert!(operation(spec_path, "post").is_some());
+        self.router = std::mem::take(&mut self.router).route(route_path, routing::post(handler));
+        self.operations.insert((spec_path, "post"));
+    }
+
     /// Multipart handlers enforce their own aggregate byte limits.
     pub fn post_multipart<H, T>(
         &mut self,

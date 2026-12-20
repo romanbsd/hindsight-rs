@@ -267,6 +267,7 @@ async fn tool_catalog_and_engine_lifecycle() {
         .mount(&provider)
         .await;
     let fixture = common::fixture_with(|config| {
+        config.enable_kb=false;
         config.mcp_instructions = Some("  Prefer concise facts.  ".into());
         config.retain_extraction_mode = "chunks".into();
         config.enable_observations = false;
@@ -813,7 +814,11 @@ async fn trace_only_preserves_directives_and_provider_inputs() {
 async fn benchmark_mcp_transports() {
     use std::{sync::Arc, time::Instant};
     for stateless in [false, true] {
-        let fixture = common::fixture_with(|config| config.mcp_stateless = stateless).await;
+        let fixture = common::fixture_with(|config| {
+            config.mcp_stateless = stateless;
+            config.enable_kb = false;
+        })
+        .await;
         let (uri, stop, task) = server(&fixture).await;
         let start = Instant::now();
         let client = Arc::new(connect(format!("{uri}/mcp/"), None, Some("bench")).await);
@@ -868,4 +873,60 @@ async fn benchmark_mcp_transports() {
         fixture.cleanup().await;
         task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector and loopback"]
+async fn knowledge_and_session_tool_catalogs_match_enabled_modes() {
+    let fixture = common::fixture_with(|config| {
+        config.enable_kb = true;
+        config.enable_sessions = true;
+        config.kb_embeddings_provider = "text".into();
+    })
+    .await;
+    let (uri, stop, task) = server(&fixture).await;
+    let multi = connect(format!("{uri}/mcp/"), None, None).await;
+    let tools = multi.list_tools(None).await.unwrap().tools;
+    assert!(tools.iter().any(|tool| tool.name == "list_sessions"));
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool.name == "search_knowledge_bank")
+    );
+    successful(
+        &multi,
+        "create_knowledge_bank",
+        json!({"bank_id":"library"}),
+    )
+    .await;
+    let knowledge = connect(format!("{uri}/mcp/kb/library/"), None, None).await;
+    let tools = knowledge.list_tools(None).await.unwrap().tools;
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().all(|tool| tool.name.contains("knowledge")));
+    successful(
+        &knowledge,
+        "ingest_knowledge_text",
+        json!({"document_id":"a","text":"The blue pipeline deploys on Monday."}),
+    )
+    .await;
+    let found = successful(
+        &knowledge,
+        "search_knowledge_bank",
+        json!({"query":"when does the blue pipeline deploy"}),
+    )
+    .await;
+    assert_eq!(found["results"][0]["document_id"], "a");
+    let (_, http, _) = fixture
+        .request(
+            Method::POST,
+            "/v1/default/knowledge-banks/library/search",
+            Some(json!({"query":"when does the blue pipeline deploy"})),
+        )
+        .await;
+    assert_eq!(found["results"], http["results"]);
+    knowledge.cancel().await.unwrap();
+    multi.cancel().await.unwrap();
+    stop.cancel();
+    fixture.cleanup().await;
+    task.await.unwrap().unwrap();
 }

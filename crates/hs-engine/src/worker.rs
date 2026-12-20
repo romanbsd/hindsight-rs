@@ -47,9 +47,11 @@ enum TaskKind {
     BankExport,
     BankImport,
     BankClone,
+    SessionSync,
+    KnowledgeIngest,
 }
 impl TaskKind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::Consolidation,
         Self::GraphMaintenance,
         Self::MentalModelRefresh,
@@ -63,6 +65,8 @@ impl TaskKind {
         Self::BankExport,
         Self::BankImport,
         Self::BankClone,
+        Self::SessionSync,
+        Self::KnowledgeIngest,
     ];
     const fn index(self) -> usize {
         self as usize
@@ -82,6 +86,8 @@ impl TaskKind {
             Self::BankExport => &["export_bank"],
             Self::BankImport => &["import_bank"],
             Self::BankClone => &["clone_bank"],
+            Self::SessionSync => &["session_sync"],
+            Self::KnowledgeIngest => &["knowledge_ingest"],
         }
     }
     fn parse(wire: &str) -> Option<Self> {
@@ -91,7 +97,7 @@ impl TaskKind {
     }
     fn timeout(self, config: &HindsightConfig) -> Option<Duration> {
         let seconds = match self {
-            Self::Retain | Self::FileRetain => config.retain_wall_timeout,
+            Self::Retain | Self::FileRetain | Self::SessionSync => config.retain_wall_timeout,
             Self::Consolidation => config.consolidation_wall_timeout,
             Self::MentalModelRefresh => config.reflect_wall_timeout,
             Self::Webhook => 600,
@@ -102,7 +108,8 @@ impl TaskKind {
             | Self::DocumentImport
             | Self::BankExport
             | Self::BankImport
-            | Self::BankClone => 7200,
+            | Self::BankClone
+            | Self::KnowledgeIngest => 7200,
         };
         u64::try_from(seconds)
             .ok()
@@ -941,6 +948,17 @@ async fn dispatch(
         | TaskKind::BankClone => {
             Transition::completed(&Box::pin(engine.run_queued_transfer(bank, op, ctx)).await?)
         }
+        TaskKind::SessionSync => match Box::pin(engine.run_session_sync(bank, op, ctx)).await? {
+            Some(at) => Ok(Transition::new(OperationOutcome::Retry {
+                at,
+                message: None,
+                consume_retry: false,
+            })),
+            None => Transition::completed(&json!({})),
+        },
+        TaskKind::KnowledgeIngest => Transition::completed(
+            &Box::pin(engine.run_queued_knowledge_ingest(bank, op, ctx)).await?,
+        ),
         TaskKind::Webhook => webhook::deliver(sender, engine, schema, op, ctx).await,
         TaskKind::VectorMaintenance => Transition::completed(
             &json!({"indexes_built":engine.store.maintain_vector_indexes(schema,bank).await?}),

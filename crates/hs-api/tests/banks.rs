@@ -431,3 +431,40 @@ async fn alias_and_canonical_bank_cannot_claim_same_name_concurrently() {
     );
     app.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with pgvector"]
+async fn session_and_knowledge_feature_flags_match_routes() {
+    let disabled = common::fixture_with(|config| {
+        config.enable_kb = false;
+    })
+    .await;
+    let (status, version, _) = disabled.request(Method::GET, "/version", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version["features"]["sessions"], false);
+    assert_eq!(version["features"]["knowledge_banks"], false);
+    for path in [
+        "/v1/default/banks/default/sessions",
+        "/v1/default/knowledge-banks",
+    ] {
+        let (status, body, _) = disabled.request(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    disabled.cleanup().await;
+
+    let enabled = common::fixture_with(|config| {
+        config.enable_sessions = true;
+        config.enable_kb = true;
+        config.kb_embeddings_provider = "text".into();
+    })
+    .await;
+    let (status, version, _) = enabled.request(Method::GET, "/version", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version["features"]["sessions"], true);
+    assert_eq!(version["features"]["knowledge_banks"], true);
+    let (status, body, _) = enabled
+        .request(Method::GET, "/v1/default/knowledge-banks", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    enabled.cleanup().await;
+}

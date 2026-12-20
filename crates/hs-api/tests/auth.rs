@@ -246,6 +246,18 @@ struct Policy {
 }
 #[async_trait::async_trait]
 impl OperationValidator for Policy {
+    async fn validate_bank_read(&self, ctx: BankAccess<'_>) -> Validation {
+        if ctx
+            .ctx
+            .extra_headers
+            .get("x-test-scope")
+            .is_some_and(|value| value == "deny")
+        {
+            Validation::reject("Bank read denied")
+        } else {
+            Validation::Accept
+        }
+    }
     async fn precheck(&self, ctx: Precheck<'_>) -> Validation {
         if ctx
             .access
@@ -543,6 +555,61 @@ async fn memory_defense_redaction_block_and_durable_events() {
             .await
             .unwrap()
             .is_some()
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn knowledge_bank_kind_is_disclosed_only_after_authorization() {
+    let f = common::fixture_with_extensions(
+        |config| {
+            config.enable_kb = true;
+            config.extension_passthrough_headers = vec!["x-test-scope".into()];
+        },
+        ExtensionSet {
+            validator: Some(Arc::new(Policy {
+                reviewed: AtomicUsize::new(0),
+                completed: AtomicUsize::new(0),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let schema = hs_store::Schema::new(&f.schema).unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO {} (bank_id,kind) VALUES ('library','knowledge')",
+        schema.qualify("banks")
+    ))
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    for bank in ["library", "missing"] {
+        let (status, body) = request(
+            &f,
+            Method::GET,
+            &format!("/v1/default/banks/{bank}/memories/list"),
+            None,
+            Some("deny"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, json!({"detail":"Bank read denied"}));
+    }
+    let (status, body) = request(
+        &f,
+        Method::GET,
+        "/v1/default/banks/library/memories/list",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["detail"],
+        "'library' is a knowledge bank; use /v1/default/knowledge-banks/library"
     );
     f.cleanup().await;
 }

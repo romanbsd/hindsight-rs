@@ -368,7 +368,7 @@ pub(crate) async fn cancel_operation(State(state): State<Arc<AppState>>, path: B
     check_operation_change(&state, &path, id, changed, "cancelled").await
 }
 
-async fn retry_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
+pub(crate) async fn retry_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     let id = operation_id(&path)?;
     let changed = state
         .engine
@@ -377,7 +377,7 @@ async fn retry_operation(State(state): State<Arc<AppState>>, path: BankPath) -> 
     check_operation_change(&state, &path, id, changed, "queued for retry").await
 }
 
-async fn delete_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
+pub(crate) async fn delete_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     let id = operation_id(&path)?;
     let changed = state
         .engine

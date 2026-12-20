@@ -146,7 +146,7 @@ impl MemoryEngine {
     }
 }
 
-fn local_document(data: &[u8], mime: &str) -> Result<String> {
+pub(crate) fn local_document(data: &[u8], mime: &str) -> Result<String> {
     let failure = |err: &dyn std::fmt::Display| {
         Error::BadRequest(format!("Document conversion failed: {err}"))
     };
@@ -433,37 +433,51 @@ async fn llama_parse(
 }
 
 #[cfg(test)]
+pub(crate) fn pdf_fixture() -> Vec<u8> {
+    pdf_fixture_pages(1)
+}
+
+#[cfg(test)]
+pub(crate) fn pdf_fixture_pages(pages: usize) -> Vec<u8> {
+    use std::fmt::Write;
+    let stream = "BT /F1 12 Tf 72 700 Td (Hello PDF) Tj ET";
+    let kids = (5..pages + 5)
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+    ];
+    objects.extend((0..pages).map(|_|"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>".to_owned()));
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut offsets = Vec::new();
+    let size = objects.len() + 1;
+    for (idx, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", idx + 1).unwrap();
+    }
+    let start = pdf.len();
+    writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for offset in offsets {
+        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+    }
+    write!(
+        pdf,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    )
+    .unwrap();
+    pdf.into_bytes()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pdf_fixture() -> Vec<u8> {
-        use std::fmt::Write;
-        let stream = "BT /F1 12 Tf 72 700 Td (Hello PDF) Tj ET";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
-            format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len()),
-        ];
-        let mut pdf = "%PDF-1.4\n".to_owned();
-        let mut offsets = Vec::new();
-        for (idx, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            writeln!(pdf, "{} 0 obj\n{object}\nendobj", idx + 1).unwrap();
-        }
-        let start = pdf.len();
-        pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
-        for offset in offsets {
-            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
-        }
-        write!(
-            pdf,
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
-        )
-        .unwrap();
-        pdf.into_bytes()
-    }
 
     #[test]
     fn supported_native_files() {

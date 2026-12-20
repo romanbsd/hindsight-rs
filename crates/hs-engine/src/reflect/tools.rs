@@ -93,6 +93,8 @@ impl Limits {
 
 pub(super) struct Tools<'a> {
     pub engine: &'a MemoryEngine,
+    pub ctx: &'a hs_core::RequestContext,
+    pub knowledge_vision: bool,
     pub bank: &'a str,
     pub schema: &'a Schema<'a>,
     pub config: &'a HindsightConfig,
@@ -210,21 +212,24 @@ impl Tools<'_> {
                 None
             },
         };
-        let response = self
-            .engine
-            .recall_for_reflect(
-                crate::recall::RecallScope {
-                    schema: self.schema,
-                    bank: self.bank,
-                    config: self.config,
-                    filter: self.filter,
-                    queries: Some(&self.queries),
-                },
-                request,
-                types,
-            )
-            .await?;
-        Self::search_output_bounded(
+        let response = if types.is_empty() {
+            crate::recall::RecallResponse::default()
+        } else {
+            self.engine
+                .recall_for_reflect(
+                    crate::recall::RecallScope {
+                        schema: self.schema,
+                        bank: self.bank,
+                        config: self.config,
+                        filter: self.filter,
+                        queries: Some(&self.queries),
+                    },
+                    request,
+                    types,
+                )
+                .await?
+        };
+        let mut output = Self::search_output_bounded(
             &self.engine.cpu_slots,
             query,
             observations,
@@ -232,9 +237,140 @@ impl Tools<'_> {
             self.request.include.facts.is_some(),
             self.pending,
         )
-        .await
+        .await?;
+        if !observations && !self.request.abstain {
+            self.add_linked_documents(query, tokens, &mut output)
+                .await?;
+        }
+        Ok(output)
     }
 
+    async fn add_linked_documents(
+        &self,
+        query: &str,
+        tokens: i64,
+        output: &mut ToolOutput,
+    ) -> Result<()> {
+        // D-108: linked search contributes bounded text and source metadata to reasoning.
+        if self.config.enable_kb
+            && let Some(banks) = self.config.knowledge_banks.as_ref()
+        {
+            // Linked reads are on the caller's behalf, even if the memory recall
+            // itself is an internal sub-operation.
+            let caller = self.ctx.derive(|ctx| {
+                ctx.internal = false;
+                ctx.sub_operation = true;
+            });
+            let mut documents = Vec::new();
+            let mut remaining = usize::try_from(tokens).unwrap_or_default();
+            for bank in banks {
+                if remaining == 0 {
+                    break;
+                }
+                let mut query = crate::knowledge::KnowledgeSearch {
+                    query: Some(query.to_owned()),
+                    budget: match self.config.reflect_kb_search_budget.as_str() {
+                        "low" => hs_core::types::Budget::Low,
+                        "high" => hs_core::types::Budget::High,
+                        _ => hs_core::types::Budget::Mid,
+                    },
+                    media_types: self.config.reflect_kb_search_media_types.clone(),
+                    max_tokens: remaining.min(1_000_000),
+                    ..Default::default()
+                };
+                if self.config.reflect_kb_search_apply_tags {
+                    query.tags = Some(self.filter.tags.tags.clone());
+                    query.tags_match = self.filter.tags.mode;
+                    query.tag_groups = Some(self.filter.tags.groups.clone());
+                }
+                match self.engine.search_knowledge(bank, query, &caller).await {
+                    Ok(value) => {
+                        if let Some(hits) = value.get("results").and_then(Value::as_array) {
+                            for hit in hits {
+                                let mut doc = serde_json::Map::new();
+                                for field in [
+                                    "document_id",
+                                    "page",
+                                    "start_ms",
+                                    "end_ms",
+                                    "media_type",
+                                    "text",
+                                ] {
+                                    if let Some(value) = hit.get(field).filter(|v| !v.is_null()) {
+                                        doc.insert(field.into(), value.clone());
+                                    }
+                                }
+                                if let Some(source) = hit
+                                    .get("filename")
+                                    .filter(|v| !v.is_null())
+                                    .or_else(|| hit.get("document_id"))
+                                {
+                                    doc.insert("source".into(), source.clone());
+                                }
+                                self.attach_knowledge_picture(bank, hit, &caller, &mut doc, output)
+                                    .await?;
+                                let charge = doc
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map_or(30, |text| self.config.tokenizer_encoding.count(text));
+                                remaining = remaining.saturating_sub(charge);
+                                documents.push(Value::Object(doc));
+                            }
+                        }
+                    }
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => tracing::warn!(%bank, %error, "Linked knowledge search skipped"),
+                }
+            }
+            if !documents.is_empty() {
+                output.data.insert("documents_note".into(),json!("These documents come from the knowledge banks linked to this memory bank: authoritative product documentation. When a document and a memory disagree, the document is right; answer from the document and say the memory is outdated."));
+                output.data.insert("documents".into(), json!(documents));
+            }
+        }
+        Ok(())
+    }
+    async fn attach_knowledge_picture(
+        &self,
+        bank: &str,
+        hit: &Value,
+        caller: &hs_core::RequestContext,
+        doc: &mut serde_json::Map<String, Value>,
+        output: &mut ToolOutput,
+    ) -> Result<()> {
+        let image_limit = usize::try_from(self.config.reflect_kb_search_max_images)
+            .unwrap_or_default()
+            .min(super::history::MAX_KNOWLEDGE_PICTURES);
+        if self.knowledge_vision
+            && self.config.reflect_kb_search_images
+            && output.knowledge_pictures.len() < image_limit
+            && hit.get("passage_url").is_some_and(|url| !url.is_null())
+            && hit
+                .get("media_type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "document" | "image"))
+            && let Some(id) = hit.get("document_id").and_then(Value::as_str)
+            && let Some(index) = hit
+                .get("index")
+                .and_then(Value::as_i64)
+                .and_then(|index| i32::try_from(index).ok())
+        {
+            match self.engine.knowledge_picture(bank, id, index, caller).await {
+                Ok(Some(jpeg)) if jpeg.len() <= 2 * 1024 * 1024 => {
+                    let label = format!("Knowledge picture {bank}/{id}/{index}");
+                    doc.insert("picture".into(), json!(label));
+                    output
+                        .knowledge_pictures
+                        .push(super::history::KnowledgePicture {
+                            label,
+                            jpeg: jpeg.into(),
+                        });
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        Ok(())
+    }
     async fn search_output_bounded(
         slots: &std::sync::Arc<tokio::sync::Semaphore>,
         query: &str,

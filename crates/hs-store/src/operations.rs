@@ -281,6 +281,42 @@ impl PgStore {
         ))
     }
 
+    /// Enqueue one knowledge ingest parent and runnable children atomically.
+    /// # Errors
+    /// Rejects empty batches and propagates database errors.
+    pub async fn insert_knowledge_batch_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        parent: OperationId,
+        children: &[NewOperation],
+    ) -> Result<()> {
+        if children.is_empty() {
+            return Err(Error::BadRequest(
+                "Knowledge batch must contain a child".into(),
+            ));
+        }
+        let table = s.qualify("async_operations");
+        let ids: Vec<_> = children
+            .iter()
+            .flat_map(|child| {
+                child.payload["sources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|source| source["document_id"].as_str())
+            })
+            .collect();
+        let count = i64::try_from(children.len()).map_err(anyhow::Error::from)?;
+
+        sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'knowledge_ingest',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'num_sub_batches',$3::bigint,'document_ids',to_jsonb($4::text[])))"))
+            .bind(parent).bind(bank).bind(count).bind(&ids).execute(&mut **tx).await.map_err(db)?;
+        insert_operations(tx, s, bank, children, Some(parent), false).await?;
+        sqlx::query(&format!("UPDATE {table} SET result_metadata=result_metadata || jsonb_build_object('sub_batch_index',(result_metadata->>'sub_batch_index')::bigint+1,'total_sub_batches',$3::bigint,'document_ids',coalesce((SELECT jsonb_agg(source->>'document_id') FROM jsonb_array_elements(task_payload->'sources') source),'[]'::jsonb)) WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text)"))
+            .bind(bank).bind(parent.to_string()).bind(count).execute(&mut **tx).await.map_err(db)?;
+        Ok(())
+    }
+
     /// Claim ready tasks in one schema, skipping locked rows and respecting bank-scoped FIFO keys.
     ///
     /// # Errors
@@ -561,10 +597,10 @@ impl PgStore {
     ) -> Result<bool> {
         self.with_bank_commit(s,bank,async |tx| {
             let table=s.qualify("async_operations");
-            let row=sqlx::query(&format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing') RETURNING operation_type,result_metadata->>'parent_operation_id' AS parent_id"))
+            let row=sqlx::query(&format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing') RETURNING operation_type,result_metadata->>'parent_operation_id' AS parent_id,result_metadata @> '{{\"is_parent\":true}}'::jsonb AS is_parent"))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(row)=row else { return Ok(false) };
-            if row.try_get::<String,_>("operation_type").map_err(db)? == "batch_retain" {
+            if row.try_get::<String,_>("operation_type").map_err(db)? == "batch_retain" || row.try_get::<bool,_>("is_parent").map_err(db)? {
                 sqlx::query(&format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND status IN ('pending','processing')"))
                     .bind(bank).bind(id.to_string()).execute(&mut **tx).await.map_err(db)?;
             }
@@ -591,11 +627,11 @@ impl PgStore {
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             if let Some(parent) = row {
                 if let Some(parent) = parent.and_then(|parent| uuid::Uuid::parse_str(&parent).ok()) {
-                    sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL AND status IN ('failed','cancelled')"))
+                    sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL AND status IN ('failed','cancelled')"))
                         .bind(bank).bind(parent).execute(&mut **tx).await.map_err(db)?;
                 }
             } else {
-                let parent: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL)"))
+                let parent: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL)"))
                     .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
                 if !parent { return Ok(false); }
                 sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND {retryable}"))
@@ -1010,7 +1046,7 @@ pub(crate) async fn update_parent(
         return Ok(());
     };
     let table = s.qualify("async_operations");
-    let parent_live:Option<OperationId>=sqlx::query_scalar(&format!("SELECT operation_id FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='batch_retain' AND status IN ('pending','processing') FOR UPDATE"))
+    let parent_live:Option<OperationId>=sqlx::query_scalar(&format!("SELECT operation_id FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND status IN ('pending','processing') FOR UPDATE"))
         .bind(bank).bind(parent).fetch_optional(&mut *conn).await.map_err(db)?;
     if parent_live.is_none() {
         return Ok(());

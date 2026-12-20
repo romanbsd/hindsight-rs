@@ -131,9 +131,6 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
             .cloned()
             .unwrap_or_default();
         let resolved = ResolvedBank::resolve(state, &bank, &ctx).await?;
-        if resolved.is_knowledge() {
-            return Err(Error::BadRequest("Expected a memory bank".into()).into());
-        }
         if state.engine.validator().is_some() {
             let policy = operation(parts).map_or_else(
                 || {
@@ -160,6 +157,13 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
                     .and_then(|value| value.parse().ok()),
             )
             .await?;
+        }
+        if resolved.is_knowledge() {
+            return Err(Error::BadRequest(format!(
+                "'{}' is a knowledge bank; use /v1/default/knowledge-banks/{}",
+                resolved.bank, resolved.bank
+            ))
+            .into());
         }
         Ok(resolved.into_path(ctx, PathParams::Http(params)))
     }

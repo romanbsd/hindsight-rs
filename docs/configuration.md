@@ -218,7 +218,43 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS` | `retain_extract_causal_links` | `bool` | `true` | Extract causal relationships between facts. |
 | `HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS` | `retain_optional_fact_dimensions` | `bool` | `false` | Retain optional fact dimensions. |
 | `HINDSIGHT_API_RETAIN_MEMORY_BUDGET_MB` | `retain_memory_budget_mb` | `i64` | `128` | Estimated megabytes of response parsing, buffered facts, encoded payloads, embedding workspace and graph data allowed per retain part. Shared item fields are charged once per part. Streaming has at most two prepared parts in flight, with bounded provider concurrency. |
-| `HINDSIGHT_API_ENABLE_SESSIONS` | `enable_sessions` | `bool` | `false` | Live sessions on or off (not launched yet). |
+| `HINDSIGHT_API_ENABLE_SESSIONS` | `enable_sessions` | `bool` | `false` | Live sessions on or off. |
+| `HINDSIGHT_API_ENABLE_KB` | `enable_kb` | `bool` | `true` | Enable knowledge banks. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_IMAGES` | `reflect_kb_search_images` | `bool` | `true` | Add linked knowledge pictures to vision-capable reflect turns. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_MAX_IMAGES` | `reflect_kb_search_max_images` | `i64` | `4` | Maximum linked knowledge pictures in a reflect retrieval. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET` | `reflect_kb_search_budget` | `String` | `"mid"` | Linked knowledge search depth (low, mid, high). |
+| `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER` | `kb_embeddings_provider` | `String` | `"local"` | Knowledge bank embedding provider. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MODEL` | `kb_embeddings_model` | `Option<String>` | Unset | Knowledge bank embedding model. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_API_KEY` | `kb_embeddings_api_key` | `Option<String>` | Unset | Knowledge bank embedding credential. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_BASE_URL` | `kb_embeddings_base_url` | `Option<String>` | Unset | Knowledge bank embedding endpoint. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_DIMENSIONS` | `kb_embeddings_dimensions` | `Option<i64>` | Unset | Knowledge bank embedding dimensions. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MODALITIES` | `kb_embeddings_modalities` | `Option<Vec<String>>` | Unset | Supported knowledge bank embedding modalities. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_BATCH_SIZE` | `kb_embeddings_batch_size` | `i64` | `32` | Knowledge bank embedding batch size. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MAX_IN_FLIGHT` | `kb_embeddings_max_in_flight` | `i64` | `16` | Knowledge bank embedding concurrency. |
+| `HINDSIGHT_API_KB_RERANKER_URL` | `kb_reranker_url` | `Option<String>` | Unset | Knowledge bank reranker endpoint. |
+| `HINDSIGHT_API_KB_RERANKER_API_KEY` | `kb_reranker_api_key` | `Option<String>` | Unset | Knowledge bank reranker credential. |
+| `HINDSIGHT_API_KB_RERANKER_MODEL` | `kb_reranker_model` | `Option<String>` | Unset | Knowledge bank reranker model. |
+| `HINDSIGHT_API_KB_RERANKER_MAX_TOKENS` | `kb_reranker_max_tokens` | `i64` | `120000` | Knowledge bank reranking token budget. |
+| `HINDSIGHT_API_KB_RERANKER_IMAGES` | `kb_reranker_images` | `bool` | `true` | Allow page and photo pictures in knowledge reranker inputs. |
+| `HINDSIGHT_API_KB_RERANKER_QUERY_IMAGES` | `kb_reranker_query_images` | `bool` | `false` | Allow image queries in multimodal reranking. |
+| `HINDSIGHT_API_KB_ENABLE_RERANKING` | `kb_enable_reranking` | `bool` | `true` | Rerank knowledge searches by default. |
+| `HINDSIGHT_API_KB_DISABLED_MEDIA_TYPES` | `kb_disabled_media_types` | `Vec<String>` | `[]` | Media types disabled for knowledge ingest. |
+| `HINDSIGHT_API_KB_IMAGE_TOKENS` | `kb_image_tokens` | `i64` | `280` | Image token budget. |
+| `HINDSIGHT_API_KB_MAX_IMAGE_MEGAPIXELS` | `kb_max_image_megapixels` | `i64` | `178` | Maximum image resolution in megapixels. |
+| `HINDSIGHT_API_KB_MAX_VIDEO_WORK_SECONDS` | `kb_max_video_work_seconds` | `i64` | `7200` | Maximum video frame processing work. |
+| `HINDSIGHT_API_KB_MAX_FILE_MB` | `kb_max_file_mb` | `i64` | `500` | Maximum knowledge file size in MiB. |
+| `HINDSIGHT_API_KB_MAX_MEDIA_SECONDS` | `kb_max_media_seconds` | `i64` | `7200` | Maximum audio or video duration. |
+| `HINDSIGHT_API_KB_MAX_PDF_PAGES` | `kb_max_pdf_pages` | `i64` | `2000` | Maximum PDF pages. |
+| `HINDSIGHT_API_KB_AUDIO_WINDOW_SECONDS` | `kb_audio_window_seconds` | `i64` | `60` | Audio passage window. |
+| `HINDSIGHT_API_KB_VIDEO_WINDOW_SECONDS` | `kb_video_window_seconds` | `i64` | `30` | Video passage window. |
+| `HINDSIGHT_API_KB_MEDIA_OVERLAP_SECONDS` | `kb_media_overlap_seconds` | `i64` | `5` | Overlap between media passages. |
+| `HINDSIGHT_API_KB_PDF_PAGE_PIXELS` | `kb_pdf_page_pixels` | `i64` | `1536` | PDF render size. |
+| `HINDSIGHT_API_KB_PDF_BANDS` | `kb_pdf_bands` | `bool` | `false` | Enable extra PDF band vectors. |
+| `HINDSIGHT_API_KB_PDF_TEXT_WEIGHT` | `kb_pdf_text_weight` | `f64` | `0.7` | Text weight for PDF search. |
+| `HINDSIGHT_API_KB_KEYWORD_WEIGHT` | `kb_keyword_weight` | `f64` | `0.2` | Keyword search fusion weight. |
+| `HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS` | `kb_text_passage_tokens` | `i64` | `512` | Target text passage size in tokens. |
+| `HINDSIGHT_API_KB_INGEST_CHILD_BYTES` | `kb_ingest_child_bytes` | `i64` | `1048576` | Preferred bytes per queued knowledge ingest child. |
+| `HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB` | `kb_ingest_memory_budget_mb` | `i64` | `128` | Bounded knowledge ingest preparation memory. |
 | `HINDSIGHT_API_ENABLE_OBSERVATION_HISTORY` | `enable_observation_history` | `bool` | `true` | Track history of changes to each observation (previous text/tags/dates + timestamp), stored one row per change in the `observation_history` table. |
 | `HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENTRIES` | `observation_history_max_entries` | `i64` | `50` | Max history rows kept per observation. |
 | `HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY` | `enable_mental_model_history` | `bool` | `true` | Track history of content changes to each mental model (previous content + timestamp), stored one row per change in the `mental_model_history` table. |
@@ -250,6 +286,10 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_WORKER_ENABLED` | `worker_enabled` | `bool` | `true` | Enable the internal worker in the API process. |
 | `HINDSIGHT_API_WORKER_ID` | `worker_id` | `Option<String>` | Unset | Unique worker identifier. |
 | `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `worker_poll_interval_ms` | `i64` | `5000` | Fallback worker poll interval in milliseconds (D-021). |
+| `HINDSIGHT_API_SESSION_CHECK_QUIET_MS` | `session_check_quiet_ms` | `i64` | `1000` | Quiet time in milliseconds before a watcher checks the next session moment. |
+| `HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS` | `session_check_max_wait_ms` | `i64` | `3000` | Maximum wait in milliseconds before checking a pending session moment. |
+| `HINDSIGHT_API_SESSION_IDLE_MS` | `session_idle_ms` | `i64` | `600000` | Time in milliseconds until an idle session saves its unsaved turns. |
+| `HINDSIGHT_API_SESSION_RETENTION_DAYS` | `session_retention_days` | `i64` | `7` | Days to keep session turns and moments (0 keeps them indefinitely). |
 | `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` | `session_save_every_turns` | `i64` | `10` | With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle. |
 | `HINDSIGHT_API_WORKER_MAX_RETRIES` | `worker_max_retries` | `i64` | `3` | Max retries before marking task failed. |
 | `HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS` | `worker_task_retry_backoff_seconds` | `i64` | `60` | Seconds between retries on transient task failure. |

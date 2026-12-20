@@ -341,7 +341,7 @@ fn common_validators_match_exact_diagnostics() {
             );
         }
     }
-    assert_eq!(shared, 38);
+    assert_eq!(shared, reference().single.len());
 }
 
 #[test]

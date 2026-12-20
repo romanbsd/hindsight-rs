@@ -7,6 +7,7 @@ mod error;
 mod extract;
 mod files;
 mod http;
+mod knowledge;
 mod local;
 pub mod mcp;
 mod memory;
@@ -15,6 +16,7 @@ mod models;
 mod operations;
 mod preview;
 mod query;
+mod sessions;
 mod transfer;
 
 pub use error::{ApiError, ApiResult};

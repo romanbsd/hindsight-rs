@@ -1,6 +1,6 @@
 //! File conversion, tenant-local blob storage and attachment retrieval.
 
-mod parsers;
+pub(crate) mod parsers;
 
 use crate::{
     MemoryEngine,

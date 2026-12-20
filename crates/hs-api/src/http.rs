@@ -252,6 +252,8 @@ fn routes() -> Routes {
     crate::banks::register(&mut routes);
     crate::dry_run::register(&mut routes);
     crate::files::register(&mut routes);
+    crate::knowledge::register(&mut routes);
+    crate::sessions::register(&mut routes);
     crate::transfer::register(&mut routes);
     crate::memory::register(&mut routes);
     crate::models::register(&mut routes);
@@ -567,7 +569,7 @@ async fn version(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({"api_version":env!("CARGO_PKG_VERSION"),"features":{
         "audit_log":false,"bank_config_api":state.config.enable_bank_config_api,"bank_llm_health":state.config.enable_bank_llm_health,
         "document_export_api":false,"document_import_api":false,"file_upload_api":false,
-        "knowledge_banks":false,"sessions":false,"llm_trace":false,"mcp":false,"observations":state.config.enable_observations,
+        "knowledge_banks":state.config.enable_kb,"sessions":state.config.enable_sessions,"llm_trace":false,"mcp":false,"observations":state.config.enable_observations,
         "store_document_text":state.config.store_document_text,"worker":state.config.worker_enabled
     }}))
 }

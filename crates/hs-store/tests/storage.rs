@@ -4132,3 +4132,78 @@ async fn transfer_insert_preserves_creation_times_and_duplicate_model() {
     );
     clean(&store, &schema).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn scoped_session_retention_plans_only_saved_turns_and_expired_moments() {
+    let (store, first) = fixture().await;
+    let second = format!("hs_test_{}", Uuid::new_v4().simple());
+    let a = Schema::new(&first).unwrap();
+    let b = Schema::new(&second).unwrap();
+    store.migrate(&b).await.unwrap();
+    for schema in [a, b] {
+        bank(&store, &schema, "session-retention").await;
+        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,document_id,saved_seq,settings) VALUES('session-retention','open','doc',0,'{{\"document\":true}}')",schema.qualify("sessions")))
+            .execute(store.pool()).await.unwrap();
+        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,seq,role,message_id,created_at) VALUES('session-retention','open',1,'user','msg',now()-interval '2 days')",schema.qualify("session_turns")))
+            .execute(store.pool()).await.unwrap();
+    }
+    sqlx::query(&format!("UPDATE {} SET saved_seq=1", a.qualify("sessions")))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,seq,at,record) VALUES('session-retention','open',1,now()-interval '2 days','{{}}')",b.qualify("session_moments")))
+        .execute(store.pool()).await.unwrap();
+    let schemas = [first.clone(), second.clone()];
+    let policies = [
+        (RetentionTable::SessionTurns, 1),
+        (RetentionTable::SessionMoments, 1),
+    ];
+    let plan = store
+        .scoped_retention_plan(&schemas, &policies)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan[&first]
+            .iter()
+            .map(|(table, _)| *table)
+            .collect::<Vec<_>>(),
+        [RetentionTable::SessionTurns]
+    );
+    assert_eq!(
+        plan[&second]
+            .iter()
+            .map(|(table, _)| *table)
+            .collect::<Vec<_>>(),
+        [RetentionTable::SessionMoments]
+    );
+    for (schema, entries) in &plan {
+        let schema = Schema::new(schema).unwrap();
+        for &(table, cutoff) in entries {
+            assert_eq!(
+                store
+                    .delete_expired_rows(&schema, table, cutoff, 1000)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    }
+    assert!(
+        store
+            .scoped_retention_plan(&schemas, &policies)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let remaining: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM {}",
+        b.qualify("session_turns")
+    ))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(remaining, 1, "unsaved turns survive cleanup");
+    clean(&store, &a).await;
+    clean(&store, &b).await;
+}

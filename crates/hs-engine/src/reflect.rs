@@ -91,6 +91,7 @@ struct ReflectInputs<'a> {
     config: Option<&'a HindsightConfig>,
     tags: Option<&'a hs_store::tags::TagFilter>,
     directives_only: bool,
+    session_abstain: bool,
 }
 
 impl MemoryEngine {
@@ -156,10 +157,32 @@ impl MemoryEngine {
                 config: Some(config),
                 tags: Some(tags),
                 directives_only: false,
+                ..ReflectInputs::default()
             },
         )
         .await
     }
+    /// Internal session watcher: a valid empty terminal answer is silence.
+    /// D-107: the regular reflect agent is reused until public decision
+    /// orchestration is implemented (D-083).
+    pub(crate) async fn reflect_session(
+        &self,
+        bank: &str,
+        request: ReflectRequest,
+        ctx: &RequestContext,
+    ) -> Result<ReflectResponse> {
+        self.reflect_with_inputs(
+            bank,
+            request,
+            ctx,
+            ReflectInputs {
+                session_abstain: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     async fn reflect_with_inputs(
         &self,
         bank: &str,
@@ -247,7 +270,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
         inputs: ReflectInputs<'_>,
     ) -> Result<ReflectResponse> {
-        validate(&request)?;
+        validate(&request, inputs.session_abstain)?;
         let structured = structured_schema(
             request.response_schema.take(),
             &self.cpu_slots,
@@ -321,7 +344,13 @@ impl MemoryEngine {
         let available = Availability {
             pages: state.pages,
             observations,
-            recall: !recall_types.is_empty(),
+            recall: !recall_types.is_empty()
+                || (!request.abstain
+                    && config.enable_kb
+                    && config
+                        .knowledge_banks
+                        .as_ref()
+                        .is_some_and(|banks| !banks.is_empty())),
             expand: config.store_document_text,
         };
         let zone = TimeZone::get(&config.default_timezone)
@@ -337,6 +366,17 @@ impl MemoryEngine {
         );
         let tools = Tools {
             engine: self,
+            ctx,
+            knowledge_vision: slot.vision().unwrap_or_else(|| {
+                matches!(
+                    slot.provider(),
+                    hs_core::config::LlmProvider::OpenAi
+                        | hs_core::config::LlmProvider::OpenAiResponses
+                        | hs_core::config::LlmProvider::Anthropic
+                        | hs_core::config::LlmProvider::Gemini
+                        | hs_core::config::LlmProvider::VertexAi
+                )
+            }),
             bank,
             schema: &schema,
             config,
@@ -352,7 +392,7 @@ impl MemoryEngine {
     }
 }
 
-fn validate(request: &ReflectRequest) -> Result<()> {
+fn validate(request: &ReflectRequest, session_abstain: bool) -> Result<()> {
     if request.query.trim().is_empty()
         && request
             .context
@@ -375,7 +415,7 @@ fn validate(request: &ReflectRequest) -> Result<()> {
         ));
     }
     // Abstain and decision-orchestrated reflect are P1 (D-083).
-    if request.abstain {
+    if request.abstain && !session_abstain {
         return Err(Error::BadRequest(
             "Abstain reflect requires decision-model orchestration (P1)".into(),
         ));
@@ -668,6 +708,7 @@ impl<'a> Agent<'a> {
             (None, None)
         };
         Ok(ReflectResponse {
+            abstained: completion.request.abstain && text.trim().is_empty(),
             text,
             based_on,
             structured_output,
@@ -678,10 +719,10 @@ impl<'a> Agent<'a> {
                 .include
                 .tool_calls
                 .map(|_| completion.trace),
-            ..ReflectResponse::default()
         })
     }
 
+    #[allow(clippy::too_many_lines)] // The bounded reasoning loop owns forced-tool sequencing and terminal gating.
     async fn run(&mut self) -> Result<(String, Option<Call>)> {
         let mut user = TurnText::new(self.prompts.user());
         if user.text.len() >= crate::engine::CPU_WORK_BYTES {
@@ -700,7 +741,8 @@ impl<'a> Agent<'a> {
             .prompts
             .available
             .pages
-            .then_some(ToolName::SearchMentalModels);
+            .then_some(ToolName::SearchMentalModels)
+            .or_else(|| self.linked_knowledge_pending().then_some(ToolName::Recall));
         let mut shrunk = false;
         for iteration in 1..=self.iterations {
             let (checked, prepared) = self.prepare_turn(user, forced, false).await?;
@@ -737,7 +779,8 @@ impl<'a> Agent<'a> {
             };
             // Mixed terminal batches still charge their reply to derive the
             // retrieval ceiling. A single terminal done needs no replay.
-            let terminal = self.terminal_batch(&calls);
+            let pending_knowledge = self.linked_knowledge_pending();
+            let terminal = !pending_knowledge && self.terminal_batch(&calls);
             if terminal && calls.len() == 1 {
                 return self.take_done(
                     calls
@@ -760,13 +803,17 @@ impl<'a> Agent<'a> {
                 })
                 .collect();
             user = self.retrieve(retrieval, iteration, !terminal).await?;
-            forced = None;
+            forced = self.linked_knowledge_pending().then_some(ToolName::Recall);
             if let Some(done) = done {
+                if pending_knowledge && self.recalled {
+                    user.text.push_str("\nUse the linked authoritative documents and retrieved evidence in your final answer.");
+                    continue;
+                }
                 if self.answer(&done).is_some() {
                     if self.requires_recall(&done) {
                         forced = Some(ToolName::Recall);
                         user.text.push_str(
-                            "\nYou must call recall before reporting that nothing is known.",
+                            if self.linked_knowledge_pending(){"\nYou must call recall to read the linked authoritative knowledge documents before answering."}else{"\nYou must call recall before reporting that nothing is known."},
                         );
                     } else {
                         return self.take_done(done);
@@ -777,7 +824,7 @@ impl<'a> Agent<'a> {
             }
         }
 
-        if forced == Some(ToolName::Recall) && !self.recalled {
+        if (forced == Some(ToolName::Recall) || self.linked_knowledge_pending()) && !self.recalled {
             user.append(self.retrieve_question().await?);
         }
         self.close_turn(user, shrunk).await
@@ -855,10 +902,26 @@ impl<'a> Agent<'a> {
         }
     }
 
-    fn requires_recall(&self, done: &Call) -> bool {
+    // D-108: linked knowledge is authoritative and must reach the reasoning turn
+    // before a terminal answer can bypass retrieval.
+    fn linked_knowledge_pending(&self) -> bool {
         self.prompts.available.recall
+            && !self.prompts.request.abstain
             && !self.recalled
-            && done.arguments.get("answer_found").and_then(Value::as_bool) == Some(false)
+            && self.tools.config.enable_kb
+            && self
+                .tools
+                .config
+                .knowledge_banks
+                .as_ref()
+                .is_some_and(|banks| !banks.is_empty())
+    }
+
+    fn requires_recall(&self, done: &Call) -> bool {
+        self.linked_knowledge_pending()
+            || (self.prompts.available.recall
+                && !self.recalled
+                && done.arguments.get("answer_found").and_then(Value::as_bool) == Some(false))
     }
 
     async fn retrieve_question(&mut self) -> Result<TurnText> {
@@ -891,7 +954,7 @@ impl<'a> Agent<'a> {
             .get(self.answer_key())
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|text| !text.is_empty())
+            .filter(|text| self.prompts.request.abstain || !text.is_empty())
     }
 
     fn take_done(&self, mut done: Call) -> Result<(String, Option<Call>)> {
@@ -931,10 +994,16 @@ impl<'a> Agent<'a> {
         let Some(remaining) = self.context.turn_remaining() else {
             return Ok((prompt, None));
         };
+        let image_tokens = prompt.image_tokens();
+        let Some(remaining) = remaining.checked_sub(image_tokens) else {
+            return Ok((prompt, None));
+        };
         let bytes = prompt.text.len();
         let encoding = self.completion.encoding();
         let compute = move || {
-            let cost = encoding.count_at_most(&prompt.text, remaining);
+            let cost = encoding
+                .count_at_most(&prompt.text, remaining)
+                .map(|tokens| tokens.saturating_add(image_tokens));
             (prompt, cost)
         };
         bounded_cpu_if_large(&self.tools.engine.cpu_slots, bytes, compute).await
@@ -1584,6 +1653,12 @@ fn present_retrieval(
             .get_mut(group)
             .ok_or_else(|| anyhow::anyhow!("Missing reflect result group"))?;
         let scan_ids = !std::mem::replace(&mut group.scanned, true);
+        if scan_ids
+            && render
+            && let Some((result, _, _)) = group.result.as_mut()
+        {
+            turn.add_pictures(std::mem::take(&mut result.knowledge_pictures));
+        }
         group.remaining -= 1;
         let mode = evidence::EvidenceMode {
             zone: render.then_some(zone),

@@ -18,6 +18,8 @@ pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
     pub(crate) file_storage: tokio::sync::OnceCell<Option<Arc<dyn object_store::ObjectStore>>>,
     pub(crate) file_parser_client: OnceCell<reqwest::Client>,
+    pub(crate) knowledge_client: OnceCell<reqwest::Client>,
+    pub(crate) knowledge_slots: Semaphore,
     pub(crate) tenants: crate::ext::TenantRuntime,
     pub(crate) defense: Arc<dyn crate::ext::MemoryDefense>,
     pub(crate) validator: Option<Arc<dyn crate::ext::OperationValidator>>,
@@ -26,6 +28,7 @@ pub struct MemoryEngine {
     pub(crate) resolver: Arc<ConfigResolver>,
     pub(crate) models: LlmModels,
     pub(crate) embedder: Arc<dyn Embedder>,
+    pub(crate) session_decision: OnceCell<Option<hs_models::decide::DecisionModel>>,
     pub(crate) structured_schemas: crate::reflect::StructuredSchemaCache,
     pub(crate) recall_models: crate::recall::RecallModels,
     pub(crate) cpu_slots: Arc<Semaphore>,
@@ -99,6 +102,7 @@ impl MemoryEngine {
         extensions: crate::ext::ExtensionSet,
     ) -> Result<Self> {
         crate::ext::validate_extension_settings(&config)?;
+        crate::knowledge::validate_config(&config)?;
         let tenants = crate::ext::TenantRuntime::new(tenant, embedder.dimension());
         let models = LlmModels::from_config(&config)?;
         let embedder = Arc::new(CoalescingEmbedder::new(
@@ -113,11 +117,21 @@ impl MemoryEngine {
             "RETAIN_LLM_MAX_CONCURRENT",
         )?;
         let db_slots = semaphore(config.retain_max_concurrent, "RETAIN_MAX_CONCURRENT")?;
+        let knowledge_slots = semaphore(
+            if config.enable_kb {
+                config.kb_embeddings_max_in_flight
+            } else {
+                1
+            },
+            "KB_EMBEDDINGS_MAX_IN_FLIGHT",
+        )?;
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let cpu_slots = Arc::new(Semaphore::new(workers));
         Ok(Self {
             file_storage: tokio::sync::OnceCell::new(),
             file_parser_client: OnceCell::new(),
+            knowledge_client: OnceCell::new(),
+            knowledge_slots,
             store,
             tenants,
             defense: extensions
@@ -129,6 +143,7 @@ impl MemoryEngine {
             resolver: Arc::new(resolver),
             models,
             embedder,
+            session_decision: OnceCell::new(),
             structured_schemas: crate::reflect::structured_schema_cache(),
             recall_models: crate::recall::RecallModels::default(),
             cpu_slots,

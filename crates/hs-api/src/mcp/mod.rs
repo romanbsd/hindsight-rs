@@ -71,6 +71,7 @@ impl Server {
         local_bank: Option<String>,
         global_policy: ToolSet,
     ) -> Self {
+        let global_policy = global_policy.restrict_features(&state.config);
         let listed = listed_tools(
             mode,
             state.config.mcp_instructions.as_deref(),
@@ -318,7 +319,7 @@ impl ServerHandler for Server {
             }
             _ => (bank, config),
         };
-        if id != ToolId::ListBanks && target.is_knowledge() {
+        if !id.is_knowledge() && id != ToolId::ListBanks && target.is_knowledge() {
             return Ok(tool_error(id, "Expected a memory bank", structured).into());
         }
         let result = Box::pin(self.dispatch(

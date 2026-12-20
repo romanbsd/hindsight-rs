@@ -1,38 +1,5 @@
 # Reference operation IDs whose backend implementation is scheduled for a later slice.
 
-# Doc 15 knowledge banks
-create_knowledge_bank
-list_knowledge_banks
-get_knowledge_bank
-delete_knowledge_bank
-get_knowledge_bank_config
-update_knowledge_bank_config
-reset_knowledge_bank_config
-get_knowledge_bank_timeseries
-ingest_knowledge_files
-ingest_knowledge_texts
-list_knowledge_documents
-get_knowledge_document_file
-get_knowledge_passage_media
-get_knowledge_document
-delete_knowledge_document
-list_knowledge_bank_operations
-get_knowledge_bank_operation
-cancel_knowledge_bank_operation
-retry_knowledge_bank_operation
-delete_knowledge_bank_operation
-list_knowledge_bank_tags
-search_knowledge_bank
-
-# Doc 15 sessions
-append_session
-get_session
-update_session
-delete_session
-list_sessions
-search_sessions
-list_session_turns
-
 # Doc 16 observability
 list_audit_logs
 audit_log_stats

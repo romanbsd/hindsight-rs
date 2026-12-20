@@ -26,6 +26,7 @@ pub(super) struct ToolOutput {
     pub pages: Vec<MentalModelEvidence>,
     pub primary: Option<PrimaryRows>,
     pub source_facts: Option<SourceFacts>,
+    pub knowledge_pictures: Vec<super::history::KnowledgePicture>,
     // Raw UUID visibility extracted from terminal expansion text before it is discarded.
     pub terminal_uuids: Option<HashSet<Uuid>>,
 }
@@ -150,24 +151,29 @@ fn charge_page(remaining: &mut usize, page: &MentalModelEvidence) -> bool {
 
 impl ToolOutput {
     pub fn fits_payload(&self, remaining: &mut usize) -> bool {
-        self.primary.as_ref().is_none_or(|primary| match primary {
-            PrimaryRows::Facts(facts) => facts
-                .facts
-                .iter()
-                .all(|fact| charge_primary(remaining, fact)),
-            PrimaryRows::Pages(pages) => pages.iter().all(|row| {
-                charge_value(remaining, &row.item)
-                    && row
-                        .citation
-                        .as_ref()
-                        .is_none_or(|page| charge_page(remaining, page))
-            }),
-        }) && self.source_facts.as_ref().is_none_or(|source| {
-            source
-                .facts
-                .values()
-                .all(|fact| charge_primary(remaining, fact))
-        }) && charge_object(remaining, &self.data)
+        self.knowledge_pictures
+            .iter()
+            .all(|picture| charge(remaining, picture.jpeg.len()))
+            && self.primary.as_ref().is_none_or(|primary| match primary {
+                PrimaryRows::Facts(facts) => facts
+                    .facts
+                    .iter()
+                    .all(|fact| charge_primary(remaining, fact)),
+                PrimaryRows::Pages(pages) => pages.iter().all(|row| {
+                    charge_value(remaining, &row.item)
+                        && row
+                            .citation
+                            .as_ref()
+                            .is_none_or(|page| charge_page(remaining, page))
+                }),
+            })
+            && self.source_facts.as_ref().is_none_or(|source| {
+                source
+                    .facts
+                    .values()
+                    .all(|fact| charge_primary(remaining, fact))
+            })
+            && charge_object(remaining, &self.data)
             && self.memories.iter().all(|fact| {
                 charge_fact(
                     remaining,
@@ -472,6 +478,7 @@ impl Evidence {
             pages,
             primary,
             source_facts,
+            knowledge_pictures: _,
             terminal_uuids,
         } = output;
         debug_assert!(

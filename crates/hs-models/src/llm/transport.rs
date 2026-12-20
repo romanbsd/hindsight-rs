@@ -166,12 +166,32 @@ mod tests {
                 .send_response(http::Response::new(()), true)
                 .unwrap();
             connection.graceful_shutdown();
-            assert!(connection.accept().await.is_none());
+            match connection.accept().await {
+                None => {}
+                Some(Err(error)) => {
+                    // A client may close its pooled TLS connection while the
+                    // server drains GOAWAY. Only normal shutdown or socket
+                    // closure is valid; any other protocol error is a failure.
+                    assert!(
+                        (error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR))
+                            || error.get_io().is_some_and(|io| matches!(
+                                io.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::BrokenPipe
+                            )),
+                        "Unexpected HTTP/2 shutdown error: {error:?}"
+                    );
+                }
+                Some(Ok(_)) => panic!("Unexpected second HTTP request"),
+            }
         };
-        let request = async {
+        let request = async move {
             let response = client.get(format!("{origin}/probe")).send().await.unwrap();
             assert_eq!(response.version(), http::Version::HTTP_2);
             assert_eq!(response.status(), http::StatusCode::OK);
+            assert!(response.bytes().await.unwrap().is_empty());
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(serve, request)

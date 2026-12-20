@@ -23,6 +23,7 @@ base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
 mdream = { version = "2.3", default-features = false, features = ["markdown"] }
 lopdf = { version = "0.48", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 roxmltree = "0.21.3"
 object_store = { version = "0.14.3", default-features = false, features = ["aws", "gcp", "azure"] }
 bytes = "1"

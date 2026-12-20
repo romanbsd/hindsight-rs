@@ -41,7 +41,7 @@ explicit target bank’s allowlist. The request carries the canonical bank ID,
 internal identity and existence through dispatch, and retains its effective
 configuration for profile, recall and reflect reads. An explicit argument that
 matches the session bank or its canonical ID reuses the same resolution.
-The session and knowledge service tools remain staged until Doc 15 (D-100).
+The session and knowledge service tools use the Doc 15 shared engine services. Their catalog entries and invocations follow the corresponding feature gates (D-100).
 
 ## 3. Tools
 
@@ -118,10 +118,9 @@ The current implementation exposes 41 multi-bank tools and 38 single-bank tools.
 The three Doc 14 curation tools (`update_memory`, `invalidate_memory`,
 `update_document`) use the same typed handlers, authorization, atomic re-embedding,
 graph maintenance, archive restoration and scope mutations as HTTP (D-104).
-Knowledge-bank and session tools are staged for Doc 15.
-The `/mcp/kb/{bank_id}/` service mounts and negotiates MCP with an empty tool
-catalog until that slice is available (D-100). The captured contracts cover the
-staged tools so their names and schemas are available for the later implementation.
+Knowledge-bank and session tools are implemented by the Doc 15 services.
+The `/mcp/kb/{bank_id}/` service uses the captured knowledge-only catalog when
+enabled (D-100). Session tools appear when the sessions feature is enabled.
 
 The server verifies the per-request legacy bearer token before constructing the
 authenticated MCP request context, preserves alias resolution, and shares the

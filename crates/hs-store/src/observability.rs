@@ -62,6 +62,8 @@ pub enum RetentionTable {
     AuditLog,
     LlmRequests,
     Operations,
+    SessionTurns,
+    SessionMoments,
 }
 
 impl RetentionTable {
@@ -70,6 +72,16 @@ impl RetentionTable {
             Self::AuditLog => "audit_log",
             Self::LlmRequests => "llm_requests",
             Self::Operations => "async_operations",
+            Self::SessionTurns => "session_turns",
+            Self::SessionMoments => "session_moments",
+        }
+    }
+    fn timestamp_column(self) -> &'static str {
+        match self {
+            Self::AuditLog | Self::LlmRequests => "started_at",
+            Self::Operations => "updated_at",
+            Self::SessionTurns => "created_at",
+            Self::SessionMoments => "at",
         }
     }
 }
@@ -214,11 +226,10 @@ impl PgStore {
             RetentionTable::Operations => {
                 sqlx::query_scalar("SELECT public.schemas_with_expired_operations($1)").bind(days)
             }
-            RetentionTable::AuditLog | RetentionTable::LlmRequests => {
-                sqlx::query_scalar("SELECT public.schemas_with_expired_rows($1, 'started_at', $2)")
-                    .bind(table.name())
-                    .bind(days)
-            }
+            _ => sqlx::query_scalar("SELECT public.schemas_with_expired_rows($1, $2, $3)")
+                .bind(table.name())
+                .bind(table.timestamp_column())
+                .bind(days),
         };
         let result = query.fetch_all(&mut *conn).await;
         if matches!(&result, Err(sqlx::Error::Database(error)) if error.code().is_some_and(|code| code == "42883"))
@@ -280,7 +291,9 @@ impl PgStore {
                     query
                         .push("public.schemas_with_expired_rows(")
                         .push_bind(table.name())
-                        .push(",'started_at',")
+                        .push(",")
+                        .push_bind(table.timestamp_column())
+                        .push(",")
                         .push_bind(*days)
                         .push(") AS schema_name");
                 }
@@ -455,14 +468,21 @@ impl PgStore {
                     .push_bind(name.as_str())
                     .push("::text WHERE EXISTS (SELECT 1 FROM ")
                     .push(schema.qualify(table.name()))
-                    .push(" WHERE ");
-                match table {
-                    RetentionTable::Operations => {
-                        query.push("status IN ('completed','failed','cancelled') AND updated_at < ")
-                    }
-                    _ => query.push("started_at < "),
-                };
-                query.push_bind(cutoff).push(")");
+                    .push(" expired WHERE ");
+                if table == RetentionTable::Operations {
+                    query.push("expired.status IN ('completed','failed','cancelled') AND ");
+                }
+                query
+                    .push("expired.")
+                    .push(table.timestamp_column())
+                    .push(" < ")
+                    .push_bind(cutoff);
+                if table == RetentionTable::SessionTurns {
+                    // A session may still need old turns to save its document. Probe the same
+                    // eligibility predicate as the deletion, avoiding leases for unsaved-only tenants.
+                    query.push(format!(" AND EXISTS (SELECT 1 FROM {} s WHERE s.bank_id=expired.bank_id AND s.session_id=expired.session_id AND (expired.seq<=s.saved_seq OR coalesce((s.settings->>'document')::boolean,true)=false))", schema.qualify("sessions")));
+                }
+                query.push(")");
             }
         }
         let mut conn = self.acquire().await?;
@@ -502,6 +522,14 @@ impl PgStore {
     ) -> Result<u64> {
         if !(1..=10_000).contains(&limit) {
             return Err(Error::BadRequest("Invalid retention batch size".into()));
+        }
+        if matches!(
+            table,
+            RetentionTable::SessionTurns | RetentionTable::SessionMoments
+        ) {
+            return self
+                .prune_session_rows(s, cutoff, limit, table == RetentionTable::SessionTurns)
+                .await;
         }
         if table == RetentionTable::Operations {
             return u64::try_from(

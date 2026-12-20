@@ -301,8 +301,13 @@ impl<'a> Prompts<'a> {
             .map_or_else(String::new, |v| {
                 format!("\n\n## Bank mission (it governs what you search and how you answer)\n{v}")
             });
+        let abstain = if self.request.abstain {
+            "\n\nIf what you retrieved does not state what this asks for, answer nothing: call done with answer_found false and an empty answer. Never write an answer saying that nothing was found."
+        } else {
+            ""
+        };
         format!(
-            "{}\n\n{}{mission}{}",
+            "{}\n\n{}{mission}{}{abstain}",
             self.datetime(),
             self.request.query,
             output_language_directive(self.language)

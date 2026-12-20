@@ -283,7 +283,8 @@ impl Server {
         }
 
         // Apply the operation policy before dispatching directly to shared HTTP handlers.
-        if id != ToolId::ListBanks && self.state.engine.validator().is_some() {
+        if id != ToolId::ListBanks && !id.is_knowledge() && self.state.engine.validator().is_some()
+        {
             crate::extract::authorize_operation(
                 &self.state,
                 &scope.bank.bank,
@@ -357,6 +358,140 @@ impl Server {
         }
 
         let value = match id {
+            ToolId::CreateKnowledgeBank
+            | ToolId::ListKnowledgeBanks
+            | ToolId::GetKnowledgeBank
+            | ToolId::DeleteKnowledgeBank
+            | ToolId::ListKnowledgeDocuments
+            | ToolId::GetKnowledgeDocument
+            | ToolId::DeleteKnowledgeDocument
+            | ToolId::IngestKnowledgeText
+            | ToolId::SearchKnowledgeBank
+            | ToolId::ListKnowledgeTags => {
+                check_body_limit(&args, limit)?;
+                let engine = self.state.engine.clone();
+                let bank = scope.bank.bank;
+                let ctx = scope.ctx;
+                self.state
+                    .local_executor
+                    .execute(move || async move {
+                        let result = match id {
+                            ToolId::CreateKnowledgeBank => {
+                                engine.create_knowledge_bank(&bank, &ctx).await?
+                            }
+                            ToolId::ListKnowledgeBanks => {
+                                engine
+                                    .list_knowledge_banks(
+                                        args.get("q")
+                                            .or_else(|| args.get("query"))
+                                            .and_then(Value::as_str),
+                                        args.get("limit").and_then(Value::as_i64).unwrap_or(100),
+                                        args.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                                        &ctx,
+                                    )
+                                    .await?
+                            }
+                            ToolId::GetKnowledgeBank => {
+                                engine.knowledge_bank_statistics(&bank, &ctx).await?
+                            }
+                            ToolId::DeleteKnowledgeBank => {
+                                engine.remove_knowledge_bank(&bank, &ctx).await?
+                            }
+                            ToolId::ListKnowledgeDocuments => {
+                                engine
+                                    .list_knowledge_documents(
+                                        &bank,
+                                        decode(Value::Object(args))?,
+                                        &ctx,
+                                    )
+                                    .await?
+                            }
+                            ToolId::GetKnowledgeDocument => {
+                                engine
+                                    .get_knowledge_document(
+                                        &bank,
+                                        &required(&args, "document_id")?,
+                                        &ctx,
+                                    )
+                                    .await?
+                            }
+                            ToolId::DeleteKnowledgeDocument => {
+                                engine
+                                    .remove_knowledge_document(
+                                        &bank,
+                                        &required(&args, "document_id")?,
+                                        &ctx,
+                                    )
+                                    .await?
+                            }
+                            ToolId::ListKnowledgeTags => {
+                                engine
+                                    .list_knowledge_tags(
+                                        &bank,
+                                        args.get("q")
+                                            .or_else(|| args.get("query"))
+                                            .and_then(Value::as_str),
+                                        args.get("limit").and_then(Value::as_i64).unwrap_or(100),
+                                        args.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                                        &ctx,
+                                    )
+                                    .await?
+                            }
+                            ToolId::IngestKnowledgeText => {
+                                let item: hs_engine::knowledge::KnowledgeTextItem =
+                                    decode(Value::Object(args))?;
+                                let result = engine
+                                    .ingest_knowledge(&bank, vec![item.into()], false, &ctx)
+                                    .await?;
+                                serde_json::to_value(result)
+                                    .map_err(|error| Error::Other(error.into()))?
+                            }
+                            ToolId::SearchKnowledgeBank => {
+                                engine
+                                    .search_knowledge(&bank, decode(Value::Object(args))?, &ctx)
+                                    .await?
+                            }
+                            _ => unreachable!("knowledge tools handled above"),
+                        };
+                        Ok::<_, ApiError>(result)
+                    })
+                    .await??
+            }
+            ToolId::ListSessions | ToolId::GetSession | ToolId::SearchSessions => {
+                check_body_limit(&args, limit)?;
+                let engine = &self.state.engine;
+                match id {
+                    ToolId::ListSessions => {
+                        engine
+                            .list_sessions(
+                                &scope.bank.bank,
+                                decode(Value::Object(args))?,
+                                &scope.ctx,
+                            )
+                            .await?
+                    }
+                    ToolId::GetSession => {
+                        engine
+                            .get_session(
+                                &scope.bank.bank,
+                                &required(&args, "session_id")?,
+                                &scope.ctx,
+                            )
+                            .await?
+                    }
+                    ToolId::SearchSessions => {
+                        engine
+                            .search_sessions(
+                                &scope.bank.bank,
+                                decode(Value::Object(args))?,
+                                &scope.ctx,
+                            )
+                            .await?
+                    }
+                    _ => unreachable!("session tools handled above"),
+                }
+            }
+
             ToolId::Retain | ToolId::SyncRetain => {
                 return ToolOutput::from_value(
                     endpoint!(RETAIN, self.retain(scope, args, id == ToolId::Retain)),

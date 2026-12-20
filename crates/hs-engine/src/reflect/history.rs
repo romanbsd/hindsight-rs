@@ -2,6 +2,7 @@
 use hs_core::types::JsonObject;
 use hs_core::{Error, Result, tokens::Encoding};
 use hs_models::llm::Message;
+use rig_core::message::{ImageMediaType, UserContent};
 use serde_json::Value;
 use std::{io::Write as _, ops::Range, sync::Arc};
 
@@ -12,12 +13,20 @@ struct BlockRange {
     json: Range<usize>,
 }
 
+pub const MAX_KNOWLEDGE_PICTURES: usize = 8;
+#[derive(Clone)]
+pub(super) struct KnowledgePicture {
+    pub label: String,
+    pub jpeg: Arc<[u8]>,
+}
+
 /// A user turn and the byte ranges of its tool results. The same owned Rig
 /// message backs reasoning history and fallback synthesis.
 #[derive(Default)]
 pub(super) struct TurnText {
     pub text: String,
     blocks: Vec<BlockRange>,
+    pictures: Vec<KnowledgePicture>,
 }
 
 /// Serialize result JSON directly into the eventual user-message buffer.
@@ -25,6 +34,7 @@ pub(super) struct TurnText {
 pub(super) struct TurnBuilder {
     bytes: Vec<u8>,
     blocks: Vec<BlockRange>,
+    pictures: Vec<KnowledgePicture>,
 }
 
 impl TurnBuilder {
@@ -42,10 +52,16 @@ impl TurnBuilder {
         Ok(())
     }
 
+    pub fn add_pictures(&mut self, pictures: Vec<KnowledgePicture>) {
+        let remaining = MAX_KNOWLEDGE_PICTURES.saturating_sub(self.pictures.len());
+        self.pictures.extend(pictures.into_iter().take(remaining));
+    }
+
     pub fn finish(self) -> Result<TurnText> {
         Ok(TurnText {
             text: String::from_utf8(self.bytes).map_err(anyhow::Error::from)?,
             blocks: self.blocks,
+            pictures: self.pictures,
         })
     }
 }
@@ -55,10 +71,14 @@ impl TurnText {
         Self {
             text,
             blocks: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 
     pub fn append(&mut self, other: Self) {
+        let remaining = MAX_KNOWLEDGE_PICTURES.saturating_sub(self.pictures.len());
+        self.pictures
+            .extend(other.pictures.into_iter().take(remaining));
         let offset = self.text.len();
         self.text.push_str(&other.text);
         self.blocks
@@ -68,9 +88,28 @@ impl TurnText {
             }));
     }
 
+    /// Conservatively account for each bounded image at 1024 context tokens.
+    pub fn image_tokens(&self) -> usize {
+        self.pictures.len() * 1024
+    }
+
     /// Consume the text into the same message used by the Rig request and replay.
     pub fn into_message(self) -> (Arc<Message>, Vec<HistoryBlock>) {
-        let message = Arc::new(Message::user(self.text));
+        let message = if self.pictures.is_empty() {
+            Message::user(self.text)
+        } else {
+            let mut content = vec![UserContent::text(self.text)];
+            for picture in self.pictures {
+                content.push(UserContent::text(picture.label));
+                content.push(UserContent::image_raw(
+                    picture.jpeg.to_vec(),
+                    Some(ImageMediaType::JPEG),
+                    None,
+                ));
+            }
+            Message::from(content)
+        };
+        let message = Arc::new(message);
         let blocks = self
             .blocks
             .into_iter()

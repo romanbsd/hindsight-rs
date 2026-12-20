@@ -157,6 +157,22 @@ async fn retention(
         (RetentionTable::Operations, config.operation_retention_days),
         (RetentionTable::AuditLog, config.audit_log_retention_days),
         (RetentionTable::LlmRequests, config.llm_trace_retention_days),
+        (
+            RetentionTable::SessionTurns,
+            if config.enable_sessions {
+                config.session_retention_days
+            } else {
+                0
+            },
+        ),
+        (
+            RetentionTable::SessionMoments,
+            if config.enable_sessions {
+                config.session_retention_days
+            } else {
+                0
+            },
+        ),
     ]
     .into_iter()
     .filter(|(_, days)| *days > 0)
@@ -184,7 +200,10 @@ async fn retention(
         let schema = Schema::new(&name)?;
         for (table, cutoff) in policies {
             ctx.check_cancelled()?;
-            let limit = config.operation_cleanup_batch_size.clamp(1, 10000);
+            let limit = match table {
+                RetentionTable::SessionTurns | RetentionTable::SessionMoments => 1000,
+                _ => config.operation_cleanup_batch_size.clamp(1, 10000),
+            };
             let result = if table == hs_store::RetentionTable::Operations {
                 engine
                     .store

@@ -1132,6 +1132,28 @@ impl MemoryEngine {
             .await
     }
 
+    /// Prepare one text-only session save for insertion inside its checkpoint transaction.
+    pub(crate) async fn prepare_session_retain(
+        &self,
+        bank: &str,
+        item: RetainItem,
+        id: OperationId,
+        ctx: &RequestContext,
+    ) -> Result<NewOperation> {
+        let (mut operations, attachments) = self
+            .prepare_async_retain(bank, vec![item], RetainOptions::default(), ctx, None)
+            .await?;
+        if operations.len() != 1 || !attachments.is_empty() {
+            return Err(Error::Conflict(
+                "Session save did not prepare one text operation".into(),
+            ));
+        }
+        let mut operation = operations.pop().ok_or(Error::Replan)?;
+        operation.id = id;
+        operation.payload["operation_id"] = json!(id);
+        Ok(operation)
+    }
+
     async fn retain_config(
         &self,
         bank: &str,

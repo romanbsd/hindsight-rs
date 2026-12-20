@@ -75,8 +75,44 @@ tool_ids! {
     UpdateDocument => "update_document",
     UpdateMentalModel => "update_mental_model",
     UpdatePageNode => "update_page_node",
+    CreateKnowledgeBank => "create_knowledge_bank",
+    ListKnowledgeBanks => "list_knowledge_banks",
+    GetKnowledgeBank => "get_knowledge_bank",
+    DeleteKnowledgeBank => "delete_knowledge_bank",
+    ListKnowledgeDocuments => "list_knowledge_documents",
+    GetKnowledgeDocument => "get_knowledge_document",
+    DeleteKnowledgeDocument => "delete_knowledge_document",
+    IngestKnowledgeText => "ingest_knowledge_text",
+    SearchKnowledgeBank => "search_knowledge_bank",
+    ListKnowledgeTags => "list_knowledge_tags",
+    ListSessions => "list_sessions",
+    GetSession => "get_session",
+    SearchSessions => "search_sessions",
 }
 
+impl ToolId {
+    pub(super) fn is_knowledge(self) -> bool {
+        matches!(
+            self,
+            Self::CreateKnowledgeBank
+                | Self::ListKnowledgeBanks
+                | Self::GetKnowledgeBank
+                | Self::DeleteKnowledgeBank
+                | Self::ListKnowledgeDocuments
+                | Self::GetKnowledgeDocument
+                | Self::DeleteKnowledgeDocument
+                | Self::IngestKnowledgeText
+                | Self::SearchKnowledgeBank
+                | Self::ListKnowledgeTags
+        )
+    }
+    pub(super) fn is_session(self) -> bool {
+        matches!(
+            self,
+            Self::ListSessions | Self::GetSession | Self::SearchSessions
+        )
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct ToolSet(u64);
 const _: () = assert!(ToolId::COUNT <= u64::BITS as usize);
@@ -110,6 +146,30 @@ impl ToolSet {
             count += 1;
         }
         &names[..count]
+    }
+    pub(super) fn restrict_features(mut self, config: &hs_core::config::HindsightConfig) -> Self {
+        for id in [
+            ToolId::CreateKnowledgeBank,
+            ToolId::ListKnowledgeBanks,
+            ToolId::GetKnowledgeBank,
+            ToolId::DeleteKnowledgeBank,
+            ToolId::ListKnowledgeDocuments,
+            ToolId::GetKnowledgeDocument,
+            ToolId::DeleteKnowledgeDocument,
+            ToolId::IngestKnowledgeText,
+            ToolId::SearchKnowledgeBank,
+            ToolId::ListKnowledgeTags,
+            ToolId::ListSessions,
+            ToolId::GetSession,
+            ToolId::SearchSessions,
+        ] {
+            if (id.is_knowledge() && !config.enable_kb)
+                || (id.is_session() && !config.enable_sessions)
+            {
+                self.0 &= !(1 << id as u8);
+            }
+        }
+        self
     }
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
@@ -409,8 +469,22 @@ mod tests {
         assert!(recall.arguments(JsonObject::new()).is_err());
         assert!(definition(Mode::Single, ToolId::ListBanks).is_none());
         assert!(definition(Mode::Knowledge, ToolId::Recall).is_none());
-        assert_eq!(tools(Mode::Multi).count(), 41);
-        assert_eq!(tools(Mode::Single).count(), 38);
+        for (mode, expected) in [
+            (Mode::Multi, &reference.multi),
+            (Mode::Single, &reference.single),
+            (Mode::Knowledge, &reference.knowledge),
+        ] {
+            assert_eq!(
+                tools(mode)
+                    .map(|definition| definition.tool.name.as_ref())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|tool| tool.name.as_ref())
+                    .collect::<Vec<_>>(),
+                "{mode:?} catalog differs from the reference",
+            );
+        }
     }
 }
 
