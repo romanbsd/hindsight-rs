@@ -1,0 +1,277 @@
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use hs_core::{Error, types::TagsMatch};
+use hs_store::{DocumentAfter, DocumentBrowse, DocumentOrder, TimeBounds};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+use super::{PageResponse, Payload, page_payload};
+use crate::query::{Paging, TagQuery};
+use crate::{
+    ApiResult, AppState,
+    contract::Routes,
+    error::missing,
+    extract::{ApiQuery, BankPath},
+    http::local,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+
+pub(super) fn register(routes: &mut Routes) {
+    routes.get("/v1/default/banks/{bank_id}/documents", list);
+    routes.get("/v1/default/banks/{bank_id}/documents/{document_id}", get);
+    routes.delete(
+        "/v1/default/banks/{bank_id}/documents/{document_id}",
+        local(delete),
+    );
+    routes.get(
+        "/v1/default/banks/{bank_id}/documents/{document_id}/chunks",
+        chunks,
+    );
+    routes.post(
+        "/v1/default/banks/{bank_id}/documents/{document_id}/reprocess",
+        local(reprocess),
+    );
+    routes.get("/v1/default/chunks/{chunk_id}", chunk);
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct DocumentQuery {
+    #[serde(flatten)]
+    paging: Paging,
+    tags: Vec<String>,
+    tags_match: TagsMatch,
+    tag_groups: Option<String>,
+    q: Option<String>,
+    time_field: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    cursor: Option<String>,
+}
+impl Default for DocumentQuery {
+    fn default() -> Self {
+        Self {
+            paging: Paging::default(),
+            tags: Vec::new(),
+            tags_match: TagsMatch::AnyStrict,
+            tag_groups: None,
+            q: None,
+            time_field: None,
+            start_date: None,
+            end_date: None,
+            cursor: None,
+        }
+    }
+}
+
+async fn list(
+    State(s): State<Arc<AppState>>,
+    path: BankPath,
+    ApiQuery(q): ApiQuery<DocumentQuery>,
+) -> ApiResult<Json<DocumentPage>> {
+    path.require_bank()?;
+    let (offset, limit) = q.paging.checked(1000, 0)?;
+    let cursor = q
+        .cursor
+        .as_deref()
+        .map(DocumentCursor::decode)
+        .transpose()?;
+    if cursor.is_some() && offset != 0 {
+        return Err(Error::BadRequest("Cannot combine cursor with offset".into()).into());
+    }
+    let served = cursor.as_ref().map_or(offset, |cursor| cursor.served);
+    let is_search = q.q.as_ref().is_some_and(|query| !query.is_empty());
+    let page_limit = if is_search {
+        limit.min(1000_i64.saturating_sub(served).max(0))
+    } else {
+        limit
+    };
+    let tags = TagQuery {
+        tags: q.tags,
+        tags_match: q.tags_match,
+        tag_groups: q.tag_groups,
+    }
+    .resolved(&s, &path)
+    .await?;
+    let order = if q.time_field.is_some() || q.start_date.is_some() || q.end_date.is_some() {
+        q.time_field
+            .as_deref()
+            .unwrap_or("updated_at")
+            .parse::<DocumentOrder>()?
+    } else {
+        DocumentOrder::Default
+    };
+    let bounds = TimeBounds::parse(q.start_date.as_deref(), q.end_date.as_deref())?;
+    let prior_total = cursor.as_ref().map(|cursor| cursor.total);
+    let prior_estimate = cursor.as_ref().map(|cursor| cursor.total_is_estimate);
+    let after = cursor
+        .map(|cursor| DocumentAfter::parse(cursor.after, order))
+        .transpose()?;
+    let filter = DocumentBrowse {
+        after,
+        prior_total,
+        q: q.q,
+        tags,
+        order,
+        bounds,
+    };
+    let page = s
+        .store
+        .browse_documents(&s.schema()?, &path.bank, &filter, offset, page_limit)
+        .await?;
+    let total = if is_search {
+        page.total.min(1000)
+    } else {
+        page.total
+    };
+    let estimate = prior_estimate.unwrap_or(is_search && page.total > 1000);
+    let next_cursor = if limit > 0 && i64::try_from(page.items.len()).ok() == Some(limit) {
+        page.items
+            .last()
+            .map(|last| {
+                let first = if matches!(order, DocumentOrder::Created) {
+                    last.created_at
+                } else {
+                    last.updated_at
+                };
+                let mut after = vec![first.isoformat()?];
+                if order.is_default() {
+                    after.push(last.created_at.isoformat()?);
+                }
+                after.push(last.id.clone());
+                DocumentCursor {
+                    served: served.saturating_add(limit),
+                    total,
+                    total_is_estimate: estimate,
+                    after,
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    Ok(Json(DocumentPage {
+        items: page.items,
+        total,
+        limit,
+        offset,
+        total_is_estimate: estimate,
+        next_cursor,
+    }))
+}
+
+#[derive(serde::Serialize)]
+struct DocumentPage {
+    items: Vec<hs_store::DocumentListRow>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+    total_is_estimate: bool,
+    next_cursor: Option<String>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct DocumentCursor {
+    served: i64,
+    total: i64,
+    #[serde(default)]
+    total_is_estimate: bool,
+    after: Vec<String>,
+}
+impl DocumentCursor {
+    fn decode(token: &str) -> ApiResult<Self> {
+        let error = || {
+            Error::BadRequest(
+                "Invalid cursor: pass back the next_cursor of the previous page".into(),
+            )
+        };
+        let bytes = URL_SAFE.decode(token).map_err(|_| error())?;
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| error())?;
+        if cursor.served < 0 || cursor.total < 0 {
+            return Err(error().into());
+        }
+        Ok(cursor)
+    }
+    fn encode(&self) -> ApiResult<String> {
+        serde_json::to_vec(self)
+            .map(|bytes| URL_SAFE.encode(bytes))
+            .map_err(|error| Error::Other(error.into()).into())
+    }
+}
+
+async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+    let id = path.name("document_id")?;
+    let schema = s.schema()?;
+    let (doc, counts) = s
+        .store
+        .document_details(&schema, &path.bank, id)
+        .await?
+        .ok_or_else(|| missing("Document not found"))?;
+    let total: i64 = counts.values().sum();
+    Ok(Json(
+        json!({"id":doc.id,"bank_id":doc.bank_id,"original_text":doc.original_text,"content_hash":doc.content_hash,
+        "created_at":hs_core::time::isoformat_utc(doc.created_at),"updated_at":hs_core::time::isoformat_utc(doc.updated_at),"memory_unit_count":total,"nodes_by_fact_type":counts,
+        "tags":doc.tags,"retain_params":doc.retain_params,
+        "document_metadata":doc.retain_params.as_ref().and_then(|value|value.get("metadata")),
+        "observation_scopes":doc.retain_params.as_ref().and_then(|value|value.get("observation_scopes"))}),
+    ))
+}
+
+async fn delete(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+    let id = path.name("document_id")?;
+    let schema = s.schema()?;
+    let deleted = s
+        .store
+        .delete_document_counted(&schema, &path.bank, id)
+        .await?
+        .ok_or_else(|| missing("Document not found"))?
+        .len();
+    Ok(Json(
+        json!({"success":true,"document_id":id,"memory_units_deleted":deleted,"message":format!("Document '{id}' and {deleted} associated memory units deleted successfully")}),
+    ))
+}
+
+fn chunk_payload(chunk: &hs_core::types::Chunk) -> Value {
+    json!({"chunk_id":chunk.chunk_id,"document_id":chunk.document_id,"bank_id":chunk.bank_id,
+        "chunk_index":chunk.chunk_index,"chunk_text":chunk.chunk_text,"created_at":hs_core::time::isoformat_utc(chunk.created_at)})
+}
+
+async fn chunks(
+    State(s): State<Arc<AppState>>,
+    path: BankPath,
+    ApiQuery(q): ApiQuery<Paging>,
+) -> ApiResult<Json<PageResponse<hs_store::ChunkListRow>>> {
+    let id = path.name("document_id")?;
+    let (offset, limit) = q.checked(1000, 1)?;
+    let schema = s.schema()?;
+    let page = s
+        .store
+        .browse_document_chunks(&schema, &path.bank, id, offset, limit)
+        .await?
+        .ok_or_else(|| missing("Document not found"))?;
+    Ok(page_payload(page, offset, limit))
+}
+
+async fn chunk(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> Payload {
+    let row = s
+        .store
+        .browse_chunk(&s.schema()?, &id)
+        .await?
+        .ok_or_else(|| missing("Chunk not found"))?;
+    Ok(Json(chunk_payload(&row)))
+}
+
+async fn reprocess(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+    let id = path.name("document_id")?;
+    let operation = s
+        .engine
+        .submit_document_reprocess(&path.bank, id, &path.ctx)
+        .await?;
+    Ok(Json(
+        json!({"success":true,"operation_id":operation,"items_count":1}),
+    ))
+}

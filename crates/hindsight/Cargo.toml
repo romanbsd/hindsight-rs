@@ -24,3 +24,6 @@ tokio-util.workspace = true
 hs-core.workspace = true
 hs-store.workspace = true
 tokio.workspace = true
+hs-api = { version = "0.1.0", path = "../hs-api" }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

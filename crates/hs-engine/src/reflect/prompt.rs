@@ -111,7 +111,7 @@ impl<'a> Prompts<'a> {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.profile.name.as_deref().unwrap_or("Assistant")
     }
 
@@ -147,14 +147,14 @@ impl<'a> Prompts<'a> {
         })
     }
 
-    fn directives_section(&self) -> &str {
+    pub(super) fn directives_section(&self) -> &str {
         &self.directive_text().0
     }
     fn reminder(&self) -> &str {
         &self.directive_text().1
     }
 
-    fn disposition(&self, described: bool) -> String {
+    pub(super) fn disposition(&self, described: bool) -> String {
         let d = self.profile.disposition;
         let mut line = format!(
             "Disposition: skepticism={}, literalism={}, empathy={}",

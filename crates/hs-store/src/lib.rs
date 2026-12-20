@@ -25,7 +25,10 @@ mod vectors;
 mod webhooks;
 mod worker;
 
-pub use banks::{BankDefaults, BankListFilter, BankPatch, BankStats};
+pub use banks::{
+    BankAliasEntry, BankDefaults, BankListFilter, BankListRow, BankPatch, BankStats, MemoryBucket,
+    validate_new_bank_id,
+};
 pub use consolidation::{
     ConsolidationEvidence, ConsolidationEvidencePrefix, ConsolidationHeader, ConsolidationHit,
     ConsolidationProbe, ConsolidationSearch, ConsolidationTask, ConsolidationTwinProbe,
@@ -41,13 +44,17 @@ pub use mental_models::{
 };
 pub use migrations::run_migrations;
 pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
-pub use observations::{ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite};
-pub use operations::{DeleteOperationOutcome, NewOperation, OperationOutcome, OperationView};
+pub use observations::{
+    ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite, ObservationTreeRow,
+};
+pub use operations::{
+    DeleteOperationOutcome, NewOperation, OperationChild, OperationOutcome, OperationView,
+};
 pub use pages::{
     AutomaticModelPlan, ExportPage, ExportRow, KnowledgePage, KnowledgePageKind,
-    MentalModelHistory, ModelMutation, ModelPlan, ModelRefreshSchedule, ModelResponseMutation,
-    PageExportQuery, ReflectPage, ReflectPageQuery, ReflectPageRead, ReflectToolState,
-    ScopedPageNode,
+    MentalModelHistory, ModelMutation, ModelPlan, ModelRead, ModelReadDetail, ModelRefreshSchedule,
+    ModelResponseMutation, PageExportQuery, ReflectPage, ReflectPageQuery, ReflectPageRead,
+    ReflectToolState, ScopedPageNode,
 };
 pub use pgvector::{HalfVector, Vector};
 pub use pool::{PgStore, PgTx};
@@ -67,7 +74,7 @@ pub use units::{
     UnitListQuery,
 };
 pub use vectors::bank_index_name;
-pub use webhooks::WebhookDestination;
+pub use webhooks::{WebhookDeliveryView, WebhookDestination, WebhookPatch};
 
 fn db(error: sqlx::Error) -> hs_core::Error {
     hs_core::Error::Db(Box::new(error))
@@ -76,3 +83,10 @@ fn db(error: sqlx::Error) -> hs_core::Error {
 pub use worker::{WorkListener, WorkerLease, missing_relation};
 
 pub use graph_maintenance::GraphMaintenanceBatch;
+
+mod http_reads;
+pub use http_reads::{
+    BrowsePage, BrowseTimestamp, ChunkListRow, ConsolidationState, DocumentAfter, DocumentBrowse,
+    DocumentListRow, DocumentOrder, EntityListRow, MemoryBrowse, MemoryDetailRead, MemoryListRow,
+    MemoryTimeField, ObservationHistoryRead, TimeBounds,
+};

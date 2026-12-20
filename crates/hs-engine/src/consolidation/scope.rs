@@ -7,7 +7,7 @@ use hs_core::{
 };
 use hs_store::tags::TagFilter;
 use indexmap::{Equivalent, IndexMap};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc};
 
 pub(super) type Scopes = Arc<[Vec<String>]>;
@@ -160,6 +160,114 @@ pub(super) struct ScopePolicy {
     strategies: Vec<(Vec<ScopeMatch>, Overrides)>,
 }
 
+fn parse_rule(scope: &Value) -> Option<ScopeMatch> {
+    ScopeMatch::parse(
+        scope.get("tags")?,
+        scope.get("tags_match").and_then(Value::as_str) == Some("exact"),
+    )
+}
+
+fn parse_strategy(strategy: &Value) -> Option<(Vec<ScopeMatch>, Overrides)> {
+    let overrides = Overrides {
+        mission: strategy
+            .get("observations_mission")
+            .and_then(Value::as_str)
+            .filter(|mission| !mission.trim().is_empty())
+            .map(Arc::from),
+        limit: strategy
+            .get("max_observations_per_scope")
+            .and_then(Value::as_i64),
+        total: strategy
+            .get("consolidation_source_facts_max_tokens")
+            .and_then(Value::as_i64),
+        per: strategy
+            .get("consolidation_source_facts_max_tokens_per_observation")
+            .and_then(Value::as_i64),
+    };
+    if overrides.mission.is_none()
+        && overrides.limit.is_none()
+        && overrides.total.is_none()
+        && overrides.per.is_none()
+    {
+        return None;
+    }
+    let scopes: Vec<_> = strategy
+        .get("scopes")?
+        .as_array()?
+        .iter()
+        .filter_map(parse_rule)
+        .collect();
+    (!scopes.is_empty()).then_some((scopes, overrides))
+}
+
+/// Preview the current first-strategy-wins policy over the queried scopes.
+pub(super) fn strategy_preview(
+    raw: &[Value],
+    scopes: &[(Vec<String>, i64)],
+    sample_limit: usize,
+    complete: bool,
+) -> Value {
+    let mut winners = vec![None; scopes.len()];
+    let parsed: Vec<_> = raw.iter().map(parse_strategy).collect();
+    let hits: Vec<Vec<Vec<usize>>> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, strategy)| {
+            strategy
+                .get("scopes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|rule| {
+                    let pattern = parse_rule(rule);
+                    let hits: Vec<_> = scopes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, (tags, _))| {
+                            pattern
+                                .as_ref()
+                                .is_some_and(|pattern| pattern.matches(tags))
+                                .then_some(k)
+                        })
+                        .collect();
+                    if parsed[i].is_some() {
+                        for &k in &hits {
+                            winners[k].get_or_insert(i);
+                        }
+                    }
+                    hits
+                })
+                .collect()
+        })
+        .collect();
+    let sample = |indices: &[usize]| {
+        indices
+            .iter()
+            .take(sample_limit)
+            .map(|&k| {
+                json!({
+                    "tags":scopes[k].0,"count":scopes[k].1,"handled_by":winners[k]
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let strategies:Vec<_>=hits.iter().enumerate().map(|(i,rules)|{
+        let rules:Vec<_>=rules.iter().map(|hits|json!({
+            "match_count":hits.len(),"taken_count":hits.iter().filter(|&&k|winners[k]!=Some(i)).count(),
+            "observation_count":hits.iter().map(|&k|scopes[k].1).sum::<i64>(),"samples":sample(hits)
+        })).collect();
+        json!({"active":parsed[i].is_some(),"claimed_count":winners.iter().filter(|&&winner|winner==Some(i)).count(),"rules":rules})
+    }).collect();
+    let unclaimed: Vec<_> = winners
+        .iter()
+        .enumerate()
+        .filter_map(|(k, winner)| winner.is_none().then_some(k))
+        .collect();
+    json!({"strategies":strategies,"default":{"match_count":unclaimed.len(),
+        "observation_count":unclaimed.iter().map(|&k|scopes[k].1).sum::<i64>(),"samples":sample(&unclaimed)},
+        "scopes_scanned":scopes.len(),"complete":complete})
+}
+
 impl ScopePolicy {
     pub fn new(base: &HindsightConfig) -> Self {
         let defaults = ScopeSettings {
@@ -184,43 +292,7 @@ impl ScopePolicy {
             .consolidation_strategies
             .iter()
             .flatten()
-            .filter_map(|strategy| {
-                let overrides = Overrides {
-                    mission: strategy
-                        .get("observations_mission")
-                        .and_then(Value::as_str)
-                        .filter(|mission| !mission.trim().is_empty())
-                        .map(Arc::from),
-                    limit: strategy
-                        .get("max_observations_per_scope")
-                        .and_then(Value::as_i64),
-                    total: strategy
-                        .get("consolidation_source_facts_max_tokens")
-                        .and_then(Value::as_i64),
-                    per: strategy
-                        .get("consolidation_source_facts_max_tokens_per_observation")
-                        .and_then(Value::as_i64),
-                };
-                if overrides.mission.is_none()
-                    && overrides.limit.is_none()
-                    && overrides.total.is_none()
-                    && overrides.per.is_none()
-                {
-                    return None;
-                }
-                let scopes = strategy
-                    .get("scopes")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|scope| {
-                        ScopeMatch::parse(
-                            scope.get("tags")?,
-                            scope.get("tags_match").and_then(Value::as_str) == Some("exact"),
-                        )
-                    })
-                    .collect();
-                Some((scopes, overrides))
-            })
+            .filter_map(parse_strategy)
             .collect();
         Self {
             defaults,

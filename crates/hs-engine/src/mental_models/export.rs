@@ -46,7 +46,9 @@ fn field(out: &mut String, key: &str, value: &str) {
     let _ = writeln!(out, "{key}: {}", quote(value));
 }
 
-fn page_type(tags: &[String]) -> (&str, Vec<&str>) {
+/// Derive the document type and display tags from stored page tags.
+#[must_use]
+pub fn page_type(tags: &[String]) -> (&str, Vec<&str>) {
     let mut kind = "page";
     let mut display = Vec::new();
     for tag in tags {
@@ -99,7 +101,11 @@ fn render_page(page: &MarkdownPage<'_>, notice_when_empty: bool) -> String {
             let _ = writeln!(out, "  - {}", quote(tag));
         }
     }
-    field(&mut out, "timestamp", &page.last_refreshed_at.to_string());
+    field(
+        &mut out,
+        "timestamp",
+        &hs_core::time::isoformat_utc(page.last_refreshed_at),
+    );
     out.push_str("---\n");
     let body = page.content.trim();
     if !body.is_empty() {

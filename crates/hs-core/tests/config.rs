@@ -1289,3 +1289,38 @@ async fn missing_rows_and_disabled_cache_are_refetched() {
     }
     assert_eq!(store.loads.load(Ordering::Relaxed), 4);
 }
+
+#[tokio::test]
+async fn profile_update_does_not_recreate_a_deleted_bank_and_bypasses_config_route_flag() {
+    let store = Arc::new(Store::default());
+    let config = HindsightConfig {
+        enable_bank_config_api: false,
+        ..HindsightConfig::default()
+    };
+    let resolver = ConfigResolver::new(Arc::new(config), store.clone(), None);
+    let ctx = RequestContext::default();
+    let updates = object(json!({"reflect_mission":"Remember design decisions"}));
+    assert!(matches!(
+        resolver
+            .update_profile_config("missing", updates.clone(), &ctx, false)
+            .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(store.load("missing", &ctx).await.unwrap().is_none());
+    store
+        .mutate("existing", &ctx, true, Box::new(Ok))
+        .await
+        .unwrap();
+    assert!(matches!(
+        resolver.update("existing", updates.clone(), &ctx).await,
+        Err(Error::NotFound(_))
+    ));
+    let view = resolver
+        .update_profile_config("existing", updates, &ctx, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.overrides["reflect_mission"],
+        "Remember design decisions"
+    );
+}

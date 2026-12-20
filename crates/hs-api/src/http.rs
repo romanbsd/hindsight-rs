@@ -1,0 +1,448 @@
+use crate::local::LocalExecutor;
+pub(crate) use crate::local::local;
+use crate::metrics::HttpMetrics;
+use crate::{
+    ApiError, ApiResult,
+    contract::{AdmissionLane, Routes},
+    extract::Ignored,
+};
+use axum::{
+    Json, Router,
+    body::HttpBody,
+    extract::{DefaultBodyLimit, MatchedPath, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use hs_core::{
+    Error, RequestContext,
+    config::{ConfigResolver, HindsightConfig},
+};
+use hs_engine::MemoryEngine;
+use hs_store::{PgStore, Schema};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+use tower_http::{
+    compression::{CompressionLayer, predicate::Predicate},
+    cors::{AllowOrigin, CorsLayer},
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
+
+pub struct AppState {
+    pub(crate) store: Arc<PgStore>,
+    pub(crate) engine: Arc<MemoryEngine>,
+    pub(crate) config: Arc<HindsightConfig>,
+    pub(crate) resolver: Arc<ConfigResolver>,
+    started: Instant,
+    admission: Admission,
+    metrics: HttpMetrics,
+    pub(crate) local_executor: LocalExecutor,
+    worker_status: Option<Arc<hs_engine::worker::WorkerStatus>>,
+    timeout: Option<Duration>,
+}
+
+struct Lane {
+    slots: Option<Semaphore>,
+    wait: Duration,
+}
+
+impl Lane {
+    fn new(max: i64, wait: f64, per_core: usize) -> hs_core::Result<Self> {
+        let slots = match max.cmp(&0) {
+            std::cmp::Ordering::Less => 0,
+            std::cmp::Ordering::Equal => std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .saturating_mul(per_core),
+            std::cmp::Ordering::Greater => usize::try_from(max)
+                .map_err(|_| Error::BadRequest("Invalid admission limit".into()))?,
+        };
+        let wait = Duration::try_from_secs_f64(wait / 1000.0)
+            .map_err(|_| Error::BadRequest("Invalid admission wait".into()))?;
+        if slots > Semaphore::MAX_PERMITS {
+            return Err(Error::BadRequest("Admission limit too large".into()));
+        }
+        Ok(Self {
+            slots: (slots > 0).then(|| Semaphore::new(slots)),
+            wait,
+        })
+    }
+}
+struct Admission {
+    retain: Lane,
+    recall: Lane,
+    reflect: Lane,
+}
+
+impl AppState {
+    /// Assemble the HTTP state once storage and models have initialized.
+    /// # Errors
+    /// Invalid HTTP admission settings return an error.
+    pub fn new(
+        store: Arc<PgStore>,
+        engine: Arc<MemoryEngine>,
+        config: Arc<HindsightConfig>,
+        resolver: Arc<ConfigResolver>,
+    ) -> hs_core::Result<Self> {
+        let admission = Admission {
+            retain: Lane::new(
+                config.admission_retain_max_in_flight,
+                config.admission_retain_max_wait_ms,
+                32,
+            )?,
+            recall: Lane::new(
+                config.admission_recall_max_in_flight,
+                config.admission_recall_max_wait_ms,
+                16,
+            )?,
+            reflect: Lane::new(
+                config.admission_reflect_max_in_flight,
+                config.admission_reflect_max_wait_ms,
+                16,
+            )?,
+        };
+        let timeout = config
+            .http_request_timeout_seconds
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|_| Error::BadRequest("Invalid HTTP_REQUEST_TIMEOUT_SECONDS".into()))?;
+        Ok(Self {
+            store,
+            engine,
+            config,
+            resolver,
+            started: Instant::now(),
+            admission,
+            metrics: HttpMetrics::new(),
+            local_executor: LocalExecutor::new()?,
+            worker_status: None,
+            timeout,
+        })
+    }
+    /// Include the embedded worker in readiness checks.
+    #[must_use]
+    pub fn with_worker_status(mut self, status: Arc<hs_engine::worker::WorkerStatus>) -> Self {
+        self.worker_status = Some(status);
+        self
+    }
+
+    /// Shut down the local handler executor after the HTTP server has drained.
+    /// # Errors
+    /// Propagates a failure of the executor thread.
+    pub async fn shutdown(&self) -> hs_core::Result<()> {
+        self.local_executor.stop().await
+    }
+
+    pub(crate) fn schema(&self) -> hs_core::Result<Schema<'_>> {
+        Schema::new(&self.config.database_schema)
+    }
+}
+
+fn routes() -> Routes {
+    let mut routes = Routes::default();
+    routes.get("/health", health);
+    routes.get("/health/ready", health);
+    routes.get("/health/live", live);
+    routes.get("/version", version);
+    routes.get("/metrics", metrics);
+    crate::banks::register(&mut routes);
+    crate::dry_run::register(&mut routes);
+    crate::memory::register(&mut routes);
+    crate::models::register(&mut routes);
+    crate::operations::register(&mut routes);
+    crate::preview::register(&mut routes);
+    routes
+}
+
+/// Export the registered HTTP API's `OpenAPI` document.
+#[must_use]
+pub fn openapi() -> &'static Value {
+    static DOCUMENT: OnceLock<Value> = OnceLock::new();
+    DOCUMENT.get_or_init(|| routes().openapi())
+}
+
+async fn openapi_handler() -> impl IntoResponse {
+    static BYTES: OnceLock<axum::body::Bytes> = OnceLock::new();
+    let bytes = BYTES.get_or_init(|| {
+        serde_json::to_vec(openapi())
+            .expect("OpenAPI document serializes")
+            .into()
+    });
+    ([(header::CONTENT_TYPE, "application/json")], bytes.clone())
+}
+
+/// Router used by the server and in-process integration tests.
+/// # Errors
+/// Rejects invalid body limits and CORS origins.
+pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
+    let config = &state.config;
+    let body_limit = usize::try_from(config.http_max_body_size)
+        .ok()
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
+    let origins = &config.http_cors_origins;
+    let cors = if origins.is_empty() {
+        None
+    } else {
+        let layer = CorsLayer::new()
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers(tower_http::cors::Any);
+        Some(if origins.iter().any(|origin| origin == "*") {
+            layer.allow_origin(AllowOrigin::any())
+        } else {
+            let allowed = origins
+                .iter()
+                .map(|origin| HeaderValue::from_str(origin))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::BadRequest("Invalid HTTP_CORS_ORIGINS".into()))?;
+            layer.allow_origin(AllowOrigin::list(allowed))
+        })
+    };
+    let registered = routes();
+    let middleware_state = MiddlewareState {
+        app: state.clone(),
+        admitted: Arc::new(registered.admissions),
+    };
+    let mut router = registered
+        .router
+        .route("/openapi.json", axum::routing::get(openapi_handler))
+        .route("/v1/version", axum::routing::get(version))
+        .route("/ready", axum::routing::get(health))
+        .route("/live", axum::routing::get(live))
+        .fallback(|| async { ApiError(Error::NotFound("Not Found".into())) })
+        .method_not_allowed_fallback(|| async {
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({"detail":"Method Not Allowed"})),
+            )
+        })
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn_with_state(
+            middleware_state,
+            request_context,
+        ));
+    if let Some(cors) = cors {
+        router = router.layer(cors);
+    }
+    if let Ok(min) = u64::try_from(state.config.gzip_min_size) {
+        router = router.layer(CompressionLayer::new().compress_when(GzipMinimum(min)));
+    }
+    let request_id = HeaderName::from_static("x-request-id");
+    Ok(router
+        .layer(PropagateRequestIdLayer::new(request_id.clone()))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
+                let route = request
+                    .extensions()
+                    .get::<MatchedPath>()
+                    .map_or("unmatched", MatchedPath::as_str);
+                let request_id = request
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|header| header.to_str().ok())
+                    .unwrap_or_default();
+                tracing::info_span!("http.request",method=%request.method(),route,request_id)
+            }),
+        )
+        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid))
+        .with_state(state))
+}
+
+#[derive(Clone, Copy)]
+struct GzipMinimum(u64);
+impl Predicate for GzipMinimum {
+    fn should_compress<B: HttpBody>(&self, response: &axum::http::Response<B>) -> bool {
+        response
+            .body()
+            .size_hint()
+            .exact()
+            .or_else(|| {
+                response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())?
+                    .parse()
+                    .ok()
+            })
+            .is_none_or(|size| size >= self.0)
+    }
+}
+fn context_from_headers(
+    config: &HindsightConfig,
+    headers: &axum::http::HeaderMap,
+) -> RequestContext {
+    let mut ctx = RequestContext {
+        schema: Some(config.database_schema.clone()),
+        user_initiated: true,
+        ..RequestContext::default()
+    };
+    ctx.user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    ctx.api_key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|value| {
+            if value
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            {
+                value[7..].trim().to_owned()
+            } else {
+                value.trim().to_owned()
+            }
+        });
+    for name in &config.extension_passthrough_headers {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            ctx.extra_headers
+                .insert(name.to_ascii_lowercase(), value.to_owned());
+        }
+    }
+    ctx
+}
+
+#[derive(Clone)]
+struct MiddlewareState {
+    app: Arc<AppState>,
+    admitted: Arc<BTreeMap<&'static str, AdmissionLane>>,
+}
+async fn request_context(
+    State(middleware): State<MiddlewareState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let state = &middleware.app;
+    let ctx = context_from_headers(&state.config, request.headers());
+    let guard = ctx.cancel.clone().drop_guard();
+    let (mut parts, body) = request.into_parts();
+    let operation = crate::extract::operation(&parts);
+    let ignored = operation
+        .filter(|op| parts.uri.query().is_some() || op.body_fields.is_some())
+        .map(|_| Ignored::default());
+    crate::extract::prepare_query(&mut parts, ignored.as_ref(), operation);
+    let endpoint = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str);
+    let mut metric = state.metrics.request(parts.method.as_str(), endpoint);
+    let mut request = Request::from_parts(parts, body);
+    if let Some(ignored) = &ignored {
+        request.extensions_mut().insert(ignored.clone());
+    }
+    request.extensions_mut().insert(ctx);
+    let lane = if request.method() == Method::POST {
+        request
+            .extensions()
+            .get::<MatchedPath>()
+            .and_then(|path| middleware.admitted.get(path.as_str()))
+            .map(|lane| match lane {
+                AdmissionLane::Retain => &state.admission.retain,
+                AdmissionLane::Recall => &state.admission.recall,
+                AdmissionLane::Reflect => &state.admission.reflect,
+            })
+    } else {
+        None
+    };
+    let _permit = if let Some(lane) = lane
+        && let Some(slots) = &lane.slots
+    {
+        if let Ok(Ok(permit)) = tokio::time::timeout(lane.wait, slots.acquire()).await {
+            Some(permit)
+        } else {
+            metric.status = 503;
+            return ApiError(Error::Overloaded("Request admission timed out".into()))
+                .into_response();
+        }
+    } else {
+        None
+    };
+    let mut response = if let Some(timeout) = state.timeout {
+        match tokio::time::timeout(timeout, next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => ApiError(Error::Rejected {
+                status: 504,
+                reason: "HTTP request timed out".into(),
+            })
+            .into_response(),
+        }
+    } else {
+        next.run(request).await
+    };
+    metric.status = response.status().as_u16();
+    if let Some(ignored) = &ignored
+        && let Ok(ignored) = ignored.0.lock()
+        && !ignored.is_empty()
+    {
+        let fields = ignored.iter().cloned().collect::<Vec<_>>().join(",");
+        tracing::debug!(ignored_params = fields, "Ignoring request parameters");
+        if let Ok(header) = HeaderValue::from_str(&fields) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-ignored-params"), header);
+        }
+    }
+    drop(guard);
+    response
+}
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    if state
+        .worker_status
+        .as_ref()
+        .is_some_and(|worker| !worker.ready())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"unhealthy","reason":"not_initialized"})),
+        )
+            .into_response();
+    }
+    match tokio::time::timeout(Duration::from_secs(2),state.store.ping_acquire_time()).await {
+        Ok(Ok(acquire_time)) => (StatusCode::OK,Json(json!({
+            "status":"healthy","database":"connected","db_acquire_ms":acquire_time.as_secs_f64()*1000.0,
+            "db_pool_max":state.config.db_pool_max_size,"db_pool_idle":state.store.pool().num_idle(),
+            "db_pool_in_use":u64::from(state.store.pool().size()).saturating_sub(state.store.pool().num_idle() as u64)
+        }))).into_response(),
+        failure => {
+            tracing::warn!(result=?failure,"Database readiness check failed");
+            (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"status":"unhealthy","database":"error","error":"Database readiness check failed"}))).into_response()
+        }
+    }
+}
+async fn live(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(
+        json!({"status":"alive","version":env!("CARGO_PKG_VERSION"),"uptime_seconds":state.started.elapsed().as_secs_f64()}),
+    )
+}
+async fn version(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"api_version":env!("CARGO_PKG_VERSION"),"features":{
+        "audit_log":false,"bank_config_api":state.config.enable_bank_config_api,"bank_llm_health":state.config.enable_bank_llm_health,
+        "document_export_api":false,"document_import_api":false,"file_upload_api":false,
+        "knowledge_banks":false,"sessions":false,"llm_trace":false,"mcp":false,"observations":state.config.enable_observations,
+        "store_document_text":state.config.store_document_text,"worker":state.config.worker_enabled
+    }}))
+}
+async fn metrics(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
+    let body = tokio::task::spawn_blocking(move || state.metrics.render())
+        .await
+        .map_err(|err| Error::Other(err.into()))?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    ))
+}

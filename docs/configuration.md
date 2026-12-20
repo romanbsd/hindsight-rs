@@ -152,6 +152,16 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_RERANKER_TYPESAFE_PRUNE_CANDIDATES` | `reranker_typesafe_prune_candidates` | `bool` | `false` | Deprecated. Ask a second question that cuts the ranked list where relevance ends, returning only the relevant candidates. |
 | `HINDSIGHT_API_HOST` | `host` | `Option<String>` | Unset | Network address on which the API listens. |
 | `HINDSIGHT_API_PORT` | `port` | `u16` | `8888` | Server port. |
+| `HINDSIGHT_API_HTTP_MAX_BODY_SIZE` | `http_max_body_size` | `i64` | `67108864` | Maximum JSON request body bytes. |
+| `HINDSIGHT_API_HTTP_REQUEST_TIMEOUT_SECONDS` | `http_request_timeout_seconds` | `Option<f64>` | Unset | Optional global HTTP request timeout in seconds. |
+| `HINDSIGHT_API_HTTP_CORS_ORIGINS` | `http_cors_origins` | `Vec<String>` | `[]` | Allowed browser origins; empty disables CORS; '*' allows any origin. |
+| `HINDSIGHT_API_GZIP_MIN_SIZE` | `gzip_min_size` | `i64` | `1024` | Minimum response bytes for gzip compression; negative disables it. |
+| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_IN_FLIGHT` | `admission_retain_max_in_flight` | `i64` | `0` | Concurrent retain HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_WAIT_MS` | `admission_retain_max_wait_ms` | `f64` | `2000.0` | Maximum retain admission wait in milliseconds. |
+| `HINDSIGHT_API_ADMISSION_RECALL_MAX_IN_FLIGHT` | `admission_recall_max_in_flight` | `i64` | `0` | Concurrent recall HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_RECALL_MAX_WAIT_MS` | `admission_recall_max_wait_ms` | `f64` | `30000.0` | Maximum recall admission wait in milliseconds. |
+| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_IN_FLIGHT` | `admission_reflect_max_in_flight` | `i64` | `0` | Concurrent reflect HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_WAIT_MS` | `admission_reflect_max_wait_ms` | `f64` | `5000.0` | Maximum reflect admission wait in milliseconds. |
 | `HINDSIGHT_API_BASE_PATH` | `base_path` | `String` | `""` | Base path for API when behind reverse proxy (e.g., `/hindsight`). |
 | `HINDSIGHT_API_LOG_LEVEL` | `log_level` | `String` | `"info"` | Log level: `debug`, `info`, `warning`, `error`. |
 | `HINDSIGHT_API_WORKERS` | `workers` | `i64` | `1` | Number of uvicorn worker processes. |
@@ -162,6 +172,8 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_MCP_ENABLED` | `mcp_enabled` | `bool` | `true` | Enable MCP server at `/mcp/{bank_id}/`. |
 | `HINDSIGHT_API_MCP_STATELESS` | `mcp_stateless` | `bool` | `false` | Use stateless HTTP transport (POST-only). |
 | `HINDSIGHT_API_MCP_INSTRUCTIONS` | `mcp_instructions` | `Option<String>` | Unset | Additional instructions appended to retain/recall tool descriptions. |
+| `HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH` | `enable_bank_llm_health` | `bool` | `false` | Allow status-only per-bank LLM connectivity probes. |
+| `HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT` | `enable_dry_run_extract` | `bool` | `true` | Enable read-only HTTP fact extraction previews. |
 | `HINDSIGHT_API_ENABLE_BANK_CONFIG_API` | `enable_bank_config_api` | `bool` | `true` | Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`). |
 | `HINDSIGHT_API_TOKENIZER_ENCODING` | `tokenizer_encoding` | `Encoding` | `"o200k_base"` | Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed. |
 | `HINDSIGHT_API_GRAPH_RETRIEVER` | `graph_retriever` | `String` | `"link_expansion"` | Graph retrieval algorithm. |
@@ -204,6 +216,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_ENTITY_TRGM_SIMILARITY_THRESHOLD` | `entity_trgm_similarity_threshold` | `f64` | `0.3` | Postgres `pg_trgm.similarity_threshold` applied to every pool connection, governing how close a name must be for entity resolution's `%` trigram match to treat it as a candidate. |
 | `HINDSIGHT_API_ENTITY_INTRABATCH_MERGE_SIMILARITY` | `entity_intrabatch_merge_similarity` | `f64` | `0.5` | Trigram similarity (pg_trgm-equivalent, computed in-memory) at/above which two brand-new names created by the same retain are merged into a single entity (in-batch dedup of surface-form variants — e.g. the same name with different emoji/case/suffix). |
 | `HINDSIGHT_API_ENTITY_MERGE_MIN_SIMILARITY` | `entity_merge_min_similarity` | `f64` | `0.3` | Minimum trigram similarity a name must have with an existing entity before that entity can be reused for it, whatever the other resolution signals say. |
+| `HINDSIGHT_API_LAZY_RERANKER` | `lazy_reranker` | `bool` | `false` | Defer reranker initialization until the first recall. |
 | `HINDSIGHT_API_MODEL_INIT_TIMEOUT` | `model_init_timeout` | `f64` | `300.0` | Wall-clock cap (seconds) on startup model/connection initialization. |
 | `HINDSIGHT_API_WORKER_ENABLED` | `worker_enabled` | `bool` | `true` | Enable the internal worker in the API process. |
 | `HINDSIGHT_API_WORKER_ID` | `worker_id` | `Option<String>` | Unset | Unique worker identifier. |

@@ -25,7 +25,7 @@ pub use llm::{
 };
 pub use resolver::{
     BankConfigMutation, BankConfigStore, BankConfigView, BankProfile, ConfigResolver,
-    TenantConfigProvider, apply_strategy, normalize_config_key,
+    PreparedBankProfile, TenantConfigProvider, apply_strategy, normalize_config_key,
 };
 pub use strategy::RetainStrategies;
 pub use validation::{MentalModelTrigger, RefreshMode, validate_mental_model_trigger};

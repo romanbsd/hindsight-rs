@@ -53,12 +53,21 @@ impl PgStore {
     /// # Errors
     /// Propagates storage errors.
     pub async fn ping(&self) -> Result<()> {
+        self.ping_acquire_time().await.map(|_| ())
+    }
+
+    /// Check readiness and report the pool acquisition duration separately.
+    /// # Errors
+    /// Propagates pool and database errors.
+    pub async fn ping_acquire_time(&self) -> Result<std::time::Duration> {
+        let started = std::time::Instant::now();
         let mut conn = self.acquire().await?;
+        let elapsed = started.elapsed();
         sqlx::query("SELECT 1")
             .execute(&mut *conn)
             .await
             .map_err(db)?;
-        Ok(())
+        Ok(elapsed)
     }
 
     /// Discover tenant schemas with the operation table, including public if migrated.

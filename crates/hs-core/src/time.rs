@@ -8,6 +8,41 @@ use jiff::{
 
 use crate::{Error, Result};
 
+/// Format a UTC instant like Python's `datetime.isoformat()`, using six fractional
+/// digits when microseconds are present and an explicit UTC offset.
+#[must_use]
+pub fn isoformat_utc(value: Timestamp) -> String {
+    let zoned = value.to_zoned_datetime(TimeZone::UTC);
+    if zoned.datetime().time().subsec_nanosecond() / 1000 == 0 {
+        zoned.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    } else {
+        zoned.strftime("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string()
+    }
+}
+
+/// Serialize an optional instant using the public API's UTC datetime format.
+/// # Errors
+/// Propagates errors from the supplied serializer.
+pub fn serialize_optional_timestamp<S: serde::Serializer>(
+    value: &Option<Timestamp>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => serializer.serialize_str(&isoformat_utc(*value)),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Serialize an instant using the public API's UTC datetime format.
+/// # Errors
+/// Propagates errors from the supplied serializer.
+pub fn serialize_timestamp<S: serde::Serializer>(
+    value: &Timestamp,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&isoformat_utc(*value))
+}
+
 /// A timestamp supplied as an ISO string or an already parsed date and time.
 #[derive(Clone, Debug)]
 pub enum DateTimeInput<'a> {
@@ -346,5 +381,20 @@ mod tests {
         ] {
             assert!(parse_iso(invalid, &bank_timezone()).is_err(), "{invalid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod isoformat_tests {
+    use super::*;
+    #[test]
+    fn utc_isoformat_matches_python_microsecond_precision() {
+        let whole: Timestamp = "2025-01-01T00:00:00Z".parse().unwrap();
+        let fractional: Timestamp = "2025-01-01T00:00:00.1Z".parse().unwrap();
+        assert_eq!(isoformat_utc(whole), "2025-01-01T00:00:00+00:00");
+        assert_eq!(
+            isoformat_utc(fractional),
+            "2025-01-01T00:00:00.100000+00:00"
+        );
     }
 }

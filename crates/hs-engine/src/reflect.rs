@@ -39,6 +39,53 @@ use crate::{
     MemoryEngine, engine::positive, prompts::reflect as reference, recall::requested_filter,
 };
 
+/// A provider-free Reflect request and the named sections of its system prompt.
+pub struct ReflectPromptPreview {
+    pub system: String,
+    pub user: String,
+    pub bank_identity: String,
+    pub disposition: String,
+    pub directives: String,
+}
+
+/// Render the real default Reflect prompt with all retrieval tools represented.
+/// # Errors
+/// Returns an error for an invalid resolved timezone.
+pub fn render_prompt_preview(
+    config: &HindsightConfig,
+    profile: &hs_core::config::BankProfile,
+    directives: Vec<DirectiveEvidence>,
+    now: Timestamp,
+) -> Result<ReflectPromptPreview> {
+    let request = ReflectRequest {
+        query: "«the question being asked»".into(),
+        ..Default::default()
+    };
+    let zone = TimeZone::get(&config.default_timezone)
+        .map_err(|_| Error::BadRequest("Invalid bank timezone".into()))?;
+    let prompts = Prompts::new(
+        &request,
+        profile,
+        directives,
+        config.llm_output_language.as_deref(),
+        &zone,
+        now,
+        Availability {
+            pages: true,
+            observations: true,
+            recall: true,
+            expand: config.store_document_text,
+        },
+    );
+    Ok(ReflectPromptPreview {
+        system: prompts.system(),
+        user: prompts.user(),
+        bank_identity: format!("## Memory Bank: {}", prompts.name()),
+        disposition: prompts.disposition(true),
+        directives: prompts.directives_section().trim().to_owned(),
+    })
+}
+
 impl MemoryEngine {
     /// Reflect using the configured LLM, bank profile, directives and bounded
     /// read-only retrieval tools.

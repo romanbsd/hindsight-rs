@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt;
 use hs_core::{
     Error, Result,
     types::{FactType, MemoryId, MemoryUnit},
@@ -14,6 +15,20 @@ use crate::{
     tags::TagFilter,
     units::{decode_unit, search_vector},
 };
+
+/// Narrow observation tree input, without embedding vectors or source text.
+#[derive(serde::Serialize)]
+pub struct ObservationTreeRow {
+    pub id: MemoryId,
+    pub text: String,
+    pub proof_count: i32,
+    pub entities: Vec<String>,
+    pub occurred_start: Option<jiff::Timestamp>,
+    pub occurred_end: Option<jiff::Timestamp>,
+    pub mentioned_at: Option<jiff::Timestamp>,
+    pub updated_at: Option<jiff::Timestamp>,
+    pub tags: Vec<String>,
+}
 
 /// An observation and its replacement state, borrowing the prepared batch.
 pub struct ObservationRewrite<'a> {
@@ -691,6 +706,155 @@ impl PgStore {
         ids: &[MemoryId],
     ) -> Result<u64> {
         consolidation_state(tx, s, bank, ids, false).await
+    }
+
+    /// Scan observation tree inputs bounded by rows and text bytes.
+    ///
+    /// # Errors
+    /// Propagates database errors and rejects oversized result sets.
+    pub async fn observation_tree_rows(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        filter: &TagFilter,
+    ) -> Result<Vec<ObservationTreeRow>> {
+        const MAX_ROWS: usize = 250_000;
+        const MAX_BYTES: usize = 128 * 1024 * 1024;
+        let mut conn = self.acquire().await?;
+        let units = s.qualify("memory_units");
+        let links = s.qualify("unit_entities");
+        let entities = s.qualify("entities");
+        let mut query = QueryBuilder::new(format!(
+            "SELECT m.id,m.text,coalesce(m.proof_count,0) AS proof_count,m.occurred_start,m.occurred_end,m.mentioned_at,m.updated_at,m.tags,ARRAY(SELECT DISTINCT e.canonical_name FROM {links} ue JOIN {entities} e ON e.id=ue.entity_id AND e.bank_id=m.bank_id WHERE ue.unit_id=m.id OR ue.unit_id=ANY(m.source_memory_ids) ORDER BY e.canonical_name) AS entities FROM {units} m WHERE m.bank_id="
+        ));
+        query.push_bind(bank).push(" AND m.fact_type='observation'");
+        filter.push_sql(&mut query, "m.tags")?;
+        query
+            .push(" ORDER BY m.id LIMIT ")
+            .push_bind(i64::try_from(MAX_ROWS + 1).map_err(anyhow::Error::from)?);
+        let mut rows = query.build().fetch(&mut *conn);
+        let mut output = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.try_next().await.map_err(db)? {
+            let observation = ObservationTreeRow {
+                id: row.try_get("id").map_err(db)?,
+                text: row.try_get("text").map_err(db)?,
+                proof_count: row.try_get("proof_count").map_err(db)?,
+                entities: row.try_get("entities").map_err(db)?,
+                occurred_start: crate::types::optional_moment(&row, "occurred_start")?,
+                occurred_end: crate::types::optional_moment(&row, "occurred_end")?,
+                mentioned_at: crate::types::optional_moment(&row, "mentioned_at")?,
+                updated_at: crate::types::optional_moment(&row, "updated_at")?,
+                tags: row
+                    .try_get::<Option<Vec<String>>, _>("tags")
+                    .map_err(db)?
+                    .unwrap_or_default(),
+            };
+            bytes = bytes.saturating_add(observation.text.len()).saturating_add(
+                observation
+                    .entities
+                    .iter()
+                    .chain(&observation.tags)
+                    .map(String::len)
+                    .sum::<usize>(),
+            );
+            if output.len() == MAX_ROWS || bytes > MAX_BYTES {
+                return Err(Error::BadRequest(
+                    "Observation tree exceeds the supported size".into(),
+                ));
+            }
+            output.push(observation);
+        }
+        Ok(output)
+    }
+
+    /// Count and page normalized observation tag scopes in descending population order.
+    ///
+    /// # Errors
+    /// Propagates database and row decoding errors.
+    pub async fn observation_scope_counts(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<(Vec<String>, i64)>)> {
+        let mut tx = self.pool().begin().await.map_err(db)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let units = s.qualify("memory_units");
+        let groups = format!(
+            "SELECT ARRAY(SELECT DISTINCT tag FROM unnest(m.tags) tag ORDER BY tag) AS scope,count(*) AS population FROM {units} m WHERE bank_id=$1 AND fact_type='observation' GROUP BY scope"
+        );
+        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM ({groups}) scopes"))
+            .bind(bank)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let rows = sqlx::query_as(&format!(
+            "{groups} ORDER BY population DESC,scope LIMIT $2 OFFSET $3"
+        ))
+        .bind(bank)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok((total, rows))
+    }
+
+    /// Clear all observations and requeue bank sources, preserving original facts.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn clear_observation_bank(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
+        self.with_bank_commit(s,bank,async |tx|{
+            let units=s.qualify("memory_units");
+            let history=s.qualify("observation_history");
+            let banks=s.qualify("banks");
+            sqlx::query(&format!("DELETE FROM {history} WHERE bank_id=$1")).bind(bank)
+                .execute(&mut **tx).await.map_err(db)?;
+            let count=sqlx::query(&format!("DELETE FROM {units} WHERE bank_id=$1 AND fact_type='observation'"))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?.rows_affected();
+            sqlx::query(&format!("UPDATE {units} SET consolidated_at=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience')"))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(&format!("UPDATE {banks} SET last_consolidated_at=NULL WHERE bank_id=$1"))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?;
+            Ok(count)
+        }).await
+    }
+
+    /// Clear observations derived from one memory and reset its consolidation bookkeeping.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn clear_source_observations(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: MemoryId,
+    ) -> Result<u64> {
+        self.with_bank_commit(s,bank,async |tx|{
+            let count: i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND fact_type='observation' AND $2=ANY(source_memory_ids)",s.qualify("memory_units")))
+                .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+            crate::retain::invalidate_retain_observations(tx,s,bank,&[id]).await?;
+            sqlx::query(&format!("UPDATE {} SET consolidated_at=NULL WHERE bank_id=$1 AND id=$2 AND fact_type IN ('world','experience')",s.qualify("memory_units"))).bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
+            Ok(count.unsigned_abs())
+        }).await
+    }
+
+    /// Reset permanently failed source memories so the next round can retry.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn recover_consolidation(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
+        self.with_bank_commit(s,bank,async |tx|{
+            Ok(sqlx::query(&format!("UPDATE {} SET consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_at=NULL,consolidation_outage_failures=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience') AND consolidation_failed_at IS NOT NULL",s.qualify("memory_units")))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?.rows_affected())
+        }).await
     }
 
     /// Enumerate unique observation tag sets, with an empty set for global observations.

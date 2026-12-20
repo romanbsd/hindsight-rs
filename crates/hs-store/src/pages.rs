@@ -124,6 +124,37 @@ pub struct ScopedPageNode {
     pub tags: Option<Vec<String>>,
 }
 
+/// Column projection for public model reads. Configuration and synthesized
+/// text are optional, so metadata lists do not transfer large documents.
+#[derive(Clone, Copy)]
+pub enum ModelReadDetail {
+    Metadata,
+    Config,
+    Content,
+    Full,
+}
+
+/// Visible model fields for public list, detail and page-tree reads.
+#[derive(Debug, Serialize)]
+pub struct ModelRead {
+    pub id: String,
+    pub bank_id: String,
+    pub name: String,
+    pub tags: Vec<String>,
+    pub source_query: Option<String>,
+    pub content: Option<String>,
+    pub max_tokens: Option<i32>,
+    pub trigger: Option<serde_json::Value>,
+    pub reflect_response: Option<serde_json::Value>,
+    pub last_refreshed_at: Timestamp,
+    pub last_memory_seen_at: Option<Timestamp>,
+    pub last_refresh_failed_at: Option<Timestamp>,
+    pub last_full_refreshed_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub is_page: bool,
+    pub is_stale: Option<bool>,
+}
+
 /// A previous document version or failed refresh record.
 #[derive(Clone, Debug, Serialize)]
 pub struct MentalModelHistory {
@@ -364,7 +395,275 @@ pub struct ReflectToolState {
     pub pending: i64,
 }
 
+fn model_page_exists(s: &Schema<'_>) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM {} p WHERE p.bank_id=m.bank_id AND p.mental_model_id=m.id)",
+        s.qualify("knowledge_pages")
+    )
+}
+
+fn model_read_fields(s: &Schema<'_>, detail: ModelReadDetail) -> String {
+    let config = if matches!(detail, ModelReadDetail::Metadata) {
+        "NULL::text AS source_query,NULL::int AS max_tokens,NULL::jsonb AS trigger"
+    } else {
+        "m.source_query,m.max_tokens,m.trigger"
+    };
+    let content = match detail {
+        ModelReadDetail::Metadata | ModelReadDetail::Config => {
+            "NULL::text AS content,NULL::jsonb AS reflect_response"
+        }
+        ModelReadDetail::Content => "m.content,NULL::jsonb AS reflect_response",
+        ModelReadDetail::Full => "m.content,m.reflect_response",
+    };
+    format!(
+        "m.id,m.bank_id,m.name,m.tags,m.created_at,m.last_refreshed_at,m.last_memory_seen_at,m.last_refresh_failed_at,m.last_full_refreshed_at,{config},{content},{} AS is_page",
+        model_page_exists(s)
+    )
+}
+
+fn model_read_query<'a>(
+    s: &Schema<'_>,
+    bank: &'a str,
+    tags: &'a TagFilter,
+    fields: &str,
+    exclude_pages: bool,
+    prefix: &str,
+) -> Result<QueryBuilder<'a, Postgres>> {
+    let mut sql = QueryBuilder::new(format!(
+        "{prefix}SELECT {fields} FROM {} m WHERE m.bank_id=",
+        s.qualify("mental_models")
+    ));
+    sql.push_bind(bank);
+    tags.push_sql(&mut sql, "m.tags")?;
+    if exclude_pages {
+        sql.push(" AND NOT ").push(model_page_exists(s));
+    }
+    Ok(sql)
+}
+
+fn directive_list_query<'a>(
+    s: &Schema<'_>,
+    bank: &'a str,
+    active_only: bool,
+    tags: &'a TagFilter,
+    include_bank_wide: bool,
+    fields: &str,
+    prefix: &str,
+) -> Result<QueryBuilder<'a, Postgres>> {
+    let mut sql = QueryBuilder::new(format!(
+        "{prefix}SELECT {fields} FROM {} d WHERE d.bank_id=",
+        s.qualify("directives")
+    ));
+    sql.push_bind(bank);
+    if active_only {
+        sql.push(" AND is_active");
+    }
+    if include_bank_wide {
+        sql.push(" AND ((d.tags IS NULL OR d.tags='{}') OR (TRUE");
+        tags.push_sql(&mut sql, "d.tags")?;
+        sql.push("))");
+    } else {
+        tags.push_sql(&mut sql, "d.tags")?;
+    }
+    Ok(sql)
+}
+
+fn decode_model_history(row: &PgRow) -> Result<MentalModelHistory> {
+    let content: serde_json::Value = json(row, "content")?;
+    let text = |field: &str| {
+        content
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(MentalModelHistory {
+        previous_content: text("previous_content").or_else(|| text("content")),
+        previous_reflect_response: content
+            .get("previous_reflect_response")
+            .filter(|v| !v.is_null())
+            .cloned(),
+        changed_at: moment(row, "changed_at")?,
+        kind: text("kind"),
+        outcome: text("outcome"),
+        failure_reason: text("failure_reason"),
+        error_message: text("error_message"),
+    })
+}
+
+fn decode_model_read(row: &PgRow) -> Result<ModelRead> {
+    Ok(ModelRead {
+        id: row.try_get("id").map_err(db)?,
+        bank_id: row.try_get("bank_id").map_err(db)?,
+        name: row.try_get("name").map_err(db)?,
+        tags: row
+            .try_get::<Option<Vec<String>>, _>("tags")
+            .map_err(db)?
+            .unwrap_or_default(),
+        source_query: row.try_get("source_query").map_err(db)?,
+        content: row.try_get("content").map_err(db)?,
+        max_tokens: row.try_get("max_tokens").map_err(db)?,
+        trigger: optional_json(row, "trigger")?,
+        reflect_response: optional_json(row, "reflect_response")?,
+        last_refreshed_at: moment(row, "last_refreshed_at")?,
+        last_memory_seen_at: optional_moment(row, "last_memory_seen_at")?,
+        last_refresh_failed_at: optional_moment(row, "last_refresh_failed_at")?,
+        last_full_refreshed_at: optional_moment(row, "last_full_refreshed_at")?,
+        created_at: moment(row, "created_at")?,
+        is_page: row.try_get("is_page").map_err(db)?,
+        is_stale: None,
+    })
+}
+
+async fn fetch_model_reads(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    bank: &str,
+    tags: &TagFilter,
+    sql: &mut QueryBuilder<'_, Postgres>,
+    with_staleness: bool,
+) -> Result<Vec<ModelRead>> {
+    let mut records = sql
+        .build()
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(decode_model_read)
+        .collect::<Result<Vec<_>>>()?;
+    if with_staleness {
+        fill_model_staleness(conn, s, bank, tags, &mut records).await?;
+    }
+    Ok(records)
+}
+
+async fn fill_model_staleness(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    bank: &str,
+    tags: &TagFilter,
+    records: &mut [ModelRead],
+) -> Result<()> {
+    if !records.is_empty() {
+        let ids = records
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        let freshness =
+            crate::mental_models::reflect_freshness_in(conn, s, bank, &ids, tags).await?;
+        for model in records {
+            model.is_stale = freshness.get(&model.id).map(|(_, stale)| *stale);
+        }
+    }
+    Ok(())
+}
+
 impl PgStore {
+    /// Fetch a requested model ID projection and optional staleness in a single read snapshot.
+    /// # Errors
+    /// Propagates filter, decoding and storage errors.
+    pub async fn read_model_details(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        tags: &TagFilter,
+        ids: &[&str],
+        detail: ModelReadDetail,
+        with_staleness: bool,
+    ) -> Result<Vec<ModelRead>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.acquire().await?;
+        if !with_staleness {
+            return Self::read_model_details_in(&mut conn, s, bank, tags, ids, detail, false).await;
+        }
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(db)?;
+        let records =
+            Self::read_model_details_in(&mut tx, s, bank, tags, ids, detail, with_staleness)
+                .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(records)
+    }
+
+    /// Fetch model details using the caller's read snapshot.
+    /// # Errors
+    /// Propagates filter, decoding and database errors.
+    pub async fn read_model_details_in(
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        tags: &TagFilter,
+        ids: &[&str],
+        detail: ModelReadDetail,
+        with_staleness: bool,
+    ) -> Result<Vec<ModelRead>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fields = model_read_fields(s, detail);
+        let mut sql = model_read_query(s, bank, tags, &fields, false, "")?;
+        sql.push(" AND m.id=ANY(").push_bind(ids).push(")");
+        fetch_model_reads(conn, s, bank, tags, &mut sql, with_staleness).await
+    }
+
+    /// List projected models and an exact matching count, with page exclusion
+    /// applied before pagination. Count, data and freshness share one snapshot.
+    /// # Errors
+    /// Propagates filter, decoding and storage errors.
+    #[allow(clippy::too_many_arguments)] // The read projection and paging policy are independent.
+    pub async fn list_model_details(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        tags: &TagFilter,
+        page: Page,
+        detail: ModelReadDetail,
+        with_staleness: bool,
+        exclude_pages: bool,
+    ) -> Result<(Vec<ModelRead>, i64)> {
+        let fields = model_read_fields(s, detail);
+        let table = s.qualify("mental_models");
+        let mut sql = model_read_query(
+            s,
+            bank,
+            tags,
+            "m.id,m.last_refreshed_at",
+            exclude_pages,
+            "WITH filtered AS NOT MATERIALIZED (",
+        )?;
+        sql.push(
+            "), page AS (SELECT * FROM filtered ORDER BY last_refreshed_at DESC,id DESC LIMIT ",
+        )
+        .push_bind(page.limit)
+        .push(" OFFSET ")
+        .push_bind(page.offset);
+        sql.push(format!(
+            ") SELECT c.total,p.id IS NOT NULL AS present,{fields}
+            FROM (SELECT count(*) AS total FROM filtered)c LEFT JOIN page p ON true
+            LEFT JOIN {table} m ON m.id=p.id AND m.bank_id="
+        ))
+        .push_bind(bank)
+        .push(" ORDER BY p.last_refreshed_at DESC,p.id DESC");
+        let mut conn = self.acquire().await?;
+        let records = if with_staleness {
+            let mut tx = conn
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .map_err(db)?;
+            let rows = sql.build().fetch_all(&mut *tx).await.map_err(db)?;
+            let mut records = crate::http_reads::decode_counted_page(&rows, decode_model_read)?;
+            fill_model_staleness(&mut tx, s, bank, tags, &mut records.items).await?;
+            tx.commit().await.map_err(db)?;
+            records
+        } else {
+            let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
+            crate::http_reads::decode_counted_page(&rows, decode_model_read)?
+        };
+        Ok((records.items, records.total))
+    }
     /// Fetch one mental model from a bank.
     ///
     /// # Errors
@@ -712,68 +1011,69 @@ impl PgStore {
         page: Page,
         include_grounding: bool,
     ) -> Result<Option<Paged<MentalModelHistory>>> {
+        let entries = self
+            .read_model_history(s, bank, id, tags, Some(page), include_grounding)
+            .await?;
+        Ok(entries.map(|entries| page.finish(entries)))
+    }
+
+    /// Read all versions of a visible model in one statement snapshot.
+    /// # Errors
+    /// Propagates invalid predicates, decoding and database errors.
+    pub async fn model_history_all(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        tags: &TagFilter,
+    ) -> Result<Option<Vec<MentalModelHistory>>> {
+        self.read_model_history(s, bank, id, tags, None, true).await
+    }
+
+    async fn read_model_history(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        tags: &TagFilter,
+        page: Option<Page>,
+        include_grounding: bool,
+    ) -> Result<Option<Vec<MentalModelHistory>>> {
         let projection = if include_grounding {
             "h.content"
         } else {
             "jsonb_build_object('previous_content',COALESCE(h.content->'previous_content',h.content->'content'))"
         };
         let mut sql = QueryBuilder::new(format!(
-            "SELECT h.content,h.changed_at FROM {} m LEFT JOIN LATERAL (SELECT {projection} AS content,h.changed_at,h.id FROM {} h WHERE h.bank_id=m.bank_id AND h.mental_model_id=m.id ORDER BY h.changed_at DESC,h.id DESC LIMIT ",
+            "SELECT h.content,h.changed_at FROM {} m LEFT JOIN LATERAL (SELECT {projection} AS content,h.changed_at,h.id FROM {} h WHERE h.bank_id=m.bank_id AND h.mental_model_id=m.id ORDER BY h.changed_at DESC,h.id DESC",
             s.qualify("mental_models"),
             s.qualify("mental_model_history")
         ));
-        sql.push_bind(page.limit + 1)
-            .push(" OFFSET ")
-            .push_bind(page.offset)
-            .push(") h ON true WHERE m.bank_id=")
+        if let Some(page) = page {
+            sql.push(" LIMIT ")
+                .push_bind(page.limit + 1)
+                .push(" OFFSET ")
+                .push_bind(page.offset);
+        }
+        sql.push(") h ON true WHERE m.bank_id=")
             .push_bind(bank)
             .push(" AND m.id=")
             .push_bind(id);
         tags.push_sql(&mut sql, "m.tags")?;
         sql.push(" ORDER BY h.changed_at DESC,h.id DESC");
         let mut conn = self.acquire().await?;
-        let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
-        if rows.is_empty() {
+        let mut rows = sql.build().fetch(&mut *conn);
+        let Some(row) = rows.try_next().await.map_err(db)? else {
             return Ok(None);
+        };
+        if optional_moment(&row, "changed_at")?.is_none() {
+            return Ok(Some(Vec::new()));
         }
-        if rows.len() == 1 && optional_moment(&rows[0], "changed_at")?.is_none() {
-            return Ok(Some(page.finish(Vec::new())));
+        let mut entries = vec![decode_model_history(&row)?];
+        while let Some(row) = rows.try_next().await.map_err(db)? {
+            entries.push(decode_model_history(&row)?);
         }
-        let entries = rows
-            .iter()
-            .map(|row| {
-                let content: serde_json::Value = json(row, "content")?;
-                Ok(MentalModelHistory {
-                    previous_content: content
-                        .get("previous_content")
-                        .or_else(|| content.get("content"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    previous_reflect_response: content
-                        .get("previous_reflect_response")
-                        .filter(|v| !v.is_null())
-                        .cloned(),
-                    changed_at: moment(row, "changed_at")?,
-                    kind: content
-                        .get("kind")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    outcome: content
-                        .get("outcome")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    failure_reason: content
-                        .get("failure_reason")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    error_message: content
-                        .get("error_message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Some(page.finish(entries)))
+        Ok(Some(entries))
     }
 
     /// Stream the eligible pages in requested order so the consumer can pack
@@ -1756,6 +2056,41 @@ impl PgStore {
         Self::page_tree_in(&mut conn, s, bank).await
     }
 
+    /// Read selected tree nodes and their model details in one repeatable-read snapshot (D-098).
+    /// # Errors
+    /// Propagates selection, filter, decoding and database errors.
+    pub async fn page_tree_details(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        scope: &TagFilter,
+        with_staleness: bool,
+        select: impl FnOnce(Vec<ScopedPageNode>) -> Result<Vec<ScopedPageNode>>,
+    ) -> Result<(Vec<ScopedPageNode>, Vec<ModelRead>)> {
+        let mut conn = self.acquire().await?;
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(db)?;
+        let tree = select(Self::page_tree_in(&mut tx, s, bank).await?)?;
+        let ids = tree
+            .iter()
+            .filter_map(|node| node.node.mental_model_id.as_deref())
+            .collect::<Vec<_>>();
+        let models = Self::read_model_details_in(
+            &mut tx,
+            s,
+            bank,
+            scope,
+            &ids,
+            ModelReadDetail::Config,
+            with_staleness,
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok((tree, models))
+    }
+
     /// Read the flat tree on the caller's connection for an atomic scoped mutation.
     ///
     /// # Errors
@@ -2011,27 +2346,53 @@ impl PgStore {
         include_bank_wide: bool,
     ) -> Result<Paged<Directive>> {
         let mut conn = self.acquire().await?;
-        let mut sql = QueryBuilder::new(format!(
-            "SELECT d.* FROM {} d WHERE d.bank_id=",
-            s.qualify("directives")
-        ));
-        sql.push_bind(bank);
-        if active_only {
-            sql.push(" AND is_active");
-        }
-        if include_bank_wide {
-            sql.push(" AND ((d.tags IS NULL OR d.tags='{}') OR (TRUE");
-            tags.push_sql(&mut sql, "d.tags")?;
-            sql.push("))");
-        } else {
-            tags.push_sql(&mut sql, "d.tags")?;
-        }
+        let mut sql =
+            directive_list_query(s, bank, active_only, tags, include_bank_wide, "d.*", "")?;
         sql.push(" ORDER BY d.priority DESC,d.id LIMIT ")
             .push_bind(page.limit + 1)
             .push(" OFFSET ")
             .push_bind(page.offset);
         let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
         Ok(page.finish(rows.iter().map(decode_directive).collect::<Result<_>>()?))
+    }
+
+    /// List directives together with the exact matching count, in one snapshot.
+    /// # Errors
+    /// Propagates invalid predicates and database or decoding failures.
+    pub async fn list_directive_details(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        active_only: bool,
+        tags: &TagFilter,
+        page: Page,
+    ) -> Result<(Vec<Directive>, i64)> {
+        let table = s.qualify("directives");
+        let mut sql = directive_list_query(
+            s,
+            bank,
+            active_only,
+            tags,
+            true,
+            "d.id,d.priority,d.created_at",
+            "WITH filtered AS NOT MATERIALIZED (",
+        )?;
+        sql.push("), page AS (SELECT * FROM filtered ORDER BY priority DESC,created_at DESC,id DESC LIMIT ")
+            .push_bind(page.limit).push(" OFFSET ").push_bind(page.offset);
+        sql.push(format!(
+            ") SELECT c.total,p.id IS NOT NULL AS present,d.*
+            FROM (SELECT count(*) AS total FROM filtered)c LEFT JOIN page p ON true
+            LEFT JOIN {table} d ON d.id=p.id AND d.bank_id="
+        ))
+        .push_bind(bank)
+        .push(" ORDER BY p.priority DESC,p.created_at DESC,p.id DESC");
+        let rows = sql
+            .build()
+            .fetch_all(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
+        let result = crate::http_reads::decode_counted_page(&rows, decode_directive)?;
+        Ok((result.items, result.total))
     }
 
     /// Fetch every active directive applicable to a reflect. Untagged

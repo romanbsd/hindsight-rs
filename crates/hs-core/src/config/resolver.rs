@@ -128,6 +128,32 @@ struct BankPatch {
     values: BankValues,
 }
 
+/// Validated profile configuration update, applied to the bank row under its transaction lock.
+pub struct PreparedBankProfile {
+    parent: Arc<HindsightConfig>,
+    patch: Option<BankPatch>,
+}
+
+impl PreparedBankProfile {
+    /// Resolve the returned profile from the committed row and the proposed overrides.
+    /// # Errors
+    /// Rejects invalid combined configuration values.
+    pub fn apply(self, bank: &Bank) -> Result<(BankProfile, Option<JsonObject>)> {
+        let mut stored = normalize(bank.config.clone());
+        let (effective, changed) = if let Some(patch) = self.patch {
+            let effective = project(self.parent, &stored, &patch.stored, patch.values, None)?;
+            stored.extend(patch.stored);
+            (effective, Some(stored))
+        } else {
+            let mut effective = self.parent;
+            overlay(active_overrides(stored, None), &mut effective);
+            validation::chunking(&effective)?;
+            (effective, None)
+        };
+        Ok((BankProfile::from_config(bank, &effective), changed))
+    }
+}
+
 /// Resolve global, tenant, and bank configuration in increasing priority.
 pub struct ConfigResolver {
     global: Arc<HindsightConfig>,
@@ -247,6 +273,58 @@ impl ConfigResolver {
         Ok(patch.stored)
     }
 
+    /// Validate writable keys and resolve tenant defaults before acquiring the bank lock.
+    /// The final configuration is validated against the locked row by `PreparedBankProfile::apply`.
+    /// # Errors
+    /// Propagates permission, validation and cancellation errors.
+    pub async fn prepare_bank_profile(
+        &self,
+        bank: &str,
+        updates: JsonObject,
+        ctx: &RequestContext,
+    ) -> Result<PreparedBankProfile> {
+        ctx.check_cancelled()?;
+        let patch = if updates.is_empty() {
+            None
+        } else {
+            let allowed = self.allowed_fields(bank, ctx).await?;
+            Some(validated_patch(updates, allowed.as_deref())?)
+        };
+        let parent = self.parent(ctx).await;
+        ctx.check_cancelled()?;
+        Ok(PreparedBankProfile { parent, patch })
+    }
+
+    /// Discard a bank's detached cache cell after a committed profile change.
+    pub async fn invalidate_bank(&self, bank: &str, ctx: &RequestContext) {
+        if let Some(cache) = &self.cache {
+            cache.invalidate(&cache_key(bank, ctx)).await;
+        }
+    }
+
+    /// Resolve profiles from rows already read by a bank listing, sharing tenant defaults.
+    /// # Errors
+    /// Propagates invalid configuration and cancellation errors.
+    pub async fn profiles_from_rows<'a>(
+        &self,
+        banks: impl IntoIterator<Item = &'a Bank>,
+        ctx: &RequestContext,
+    ) -> Result<Vec<BankProfile>> {
+        ctx.check_cancelled()?;
+        let parent = self.parent(ctx).await;
+        banks
+            .into_iter()
+            .map(|bank| {
+                ctx.check_cancelled()?;
+                let prepared = PreparedBankProfile {
+                    parent: parent.clone(),
+                    patch: None,
+                };
+                prepared.apply(bank).map(|(profile, _)| profile)
+            })
+            .collect()
+    }
+
     /// Validate and atomically apply a patch, provisioning the bank if needed.
     ///
     /// # Errors
@@ -260,6 +338,20 @@ impl ConfigResolver {
         ctx: &RequestContext,
     ) -> Result<BankConfigView> {
         self.check_writes()?;
+        self.update_profile_config(bank, updates, ctx, true).await
+    }
+
+    /// Persist profile fields validated by the bank profile endpoint.
+    /// `create_if_missing` is false for PATCH so a concurrent delete wins.
+    /// # Errors
+    /// Propagates validation and storage errors, and reports a missing bank.
+    pub async fn update_profile_config(
+        &self,
+        bank: &str,
+        updates: JsonObject,
+        ctx: &RequestContext,
+        create_if_missing: bool,
+    ) -> Result<BankConfigView> {
         ctx.check_cancelled()?;
         let allowed = self.allowed_fields(bank, ctx).await?;
         let patch = validated_patch(updates, allowed.as_deref())?;
@@ -272,7 +364,7 @@ impl ConfigResolver {
             .mutate(
                 bank,
                 ctx,
-                true,
+                create_if_missing,
                 Box::new(|current| {
                     // Read and validate the projected settings while the store holds
                     // the row lock, including constraints spanning multiple fields.
@@ -291,11 +383,15 @@ impl ConfigResolver {
                 }),
             )
             .await?;
-        if let Some(cache) = &self.cache {
-            cache.invalidate(&cache_key(bank, ctx)).await;
-        }
+        self.invalidate_bank(bank, ctx).await;
         let (effective, mut overrides) = projection.ok_or_else(|| {
-            anyhow::anyhow!("bank config store reported success without applying the mutation")
+            if create_if_missing {
+                Error::Other(anyhow::anyhow!(
+                    "bank config store reported success without applying the mutation"
+                ))
+            } else {
+                Error::NotFound(format!("Bank '{bank}' not found"))
+            }
         })?;
         overrides.extend(patch_response);
         view(&effective, overrides, allowed.as_deref())
@@ -333,9 +429,7 @@ impl ConfigResolver {
                 }),
             )
             .await?;
-        if let Some(cache) = &self.cache {
-            cache.invalidate(&cache_key(bank, ctx)).await;
-        }
+        self.invalidate_bank(bank, ctx).await;
         Ok(())
     }
 

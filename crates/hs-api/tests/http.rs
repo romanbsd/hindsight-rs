@@ -1,0 +1,152 @@
+//! Cross-cutting HTTP compatibility against PostgreSQL 18.
+mod common;
+
+use axum::http::{Method, StatusCode};
+use serde_json::json;
+
+use common::validate_schema;
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn health_headers_and_metrics_share_the_server_router() {
+    let f = common::fixture().await;
+    let (status, body, headers) = f.request(Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "healthy");
+    assert_eq!(body["database"], "connected");
+    assert!(headers.contains_key("x-request-id"));
+    let (status, body, _) = f.request(Method::GET, "/health/live", None).await;
+    assert_eq!(status, StatusCode::OK);
+    validate_schema("LivenessResponse", &body);
+    let (status, body, _) = f.request(Method::GET, "/v1/version", None).await;
+    assert_eq!(status, StatusCode::OK);
+    validate_schema("VersionResponse", &body);
+    let (status, body, _) = f.request(Method::GET, "/metrics", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = body.as_str().unwrap();
+    assert!(metrics.contains("hindsight_http_requests_total"));
+    assert!(metrics.contains("hindsight_http_duration_seconds_bucket"));
+    assert!(metrics.contains("hindsight_http_requests_in_progress"));
+    assert!(metrics.contains("endpoint=\"/health\""));
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn input_errors_and_ignored_parameters_match_fastapi_shape() {
+    let f = common::fixture().await;
+    let path = "/v1/default/banks/transport-test";
+    let (status, body, headers) = f
+        .request(
+            Method::PUT,
+            &format!("{path}?extra_query=ignored"),
+            Some(json!({"name":"Test","extra_body":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    validate_schema("BankProfileResponse", &body);
+    let ignored = headers["x-ignored-params"].to_str().unwrap();
+    assert_eq!(ignored, "extra_body,extra_query");
+    let (status, body, _) = f
+        .request(Method::GET, "/v1/default/banks?limit=invalid", None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["detail"][0]["loc"], json!(["query", "limit"]));
+    let (status, body, _) = f
+        .request(
+            Method::POST,
+            &format!("{path}/memories/recall"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["detail"][0]["loc"], json!(["body", "query"]));
+    let (status, body, _) = f.request(Method::GET, "/nonexistent", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"detail":"Not Found"}));
+    let (status, body, _) = f
+        .request(Method::GET, &format!("{path}/profile"), None)
+        .await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn dry_run_chunks_preview_persists_nothing() {
+    let f = common::fixture().await;
+    let bank = "/v1/default/banks/preview-only";
+    let (status,body,_)=f.request(Method::POST,&format!("{bank}/memories/dry-run-extract"),Some(json!({"content":"Preview this material","retain_extraction_mode":"chunks","retain_chunk_size":10}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    validate_schema("DryRunExtractionResult", &body);
+    assert!(body["chunks"].as_array().unwrap().len() > 1);
+    assert_eq!(body["usage"]["total_tokens"], 0);
+    assert!(
+        f.store
+            .get_bank(&hs_store::Schema::new(&f.schema).unwrap(), "preview-only")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 + pgvector"]
+async fn gzip_cors_and_body_limit_are_enforced() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let f = common::fixture_with(|config| {
+        config.gzip_min_size = 0;
+        config.http_max_body_size = 64;
+        config.http_cors_origins = vec!["https://ui.example.test".into()];
+    })
+    .await;
+    let res = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/version")
+                .header("accept-encoding", "gzip")
+                .header("origin", "https://ui.example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(
+        res.headers()["access-control-allow-origin"],
+        "https://ui.example.test"
+    );
+    let res = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/v1/default/banks")
+                .header("origin", "https://ui.example.test")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.headers()["access-control-allow-origin"],
+        "https://ui.example.test"
+    );
+    let (status, body, _) = f
+        .request(
+            Method::POST,
+            "/v1/default/banks/limited/memories",
+            Some(json!({"items":[{"content":"x".repeat(80)}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(body["detail"].is_string());
+    f.cleanup().await;
+}

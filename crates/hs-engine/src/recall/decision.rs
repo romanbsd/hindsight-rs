@@ -10,6 +10,7 @@ use hs_models::{
 };
 use hs_store::Schema;
 use jiff::tz::TimeZone;
+use std::sync::Arc;
 use std::{cell::OnceCell, collections::HashMap, fmt::Write};
 
 use super::{
@@ -81,12 +82,22 @@ impl MemoryEngine {
         Ok(output.provider().to_owned())
     }
 
-    async fn cross_encoder(&self, items: &[Ranked], params: &Parameters) -> Result<RerankResult> {
-        let model = self
-            .recall_models
+    /// Initialize the configured reranker during startup if requested.
+    /// # Errors
+    /// Returns model initialization errors.
+    pub async fn warm_reranker(&self) -> Result<()> {
+        self.reranker().await.map(|_| ())
+    }
+
+    async fn reranker(&self) -> Result<&Arc<dyn rerank::Reranker>> {
+        self.recall_models
             .reranker
             .get_or_try_init(|| rerank::from_config(&self.config))
-            .await?;
+            .await
+    }
+
+    async fn cross_encoder(&self, items: &[Ranked], params: &Parameters) -> Result<RerankResult> {
+        let model = self.reranker().await?;
         if model.is_passthrough() {
             return model.rerank(&params.query, &[]).await;
         }

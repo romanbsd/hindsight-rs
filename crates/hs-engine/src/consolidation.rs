@@ -7,6 +7,7 @@ mod llm;
 mod normalize;
 mod prompt;
 mod scope;
+mod tree;
 
 use crate::{
     MemoryEngine,
@@ -53,6 +54,13 @@ impl BatchIndex {
 
 pub use hs_store::ConsolidationTask;
 
+/// Render the real consolidation template with fixed placeholders, without a model call.
+/// # Errors
+/// Propagates invalid bundled prompt templates.
+pub fn render_prompt_preview(config: &HindsightConfig) -> Result<(String, String)> {
+    prompt::preview(config)
+}
+
 /// A bounded consolidation round. Follow-up rounds use the persisted task payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolidationOutcome {
@@ -98,6 +106,21 @@ impl MemoryEngine {
         task: ConsolidationTask,
         ctx: &RequestContext,
     ) -> Result<OperationId> {
+        self.submit_consolidation_result(bank, task, ctx)
+            .await
+            .map(|result| result.0)
+    }
+
+    /// Submit consolidation and report whether an existing pending task was merged.
+    ///
+    /// # Errors
+    /// Propagates cancellation and storage errors.
+    pub async fn submit_consolidation_result(
+        &self,
+        bank: &str,
+        task: ConsolidationTask,
+        ctx: &RequestContext,
+    ) -> Result<(OperationId, bool)> {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
         let schema = self.schema(&ctx)?;
@@ -109,9 +132,80 @@ impl MemoryEngine {
         self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 PgStore::require_consolidation_job(tx, &schema, bank, identity, None).await?;
-                PgStore::enqueue_consolidation_in(tx, &schema, bank, &task).await
+                PgStore::enqueue_consolidation_result_in(tx, &schema, bank, &task).await
             })
             .await
+    }
+
+    /// Preview draft strategy rules against at most 10,000 existing observation scopes.
+    ///
+    /// # Errors
+    /// Propagates cancellation and storage errors.
+    pub async fn preview_consolidation_strategies(
+        &self,
+        bank: &str,
+        raw: &[serde_json::Value],
+        sample_limit: usize,
+        ctx: &RequestContext,
+    ) -> Result<serde_json::Value> {
+        ctx.check_cancelled()?;
+        let (total, scopes) = self
+            .store
+            .observation_scope_counts(&self.schema(ctx)?, bank, 10_000, 0)
+            .await?;
+        let complete = usize::try_from(total).is_ok_and(|total| total <= scopes.len());
+        let raw = raw.to_vec();
+        let cancel = ctx.cancel.clone();
+        hs_core::cpu::bounded_cpu(&self.cpu_slots, move || {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(scope::strategy_preview(
+                &raw,
+                &scopes,
+                sample_limit,
+                complete,
+            ))
+        })
+        .await?
+    }
+
+    /// Build a deterministic tag-scoped observation tree in bounded CPU workers.
+    ///
+    /// # Errors
+    /// Propagates cancellation, configuration, storage and worker errors.
+    pub async fn observation_tree(
+        &self,
+        bank: &str,
+        filter: &hs_store::tags::TagFilter,
+        ctx: &RequestContext,
+    ) -> Result<Vec<u8>> {
+        let config = self.resolver.resolve(bank, ctx).await?;
+        let zone =
+            jiff::tz::TimeZone::get(&config.default_timezone).map_err(anyhow::Error::from)?;
+        let permit = self
+            .cpu_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Cancelled)?;
+        ctx.check_cancelled()?;
+        let rows = self
+            .store
+            .observation_tree_rows(&self.schema(ctx)?, bank, filter)
+            .await?;
+        let bank = bank.to_owned();
+        let timezone = config.default_timezone.clone();
+        let cancel = ctx.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let tree = tree::build(rows, &bank, &zone, &timezone, &cancel)?;
+            serde_json::to_vec(&tree)
+                .map_err(anyhow::Error::from)
+                .map_err(Error::from)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 
     /// Reconcile banks left with pending facts after a worker failure.

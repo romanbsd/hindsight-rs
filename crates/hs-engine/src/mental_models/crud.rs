@@ -940,6 +940,27 @@ impl MemoryEngine {
         filter_page_tree(tree, scope, filter)
     }
 
+    /// Select tree nodes and their backing model metadata from one snapshot.
+    /// # Errors
+    /// Propagates invalid scope, cancellation and database errors.
+    pub async fn page_tree_details(
+        &self,
+        bank: &str,
+        scope: &TagFilter,
+        filter: Option<&TagFilter>,
+        with_staleness: bool,
+        ctx: &RequestContext,
+    ) -> Result<(Vec<ScopedPageNode>, Vec<hs_store::ModelRead>)> {
+        let ctx = self.context(ctx);
+        ctx.check_cancelled()?;
+        validate_scope(scope)?;
+        self.store
+            .page_tree_details(&self.schema(&ctx)?, bank, scope, with_staleness, |tree| {
+                filter_page_tree(tree, scope, filter)
+            })
+            .await
+    }
+
     /// Create a folder in a visible parent (or at the root).
     ///
     /// # Errors

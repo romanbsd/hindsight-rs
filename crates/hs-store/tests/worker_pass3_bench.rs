@@ -336,6 +336,7 @@ fn decode_prior(row: &sqlx::postgres::PgRow, expose: bool) -> OperationView {
         operation_type,
         status: serde_json::from_value(json!(row.get::<String, _>("status"))).unwrap(),
         created_at: time("created_at"),
+        updated_at: time("updated_at"),
         started_at: optional("claimed_at"),
         completed_at: optional("completed_at"),
         error_message: row.get("error_message"),
@@ -353,7 +354,7 @@ async fn bench_list(store: &PgStore, s: &Schema<'_>) {
         .await
         .unwrap();
     let sql = format!(
-        "SELECT operation_id,operation_type,status,created_at,claimed_at,completed_at,error_message,retry_count,next_retry_at,result_metadata FROM {table} WHERE bank_id=$1 AND ($2::text IS NULL OR status=$2) AND ($3::text IS NULL OR operation_type=$3) ORDER BY created_at DESC,operation_id DESC LIMIT $4 OFFSET $5"
+        "SELECT operation_id,operation_type,status,created_at,updated_at,claimed_at,completed_at,error_message,retry_count,next_retry_at,result_metadata FROM {table} WHERE bank_id=$1 AND ($2::text IS NULL OR status=$2) AND ($3::text IS NULL OR operation_type=$3) ORDER BY created_at DESC,operation_id DESC LIMIT $4 OFFSET $5"
     );
     for status in [None, Some(OperationStatus::Failed)] {
         for kind in [None, Some("webhook_delivery")] {

@@ -7,11 +7,8 @@ use axum::{
     routing::get,
 };
 use hs_core::{Error, Result, config::HindsightConfig};
-use hs_engine::{
-    MemoryEngine,
-    worker::{Worker, WorkerStatus},
-};
-use hs_store::{PgStore, Schema};
+use hs_engine::worker::{Worker, WorkerStatus};
+use hs_store::PgStore;
 use serde_json::json;
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -69,21 +66,10 @@ async fn main() -> ExitCode {
 }
 async fn run() -> Result<()> {
     let config = Arc::new(HindsightConfig::from_env()?);
-    let startup = Duration::try_from_secs_f64(config.model_init_timeout)
-        .map_err(|_| Error::BadRequest("Invalid model initialization timeout".into()))?;
-    let embedder = tokio::time::timeout(startup, hs_models::embed::from_config(&config))
-        .await
-        .map_err(|_| Error::Upstream("Embedding model initialization timed out".into()))??;
-    let store = Arc::new(
-        PgStore::start(
-            &config,
-            &Schema::new(&config.database_schema)?,
-            embedder.dimension(),
-        )
-        .await?,
-    );
-    let engine = Arc::new(MemoryEngine::new(store.clone(), config.clone(), embedder)?);
-    let worker = Worker::new(engine)?;
+    hindsight::initialize_logging(&config)?;
+    let runtime = hindsight::initialize_engine(config.clone()).await?;
+    let worker = Worker::new(runtime.engine)?;
+    let store = runtime.store;
     let port = u16::try_from(config.worker_http_port)
         .map_err(|_| Error::BadRequest("Invalid worker HTTP port".into()))?;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
@@ -101,7 +87,7 @@ async fn run() -> Result<()> {
         .route("/metrics", get(metrics))
         .with_state(state);
     let shutdown = CancellationToken::new();
-    let signal = tokio::spawn(wait_signal(shutdown.clone()));
+    let signal = tokio::spawn(hindsight::wait_signal(shutdown.clone()));
     let server_shutdown = shutdown.clone();
     let mut server = tokio::spawn(async move {
         axum::serve(listener, router)
@@ -121,17 +107,4 @@ async fn run() -> Result<()> {
     }
     store.pool().close().await;
     result
-}
-async fn wait_signal(shutdown: CancellationToken) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{},()=shutdown.cancelled()=>return}
-            shutdown.cancel();
-            return;
-        }
-    }
-    tokio::select! {_=tokio::signal::ctrl_c()=>{},()=shutdown.cancelled()=>return}
-    shutdown.cancel();
 }

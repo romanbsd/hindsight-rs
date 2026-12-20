@@ -289,6 +289,29 @@ impl MemoryEngine {
         Ok(items)
     }
 
+    /// Resolve a browse endpoint's compound tag filter using the same bank vocabulary as recall.
+    /// # Errors
+    /// Invalid, oversized, or unresolvable filters and database errors.
+    pub async fn resolve_browse_tags(
+        &self,
+        bank: &str,
+        tags: TagFilter,
+        ctx: &RequestContext,
+    ) -> Result<TagFilter> {
+        let schema = self.schema(ctx)?;
+        Ok(self
+            .resolve_recall_filter(
+                &schema,
+                bank,
+                RecallFilter {
+                    tags,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .tags)
+    }
+
     pub(crate) async fn resolve_recall_filter(
         &self,
         schema: &Schema<'_>,

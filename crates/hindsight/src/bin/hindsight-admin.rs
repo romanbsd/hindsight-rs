@@ -9,6 +9,7 @@ use hs_store::Schema;
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [command] if command == "openapi" => dump_openapi(),
         [command] if command == "config-docs" => generate(false),
         [command, flag] if command == "config-docs" && flag == "--check" => generate(true),
         [command] if command == "run-db-migration" => migrate("public").await,
@@ -20,7 +21,7 @@ async fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: hindsight-admin config-docs [--check] | run-db-migration [--schema NAME]"
+                "Usage: hindsight-admin openapi | config-docs [--check] | run-db-migration [--schema NAME]"
             );
             return ExitCode::FAILURE;
         }
@@ -59,5 +60,11 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
             fs::write(path, content)?;
         }
     }
+    Ok(())
+}
+
+fn dump_openapi() -> Result<(), Box<dyn std::error::Error>> {
+    serde_json::to_writer_pretty(io::stdout().lock(), hs_api::openapi())?;
+    println!();
     Ok(())
 }

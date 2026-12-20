@@ -152,6 +152,10 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   (including legacy null-key consolidation operations) and restricts the worker-ID index
   to processing operations (D-090). Operation rows and their historical ownership fields are
   preserved. Doc 10 records claim, recovery and write-cost measurements.
+  Migration 0005 adds a bank-scoped document ordering index and a partial webhook-delivery
+  history index on the existing task payload webhook ID (D-098). Migration 0006 adds
+  bank-scoped default memory and entity ordering indexes. Doc 11 records
+  the read savings, write overhead and index sizes.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
   where appropriate. The baseline deliberately fails on conflicts with an unrecognized

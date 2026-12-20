@@ -145,6 +145,17 @@ config_fields! {
         reranker_typesafe_prune_candidates: bool = false, "RERANKER_TYPESAFE_PRUNE_CANDIDATES", "Deprecated. Ask a second question that cuts the ranked list where relevance ends, returning only the relevant candidates.";
         host: Option<String> = None, "HOST", "Network address on which the API listens.";
         port: u16 = 8888, "PORT", "Server port.";
+        http_max_body_size: i64 = 67_108_864, "HTTP_MAX_BODY_SIZE", "Maximum JSON request body bytes.";
+        http_request_timeout_seconds: Option<f64> = None, "HTTP_REQUEST_TIMEOUT_SECONDS", "Optional global HTTP request timeout in seconds.";
+        http_cors_origins: Vec<String> = Vec::new(), "HTTP_CORS_ORIGINS", "Allowed browser origins; empty disables CORS; '*' allows any origin.";
+        gzip_min_size: i64 = 1024, "GZIP_MIN_SIZE", "Minimum response bytes for gzip compression; negative disables it.";
+        admission_retain_max_in_flight: i64 = 0, "ADMISSION_RETAIN_MAX_IN_FLIGHT", "Concurrent retain HTTP requests; zero derives from core count and negative disables admission.";
+        admission_retain_max_wait_ms: f64 = 2000.0, "ADMISSION_RETAIN_MAX_WAIT_MS", "Maximum retain admission wait in milliseconds.";
+        admission_recall_max_in_flight: i64 = 0, "ADMISSION_RECALL_MAX_IN_FLIGHT", "Concurrent recall HTTP requests; zero derives from core count and negative disables admission.";
+        admission_recall_max_wait_ms: f64 = 30000.0, "ADMISSION_RECALL_MAX_WAIT_MS", "Maximum recall admission wait in milliseconds.";
+        admission_reflect_max_in_flight: i64 = 0, "ADMISSION_REFLECT_MAX_IN_FLIGHT", "Concurrent reflect HTTP requests; zero derives from core count and negative disables admission.";
+        admission_reflect_max_wait_ms: f64 = 5000.0, "ADMISSION_REFLECT_MAX_WAIT_MS", "Maximum reflect admission wait in milliseconds.";
+
         base_path: String = String::new(), "BASE_PATH", "Base path for API when behind reverse proxy (e.g., `/hindsight`).";
         log_level: String = "info".into(), "LOG_LEVEL", "Log level: `debug`, `info`, `warning`, `error`.";
         workers: i64 = 1, "WORKERS", "Number of uvicorn worker processes.";
@@ -155,6 +166,8 @@ config_fields! {
         mcp_enabled: bool = true, "MCP_ENABLED", "Enable MCP server at `/mcp/{bank_id}/`.";
         mcp_stateless: bool = false, "MCP_STATELESS", "Use stateless HTTP transport (POST-only).";
         mcp_instructions: Option<String> = None, "MCP_INSTRUCTIONS", "Additional instructions appended to retain/recall tool descriptions.";
+        enable_bank_llm_health: bool = false, "ENABLE_BANK_LLM_HEALTH", "Allow status-only per-bank LLM connectivity probes.";
+        enable_dry_run_extract: bool = true, "ENABLE_DRY_RUN_EXTRACT", "Enable read-only HTTP fact extraction previews.";
         enable_bank_config_api: bool = true, "ENABLE_BANK_CONFIG_API", "Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`).";
         tokenizer_encoding: Encoding = Encoding::O200kBase, "TOKENIZER_ENCODING", "Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed.";
         graph_retriever: String = "link_expansion".into(), "GRAPH_RETRIEVER", "Graph retrieval algorithm.";
@@ -197,6 +210,7 @@ config_fields! {
         entity_trgm_similarity_threshold: f64 = 0.3, "ENTITY_TRGM_SIMILARITY_THRESHOLD", "Postgres `pg_trgm.similarity_threshold` applied to every pool connection, governing how close a name must be for entity resolution's `%` trigram match to treat it as a candidate.";
         entity_intrabatch_merge_similarity: f64 = 0.5, "ENTITY_INTRABATCH_MERGE_SIMILARITY", "Trigram similarity (pg_trgm-equivalent, computed in-memory) at/above which two brand-new names created by the same retain are merged into a single entity (in-batch dedup of surface-form variants — e.g. the same name with different emoji/case/suffix).";
         entity_merge_min_similarity: f64 = 0.3, "ENTITY_MERGE_MIN_SIMILARITY", "Minimum trigram similarity a name must have with an existing entity before that entity can be reused for it, whatever the other resolution signals say.";
+        lazy_reranker: bool = false, "LAZY_RERANKER", "Defer reranker initialization until the first recall.";
         model_init_timeout: f64 = 300.0, "MODEL_INIT_TIMEOUT", "Wall-clock cap (seconds) on startup model/connection initialization.";
         worker_enabled: bool = true, "WORKER_ENABLED", "Enable the internal worker in the API process.";
         worker_id: Option<String> = None, "WORKER_ID", "Unique worker identifier.";

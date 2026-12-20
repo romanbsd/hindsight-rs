@@ -15,8 +15,7 @@ webhook secrets, or LLM payloads above debug.
 
 ## 2. Metrics
 
-Exposed at `GET /metrics` in Prometheus text format. Crate: `prometheus-client`
-(Prometheus' official Rust client); `opentelemetry-prometheus` is discontinued.
+Exposed at `GET /metrics` in Prometheus text format. The HTTP slice uses `metrics` with `metrics-exporter-prometheus` and a per-server recorder (D-094); remaining metrics land here.
 Keep Python's instrument names; Prometheus naming converts dots to underscores and adds
 unit suffixes the same way the OTel Prometheus exporter did (`hindsight.http.duration` →
 `hindsight_http_duration_seconds`) — verify against a scrape of the Python server and pin

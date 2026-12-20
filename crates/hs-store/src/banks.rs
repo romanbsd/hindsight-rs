@@ -1,9 +1,12 @@
+mod statistics;
+pub use statistics::MemoryBucket;
+
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use hs_core::{
     Error, RequestContext, Result,
-    config::{BankConfigMutation, BankConfigStore},
+    config::{BankConfigMutation, BankConfigStore, BankProfile, PreparedBankProfile},
     types::{Bank, Disposition, FactType, JsonObject},
 };
 use sqlx::{PgConnection, Row, postgres::PgRow, types::Json};
@@ -44,6 +47,49 @@ pub struct BankStats {
     pub facts_by_type: BTreeMap<String, i64>,
     pub links_by_type: BTreeMap<String, i64>,
     pub pending_operations: i64,
+    pub operations_by_status: BTreeMap<String, i64>,
+    pub total_documents: i64,
+    pub pending_consolidation: i64,
+    pub failed_consolidation: i64,
+    pub paused_mental_models: i64,
+    pub last_consolidated_at: Option<jiff::Timestamp>,
+    pub last_memory_write_at: Option<jiff::Timestamp>,
+}
+
+/// Bank profile plus the list endpoint's live metadata.
+pub struct BankListRow {
+    pub bank: Bank,
+    pub fact_count: i64,
+    pub last_document_at: Option<jiff::Timestamp>,
+    pub last_write_at: Option<jiff::Timestamp>,
+    pub display_alias: Option<String>,
+    pub matched_aliases: Vec<String>,
+}
+/// One alias has a unique name and optional primary display status.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BankAliasEntry {
+    pub alias: String,
+    pub primary: bool,
+}
+
+/// Validate a new bank ID or alias using the URL-segment rules of the HTTP API.
+/// # Errors
+/// Rejects empty, overly long, reserved, and path-breaking names.
+pub fn validate_new_bank_id(bank: &str) -> Result<()> {
+    let problem = if bank.is_empty() {
+        Some("Bank id must not be empty")
+    } else if bank.len() > 192 {
+        Some("Bank id is too long: at most 192 bytes of UTF-8 are allowed")
+    } else if bank.chars().any(char::is_control) {
+        Some("Bank id must not contain control characters")
+    } else if bank.contains('/') {
+        Some("Bank id must not contain '/': it would split the URL path")
+    } else if bank.starts_with('_') {
+        Some("Bank id must not start with '_': that prefix is reserved")
+    } else {
+        None
+    };
+    problem.map_or(Ok(()), |reason| Err(Error::BadRequest(reason.to_owned())))
 }
 
 pub(crate) async fn bank_identity_in(
@@ -139,13 +185,28 @@ impl PgStore {
         bank: &str,
         defaults: &BankDefaults,
     ) -> Result<(Bank, bool)> {
+        // Existing rows may predate the ID rules. PostgreSQL cannot store a NUL,
+        // so reject that case before looking for an existing row.
+        if bank.contains('\0') {
+            validate_new_bank_id(bank)?;
+        }
+        if let Some(existing) = get_bank_in(conn, s, bank).await? {
+            return Ok((existing, false));
+        }
+        validate_new_bank_id(bank)?;
+        // D-096: both tables share one ID namespace. Take this lock in a separate
+        // statement so the insertion's snapshot includes a competing committed claim.
+        lock_bank_name(conn, s, bank).await?;
         let banks = s.qualify("banks");
+        let aliases = s.qualify("bank_aliases");
         let row = sqlx::query(&format!(
-            "INSERT INTO {banks} (bank_id, name, disposition, mission) VALUES ($1, $2, $3, $4)
+            "INSERT INTO {banks} (bank_id, name, disposition, mission)
+             SELECT $1, $2, $3, $4
+             WHERE NOT EXISTS (SELECT 1 FROM {aliases} WHERE alias = $1)
              ON CONFLICT (bank_id) DO NOTHING RETURNING *",
         ))
         .bind(bank)
-        .bind(&defaults.name)
+        .bind(defaults.name.as_deref().unwrap_or(bank))
         .bind(Json(defaults.disposition))
         .bind(&defaults.mission)
         .fetch_optional(&mut *conn)
@@ -160,7 +221,9 @@ impl PgStore {
             }
             return Ok((created, true));
         }
-        let existing = get_bank_in(conn, s, bank).await?.ok_or_else(bank_missing)?;
+        let existing = get_bank_in(conn, s, bank)
+            .await?
+            .ok_or_else(|| Error::Conflict(format!("'{bank}' is an alias of another bank")))?;
         Ok((existing, false))
     }
 
@@ -190,6 +253,60 @@ impl PgStore {
         .await
         .map_err(db)?;
         Ok(page.finish(rows.iter().map(decode_bank).collect::<Result<_>>()?))
+    }
+
+    /// Atomically provision or update a bank's profile and validated configuration (D-096).
+    /// # Errors
+    /// Returns validation, missing-bank, cancellation or database errors.
+    pub async fn write_bank_profile(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        create: bool,
+        name: Option<String>,
+        prepared: PreparedBankProfile,
+        ctx: &RequestContext,
+    ) -> Result<BankProfile> {
+        if name.as_deref().is_some_and(|name| name.contains('\0')) {
+            return Err(Error::BadRequest(
+                "Bank name must not contain NUL bytes".into(),
+            ));
+        }
+        let mut tx = self.begin_bank_commit(s, bank).await?;
+        ctx.check_cancelled()?;
+        let banks = s.qualify("banks");
+        let row = sqlx::query(&format!(
+            "SELECT * FROM {banks} WHERE bank_id=$1 FOR UPDATE"
+        ))
+        .bind(bank)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut bank_row = match row.as_ref() {
+            Some(row) => decode_bank(row)?,
+            None if create => {
+                self.ensure_bank_in(&mut tx, s, bank, &BankDefaults::default())
+                    .await?
+                    .0
+            }
+            None => return Err(Error::NotFound(format!("Bank '{bank}' not found"))),
+        };
+        if bank_row.kind != "memory" {
+            return Err(Error::BadRequest("Expected a memory bank".into()));
+        }
+        if let Some(name) = &name {
+            bank_row.name = Some(name.clone());
+        }
+        let (profile, config) = prepared.apply(&bank_row)?;
+        if name.is_some() || config.is_some() {
+            sqlx::query(&format!("UPDATE {banks} SET name=coalesce($2,name),
+                config=coalesce($3,config),updated_at=CASE WHEN $2::text IS NOT NULL THEN clock_timestamp() ELSE updated_at END
+                WHERE bank_id=$1"))
+                .bind(bank).bind(name).bind(config.map(Json)).execute(&mut *tx).await.map_err(db)?;
+        }
+        ctx.check_cancelled()?;
+        tx.commit().await.map_err(db)?;
+        Ok(profile)
     }
 
     /// Update bank metadata in a serialized bank transaction.
@@ -229,6 +346,13 @@ impl PgStore {
     ///
     /// Propagates database errors.
     pub async fn delete_bank(&self, s: &Schema<'_>, bank: &str) -> Result<()> {
+        self.delete_bank_counted(s, bank).await.map(|_| ())
+    }
+
+    /// Delete the bank and return the number of live memories, entities and documents removed.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn delete_bank_counted(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
         self.with_bank_commit(s, bank, async |tx| {
             let banks = s.qualify("banks");
             let id: Option<Uuid> = sqlx::query_scalar(&format!(
@@ -238,7 +362,7 @@ impl PgStore {
             .fetch_optional(&mut **tx)
             .await
             .map_err(db)?;
-            let Some(id) = id else { return Ok(()) };
+            let Some(id) = id else { return Ok(0) };
             for fact in vectors::FACT_TYPES {
                 let index = s.qualify(&vectors::bank_index_name(fact, id));
                 sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
@@ -246,6 +370,7 @@ impl PgStore {
                     .await
                     .map_err(db)?;
             }
+            let mut deleted = 0;
             for table in [
                 "memory_units",
                 "invalidated_memory_units",
@@ -256,19 +381,23 @@ impl PgStore {
                 "graph_maintenance_queue",
                 "observation_history",
             ] {
+                let countable = matches!(table, "memory_units" | "entities" | "documents");
                 let table = s.qualify(table);
-                sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1"))
+                let result = sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1"))
                     .bind(bank)
                     .execute(&mut **tx)
                     .await
                     .map_err(db)?;
+                if countable {
+                    deleted += result.rows_affected();
+                }
             }
             sqlx::query(&format!("DELETE FROM {banks} WHERE bank_id = $1"))
                 .bind(bank)
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?;
-            Ok(())
+            Ok(deleted)
         })
         .await
     }
@@ -348,50 +477,303 @@ impl PgStore {
         .await
     }
 
-    /// Resolve an alias or confirm that the input is a canonical bank ID.
+    /// Resolve a canonical bank ID or alias without reading the bank's profile or configuration.
     ///
     /// # Errors
-    ///
     /// Propagates database errors.
-    pub async fn resolve_alias(&self, s: &Schema<'_>, id: &str) -> Result<Option<String>> {
-        let mut conn = self.acquire().await?;
+    pub async fn resolve_bank(
+        &self,
+        s: &Schema<'_>,
+        id: &str,
+    ) -> Result<Option<(String, Uuid, String)>> {
         let aliases = s.qualify("bank_aliases");
         let banks = s.qualify("banks");
-        sqlx::query_scalar(&format!(
-            "SELECT coalesce((SELECT bank_id FROM {aliases} WHERE alias = $1),
-                             (SELECT bank_id FROM {banks} WHERE bank_id = $1))",
+        sqlx::query_as(&format!(
+            "SELECT bank_id,internal_id,kind FROM {banks}
+            WHERE bank_id=coalesce((SELECT bank_id FROM {aliases} WHERE alias=$1),
+                                   (SELECT bank_id FROM {banks} WHERE bank_id=$1))"
         ))
         .bind(id)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(db)
     }
 
-    /// Compute live fact, link, and pending operation counts.
-    ///
+    /// Resolve an alias or confirm that the input is a canonical bank ID.
     /// # Errors
-    ///
+    /// Propagates database errors.
+    pub async fn resolve_alias(&self, s: &Schema<'_>, id: &str) -> Result<Option<String>> {
+        Ok(self.resolve_bank(s, id).await?.map(|(bank, _, _)| bank))
+    }
+
+    /// List a bounded page with live watermarks and alias search, sorted by most recent write.
+    /// # Errors
+    /// Propagates store errors or rejects invalid pagination.
+    pub async fn list_bank_summaries(
+        &self,
+        s: &Schema<'_>,
+        offset: i64,
+        limit: i64,
+        search: Option<&str>,
+    ) -> Result<(Vec<BankListRow>, i64)> {
+        if offset < 0 || !(0..=1_000).contains(&limit) {
+            return Err(Error::BadRequest("Invalid page offset or size".into()));
+        }
+        let mut conn = self.acquire().await?;
+        let banks = s.qualify("banks");
+        let aliases = s.qualify("bank_aliases");
+        let units = s.qualify("memory_units");
+        let documents = s.qualify("documents");
+        let filter = format!(
+            "b.kind = 'memory' AND ($1::text IS NULL OR
+             b.bank_id ILIKE $1 OR b.name ILIKE $1 OR EXISTS (
+                 SELECT 1 FROM {aliases} a WHERE a.bank_id=b.bank_id AND a.alias ILIKE $1))"
+        );
+        let search = search.filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
+        let rows = sqlx::query(&format!(
+            "WITH matched AS NOT MATERIALIZED (SELECT b.bank_id,b.created_at FROM {banks} b WHERE {filter}),
+              candidates AS (
+                SELECT b.bank_id,b.created_at,greatest(
+                    (SELECT max(updated_at) FROM {documents} WHERE bank_id=b.bank_id),
+                    (SELECT max(updated_at) FROM {units} WHERE bank_id=b.bank_id)
+                ) AS last_write_at FROM matched b
+              ), page AS (
+                 SELECT * FROM candidates ORDER BY coalesce(last_write_at,created_at) DESC,bank_id LIMIT $2 OFFSET $3
+              )
+             SELECT b.*,p.bank_id IS NOT NULL AS present,c.total,p.last_write_at,
+                (SELECT max(created_at) FROM {documents} WHERE bank_id=p.bank_id) AS last_document_at,
+                (SELECT count(*) FROM {units} WHERE bank_id=p.bank_id) AS fact_count,
+                (SELECT alias FROM {aliases} WHERE bank_id=p.bank_id AND is_primary) AS display_alias,
+                ARRAY(SELECT alias FROM {aliases} WHERE bank_id=p.bank_id AND alias ILIKE $1
+                    AND NOT (p.bank_id ILIKE $1 OR coalesce(b.name,'') ILIKE $1) ORDER BY alias) AS matched_aliases
+             FROM (SELECT count(*) AS total FROM matched) c LEFT JOIN page p ON true
+             LEFT JOIN {banks} b ON b.bank_id=p.bank_id ORDER BY coalesce(p.last_write_at,p.created_at) DESC,p.bank_id"
+        )).bind(&search).bind(limit).bind(offset).fetch_all(&mut *conn).await.map_err(db)?;
+        let page = crate::http_reads::decode_counted_page(&rows, |row| {
+            Ok(BankListRow {
+                bank: decode_bank(row)?,
+                fact_count: row.try_get("fact_count").map_err(db)?,
+                last_document_at: optional_moment(row, "last_document_at")?,
+                last_write_at: optional_moment(row, "last_write_at")?,
+                display_alias: row.try_get("display_alias").map_err(db)?,
+                matched_aliases: row.try_get("matched_aliases").map_err(db)?,
+            })
+        })?;
+        Ok((page.items, page.total))
+    }
+
+    /// List aliases with the primary first, then oldest first.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn list_bank_aliases(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Vec<BankAliasEntry>> {
+        let mut conn = self.acquire().await?;
+        let aliases = s.qualify("bank_aliases");
+        sqlx::query(&format!("SELECT alias,is_primary FROM {aliases} WHERE bank_id=$1 ORDER BY is_primary DESC,created_at,alias"))
+            .bind(bank).fetch_all(&mut *conn).await.map_err(db)?
+            .iter().map(|row| Ok(BankAliasEntry {
+                alias: row.try_get("alias").map_err(db)?,
+                primary: row.try_get("is_primary").map_err(db)?,
+            })).collect()
+    }
+
+    /// Add an alias, optionally promoting it in the same bank transaction.
+    /// # Errors
+    /// Rejects duplicate names and unknown banks; propagates store errors.
+    pub async fn create_bank_alias(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        alias: &str,
+        primary: bool,
+    ) -> Result<()> {
+        validate_new_bank_id(alias)?;
+        if bank == alias {
+            return Err(Error::BadRequest(
+                "A bank cannot be an alias of itself".into(),
+            ));
+        }
+        self.with_bank_commit(s, bank, async |tx| {
+            let aliases = s.qualify("bank_aliases");
+            let banks = s.qualify("banks");
+            if bank_identity_in(tx, s, bank, false).await?.is_none() {
+                return Err(bank_missing());
+            }
+            lock_bank_name(tx, s, alias).await?;
+            let result = sqlx::query(&format!(
+                "INSERT INTO {aliases}(alias,bank_id)
+                 SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM {banks} WHERE bank_id=$1)
+                 ON CONFLICT (alias) DO NOTHING"
+            ))
+            .bind(alias)
+            .bind(bank)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+            if result.rows_affected() == 0 {
+                return Err(Error::Conflict(format!(
+                    "'{alias}' is already taken by another bank or alias"
+                )));
+            }
+            if primary {
+                set_primary_alias(tx, s, bank, alias, true).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Change the primary alias, preserving the unique-primary invariant.
+    /// # Errors
+    /// Invalid ownership or database errors are returned.
+    pub async fn set_bank_alias_primary(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        alias: &str,
+        primary: bool,
+    ) -> Result<()> {
+        self.with_bank_commit(s, bank, async |tx| {
+            set_primary_alias(tx, s, bank, alias, primary).await
+        })
+        .await
+    }
+
+    /// Detach an alias scoped to its bank.
+    /// # Errors
+    /// Returns `NotFound` for an unknown alias, or database errors.
+    pub async fn delete_bank_alias(&self, s: &Schema<'_>, bank: &str, alias: &str) -> Result<()> {
+        self.with_bank_commit(s, bank, async |tx| {
+            let aliases = s.qualify("bank_aliases");
+            let removed = sqlx::query(&format!(
+                "DELETE FROM {aliases} WHERE alias=$1 AND bank_id=$2"
+            ))
+            .bind(alias)
+            .bind(bank)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+            if removed == 0 {
+                return Err(alias_missing(bank, alias));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Compute live fact, link, operation and consolidation counts.
+    /// # Errors
     /// Propagates database errors.
     pub async fn bank_stats(&self, s: &Schema<'_>, bank: &str) -> Result<BankStats> {
         let mut conn = self.acquire().await?;
         let units = s.qualify("memory_units");
         let links = s.qualify("memory_links");
         let operations = s.qualify("async_operations");
+        let documents = s.qualify("documents");
+        let models = s.qualify("mental_models");
+        let unit_entities = s.qualify("unit_entities");
         let row = sqlx::query(&format!(
-              "SELECT
-                (SELECT coalesce(jsonb_object_agg(fact_type, n), '{{}}') FROM
-                 (SELECT fact_type, count(*) n FROM {units} WHERE bank_id = $1 GROUP BY fact_type) f) AS facts,
+              "WITH entity_counts AS (
+                   SELECT entity_id,count(*) AS n FROM {unit_entities} ue
+                   JOIN {units} u ON u.id=ue.unit_id WHERE u.bank_id=$1 GROUP BY entity_id
+               ), fact_stats AS (
+                   SELECT fact_type,count(*) AS n,max(consolidated_at) AS consolidated,max(updated_at) AS updated,
+                   count(*) FILTER(WHERE consolidated_at IS NULL AND consolidation_failed_at IS NULL AND fact_type IN ('world','experience')) AS pending,
+                   count(*) FILTER(WHERE consolidation_failed_at IS NOT NULL AND fact_type IN ('world','experience')) AS failed
+                   FROM {units} WHERE bank_id=$1 GROUP BY fact_type
+               )
+               SELECT coalesce(jsonb_object_agg(fact_type,n),'{{}}') AS facts,
                 (SELECT coalesce(jsonb_object_agg(link_type, n), '{{}}') FROM
                  (SELECT link_type, count(*) n FROM {links} WHERE bank_id = $1 GROUP BY link_type) l) AS links,
-                (SELECT count(*) FROM {operations} WHERE bank_id = $1 AND status = 'pending') AS pending",
+                (SELECT coalesce(sum(n * least(n-1,10)),0)::bigint FROM entity_counts) AS entity_links,
+                (SELECT coalesce(jsonb_object_agg(status,n),'{{}}') FROM
+                 (SELECT status,count(*) n FROM {operations} WHERE bank_id=$1 GROUP BY status) o) AS ops,
+                (SELECT count(*) FROM {documents} WHERE bank_id=$1) AS documents,
+                (SELECT count(*) FROM {models} WHERE bank_id=$1 AND last_refresh_failed_at > last_refreshed_at) AS paused,
+                max(consolidated) AS last_consolidated_at,max(updated) AS last_memory_write_at,
+                coalesce(sum(pending),0)::bigint AS pending_consolidation,
+                coalesce(sum(failed),0)::bigint AS failed_consolidation
+                FROM fact_stats",
             ))
             .bind(bank).fetch_one(&mut *conn).await.map_err(db)?;
+        let mut links_by_type: BTreeMap<String, i64> = json(&row, "links")?;
+        let entity_links: i64 = row.try_get("entity_links").map_err(db)?;
+        if entity_links > 0 {
+            links_by_type.insert("entity".into(), entity_links);
+        }
+        let operations_by_status: BTreeMap<String, i64> = json(&row, "ops")?;
         Ok(BankStats {
             facts_by_type: json(&row, "facts")?,
-            links_by_type: json(&row, "links")?,
-            pending_operations: row.try_get("pending").map_err(db)?,
+            links_by_type,
+            pending_operations: operations_by_status
+                .get("pending")
+                .copied()
+                .unwrap_or_default(),
+            operations_by_status,
+            total_documents: row.try_get("documents").map_err(db)?,
+            paused_mental_models: row.try_get("paused").map_err(db)?,
+            pending_consolidation: row.try_get("pending_consolidation").map_err(db)?,
+            failed_consolidation: row.try_get("failed_consolidation").map_err(db)?,
+            last_consolidated_at: optional_moment(&row, "last_consolidated_at")?,
+            last_memory_write_at: optional_moment(&row, "last_memory_write_at")?,
         })
     }
+}
+
+// Name claims always follow the caller-held bank commit lock. The two-int
+// advisory key namespace is disjoint from the single-int bank commit keys,
+// so two concurrent name claims never invert the order of those locks.
+async fn lock_bank_name(conn: &mut PgConnection, s: &Schema<'_>, name: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(s.as_str())
+        .bind(name)
+        .execute(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+fn alias_missing(bank: &str, alias: &str) -> Error {
+    Error::NotFound(format!("Bank '{bank}' has no alias '{alias}'"))
+}
+
+async fn set_primary_alias(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    bank: &str,
+    alias: &str,
+    primary: bool,
+) -> Result<()> {
+    let aliases = s.qualify("bank_aliases");
+    if primary {
+        sqlx::query(&format!(
+            "UPDATE {aliases} SET is_primary=false WHERE bank_id=$1 AND is_primary AND alias<>$2"
+        ))
+        .bind(bank)
+        .bind(alias)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
+    if sqlx::query(&format!(
+        "UPDATE {aliases} SET is_primary=$3 WHERE bank_id=$1 AND alias=$2"
+    ))
+    .bind(bank)
+    .bind(alias)
+    .bind(primary)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?
+    .rows_affected()
+        == 0
+    {
+        return Err(alias_missing(bank, alias));
+    }
+    Ok(())
 }
 
 #[async_trait]

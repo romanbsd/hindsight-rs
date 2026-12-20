@@ -50,16 +50,23 @@ impl ConfigEnv {
     ) {
         let mut renamed_trigger = None;
         let mut current_trigger = None;
+        let mut gzip_alias = None;
+        let mut gzip = None;
         for (key, value) in entries {
             if let Some(key) = key.as_ref().strip_prefix(PREFIX) {
                 match key {
                     "KNOWLEDGE_PAGE_DEFAULT_TRIGGER" => renamed_trigger = Some(value.into()),
                     "PAGE_DEFAULT_TRIGGER" => current_trigger = Some(value.into()),
+                    "HTTP_GZIP_MIN_SIZE" => gzip_alias = Some(value.into()),
+                    "GZIP_MIN_SIZE" => gzip = Some(value.into()),
                     _ => {
                         self.0.insert(key.to_owned(), value.into());
                     }
                 }
             }
+        }
+        if let Some(value) = gzip.or(gzip_alias) {
+            self.0.insert("GZIP_MIN_SIZE".to_owned(), value);
         }
         if let Some(value) = current_trigger.or(renamed_trigger) {
             self.0.insert("PAGE_DEFAULT_TRIGGER".to_owned(), value);

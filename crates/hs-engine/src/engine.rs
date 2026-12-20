@@ -17,7 +17,7 @@ pub(crate) use hs_core::cpu::{CPU_WORK_BYTES, bounded_cpu};
 pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
     pub(crate) config: Arc<HindsightConfig>,
-    pub(crate) resolver: ConfigResolver,
+    pub(crate) resolver: Arc<ConfigResolver>,
     pub(crate) models: LlmModels,
     pub(crate) embedder: Arc<dyn Embedder>,
     pub(crate) structured_schemas: crate::reflect::StructuredSchemaCache,
@@ -68,7 +68,7 @@ impl MemoryEngine {
         Ok(Self {
             store,
             config,
-            resolver,
+            resolver: Arc::new(resolver),
             models,
             embedder,
             structured_schemas: crate::reflect::structured_schema_cache(),
@@ -77,6 +77,12 @@ impl MemoryEngine {
             llm_slots,
             db_slots,
         })
+    }
+
+    /// Shared resolver for transport-level bank configuration operations.
+    #[must_use]
+    pub fn config_resolver(&self) -> Arc<ConfigResolver> {
+        self.resolver.clone()
     }
 
     pub(crate) fn context(&self, ctx: &RequestContext) -> RequestContext {

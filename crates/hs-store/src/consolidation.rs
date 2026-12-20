@@ -454,6 +454,21 @@ impl PgStore {
         bank: &str,
         request: &ConsolidationTask,
     ) -> Result<OperationId> {
+        Self::enqueue_consolidation_result_in(tx, s, bank, request)
+            .await
+            .map(|result| result.0)
+    }
+
+    /// Enqueue consolidation and indicate whether an existing operation was reused.
+    ///
+    /// # Errors
+    /// Propagates storage and payload decoding errors.
+    pub async fn enqueue_consolidation_result_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        request: &ConsolidationTask,
+    ) -> Result<(OperationId, bool)> {
         let table = s.qualify("async_operations");
         let existing: Option<(OperationId, Option<Json<Value>>, Option<String>)> = sqlx::query_as(&format!("SELECT operation_id,task_payload,serialization_key FROM {table} WHERE bank_id=$1 AND operation_type='consolidation' AND status='pending' AND NOT coalesce(task_payload ? 'round_outcome',false) ORDER BY created_at,operation_id LIMIT 1 FOR UPDATE"))
             .bind(bank).fetch_optional(&mut **tx).await.map_err(db)?;
@@ -471,11 +486,11 @@ impl PgStore {
             if key.as_deref() == Some("consolidation")
                 && payload.as_ref().is_some_and(|value| value.0 == merged)
             {
-                return Ok(id);
+                return Ok((id, true));
             }
             sqlx::query(&format!("UPDATE {table} SET task_payload=$3,serialization_key='consolidation',updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2"))
                 .bind(bank).bind(id).bind(Json(merged)).execute(&mut **tx).await.map_err(db)?;
-            return Ok(id);
+            return Ok((id, true));
         }
         let id = Uuid::new_v4();
         Self::insert_operation_in(
@@ -490,7 +505,7 @@ impl PgStore {
             },
         )
         .await?;
-        Ok(id)
+        Ok((id, false))
     }
 
     /// Verify bank incarnation and optional worker operation before writing.

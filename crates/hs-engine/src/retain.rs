@@ -1,6 +1,7 @@
 //! Retain source items, extract facts and commit them to the bank.
 
 mod chunk;
+mod dry_run;
 mod entities;
 mod extract;
 mod normalize;
@@ -43,6 +44,7 @@ use self::{
     plan::{DocumentInput, Plan, PlannedChunk},
     types::{Item, QueuedItemRef, QueuedTask, clean, merge_usage, positive},
 };
+pub use dry_run::{DryRunExtractRequest, DryRunExtractionResult, ExtractedFact, ExtractionChunk};
 pub use extract::ChunkPrompt;
 pub use types::{
     Content, ContentBlock, EntityInput, RetainItem, RetainOptions, RetainOutcome, TimestampArg,
@@ -99,6 +101,49 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<RetainOutcome> {
         self.retain(bank, items, &opts, ctx, None).await
+    }
+
+    /// Enqueue an explicit re-extraction of the document in its FIFO sequence.
+    ///
+    /// The worker re-reads the latest committed document and guards its version
+    /// using the synchronous reprocess pipeline.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the document or source is absent and propagates
+    /// storage or cancellation failures.
+    pub async fn submit_document_reprocess(
+        &self,
+        bank: &str,
+        id: &str,
+        ctx: &RequestContext,
+    ) -> Result<OperationId> {
+        ctx.check_cancelled()?;
+        let schema = self.schema(ctx)?;
+        let doc = self
+            .store
+            .get_document(&schema, bank, id)
+            .await?
+            .ok_or_else(|| Error::NotFound("Document not found".into()))?;
+        if doc.original_text.as_ref().is_none_or(String::is_empty) {
+            return Err(Error::NotFound(
+                "Document source text is unavailable".into(),
+            ));
+        }
+        let operation = Uuid::new_v4();
+        self.store
+            .insert_operation(
+                &schema,
+                bank,
+                &NewOperation {
+                    id: operation,
+                    operation_type: "retain".into(),
+                    serialization_key: Some(id.into()),
+                    payload: json!({"type":"batch_retain","bank_id":bank,"operation_id":operation,
+                "reprocess_document":id,"_tenant_id":ctx.tenant_id,"_api_key_id":ctx.api_key_id}),
+                },
+            )
+            .await?;
+        Ok(operation)
     }
 
     /// Extract the stored source again using current bank configuration.
@@ -915,6 +960,7 @@ impl MemoryEngine {
         opts: RetainOptions,
         ctx: &RequestContext,
     ) -> Result<OperationId> {
+        let parent = opts.operation_id.unwrap_or_else(Uuid::new_v4);
         let work = self.prepare_async_retain(bank, items, opts, ctx).await?;
         if work.is_empty() {
             return Err(Error::BadRequest(
@@ -924,12 +970,11 @@ impl MemoryEngine {
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
         self.store
-            .ensure_bank(&schema, bank, &BankDefaults::default())
-            .await?;
-        let parent = Uuid::new_v4();
-        self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 scoped.check_cancelled()?;
+                self.store
+                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                    .await?;
                 PgStore::insert_batch_retain_in(tx, &schema, bank, parent, &work).await
             })
             .await?;
@@ -995,6 +1040,13 @@ impl MemoryEngine {
             .task_payload
             .as_ref()
             .ok_or_else(|| Error::BadRequest("Retain task has no payload".into()))?;
+        if let Some(document) = payload
+            .get("reprocess_document")
+            .and_then(serde_json::Value::as_str)
+        {
+            let ctx = ctx.derive(|ctx| ctx.operation_id = Some(operation.operation_id));
+            return self.reprocess_document(bank, document, &ctx).await;
+        }
         let task = QueuedTask::deserialize(payload).map_err(anyhow::Error::from)?;
         let items = task
             .contents

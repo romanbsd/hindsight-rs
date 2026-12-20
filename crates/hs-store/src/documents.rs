@@ -228,6 +228,26 @@ impl PgStore {
         get_document_in(&mut conn, s, bank, id).await
     }
 
+    /// Read document details and their exact fact counts in one snapshot.
+    /// # Errors
+    /// Propagates database and decoding failures.
+    pub async fn document_details(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+    ) -> Result<Option<(Document, BTreeMap<String, i64>)>> {
+        let docs = s.qualify("documents");
+        let units = s.qualify("memory_units");
+        let row = sqlx::query(&format!("SELECT d.*, (SELECT coalesce(jsonb_object_agg(fact_type,n),'{{}}'::jsonb)
+            FROM (SELECT fact_type,count(*) n FROM {units} WHERE bank_id=d.bank_id AND document_id=d.id GROUP BY fact_type) counts) AS facts
+            FROM {docs} d WHERE d.bank_id=$1 AND d.id=$2"))
+            .bind(bank).bind(id).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
+        row.as_ref()
+            .map(|row| Ok((decode_document(row)?, crate::types::json(row, "facts")?)))
+            .transpose()
+    }
+
     /// List documents with stable ordering and the shared tags predicate.
     ///
     /// # Errors
@@ -285,10 +305,34 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<Vec<MemoryId>> {
+        Ok(self.delete_documents_counted(s, bank, ids).await?.1)
+    }
+
+    /// Delete a document with its presence and affected memories counted in one transaction.
+    /// # Errors
+    /// Propagates PostgreSQL errors.
+    pub async fn delete_document_counted(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+    ) -> Result<Option<Vec<MemoryId>>> {
+        let (deleted, affected) = self
+            .delete_documents_counted(s, bank, &[id.to_owned()])
+            .await?;
+        Ok((deleted > 0).then_some(affected))
+    }
+
+    async fn delete_documents_counted(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[String],
+    ) -> Result<(u64, Vec<MemoryId>)> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((0, Vec::new()));
         }
-        let affected = self
+        let (deleted, affected) = self
             .with_bank_commit(s, bank, async |tx| {
                 let units = s.qualify("memory_units");
                 let chunks = s.qualify("chunks");
@@ -305,15 +349,16 @@ impl PgStore {
                 .map_err(db)?;
                 Self::queue_graph_victims_in(tx, s, bank, &affected).await?;
                 crate::retain::invalidate_retain_observations(tx, s, bank, &affected).await?;
-                sqlx::query(&format!(
+                let deleted = sqlx::query(&format!(
                     "DELETE FROM {docs} WHERE bank_id = $1 AND id = ANY($2)"
                 ))
                 .bind(bank)
                 .bind(ids)
                 .execute(&mut **tx)
                 .await
-                .map_err(db)?;
-                Ok(affected)
+                .map_err(db)?
+                .rows_affected();
+                Ok((deleted, affected))
             })
             .await?;
         if !affected.is_empty()
@@ -321,7 +366,7 @@ impl PgStore {
         {
             tracing::warn!(%error, "Could not queue mental models after document deletion");
         }
-        Ok(affected)
+        Ok((deleted, affected))
     }
 
     /// Get the ordered chunks of a bank document.

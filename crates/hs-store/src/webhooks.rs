@@ -18,6 +18,35 @@ pub struct WebhookDestination {
     pub http_config: JsonObject,
 }
 
+/// Atomic partial webhook update.
+#[derive(Default)]
+pub struct WebhookPatch {
+    pub url: Option<String>,
+    pub secret: Option<Option<String>>,
+    pub event_types: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+    pub http_config: Option<JsonObject>,
+}
+
+/// Public projection of a delivery. The persisted task and signing secret are private.
+#[derive(serde::Serialize)]
+pub struct WebhookDeliveryView {
+    pub id: Uuid,
+    pub event_id: Option<String>,
+    pub webhook_id: Uuid,
+    pub url: String,
+    pub event_type: String,
+    pub status: String,
+    pub attempts: i32,
+    pub next_retry_at: Option<jiff::Timestamp>,
+    pub last_error: Option<String>,
+    pub last_response_status: Option<Value>,
+    pub last_response_body: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
 pub(crate) struct WebhookEvent<'a> {
     pub name: &'a str,
     pub data: &'a Value,
@@ -59,6 +88,113 @@ impl PgStore {
         .await
         .map_err(db)?;
         Ok(page.finish(rows.iter().map(decode_webhook).collect::<Result<_>>()?))
+    }
+
+    /// Exact-count webhook page in registration order.
+    ///
+    /// # Errors
+    /// Propagates database and decoding errors.
+    pub async fn webhook_http_page(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<Webhook>)> {
+        let table = s.qualify("webhooks");
+        let rows = sqlx::query(&format!("SELECT c.total,p.*,p.id IS NOT NULL AS present FROM
+            (SELECT count(*) AS total FROM {table} WHERE bank_id=$1) c
+            LEFT JOIN (SELECT * FROM {table} WHERE bank_id=$1 ORDER BY created_at,id LIMIT $2 OFFSET $3) p ON true
+            ORDER BY p.created_at,p.id"))
+            .bind(bank).bind(limit).bind(offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        let page = crate::http_reads::decode_counted_page(&rows, decode_webhook)?;
+        Ok((page.total, page.items))
+    }
+
+    /// Apply a partial update without resurrecting a concurrent deletion or losing another patch.
+    ///
+    /// # Errors
+    /// Propagates database and decoding errors.
+    pub async fn patch_webhook(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: Uuid,
+        patch: &WebhookPatch,
+    ) -> Result<Option<Webhook>> {
+        let mut conn = self.acquire().await?;
+        let row = sqlx::query(&format!("UPDATE {} SET url=coalesce($3,url),secret=CASE WHEN $4 THEN $5 ELSE secret END,event_types=coalesce($6,event_types),enabled=coalesce($7,enabled),http_config=coalesce($8,http_config),updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2 RETURNING *",s.qualify("webhooks")))
+            .bind(bank).bind(id).bind(&patch.url).bind(patch.secret.is_some())
+            .bind(patch.secret.as_ref().and_then(|value|value.as_ref()))
+            .bind(&patch.event_types).bind(patch.enabled).bind(patch.http_config.as_ref().map(Json))
+            .fetch_optional(&mut *conn).await.map_err(db)?;
+        row.as_ref().map(decode_webhook).transpose()
+    }
+
+    /// Delivery history, projecting only public task fields (D-091).
+    ///
+    /// # Errors
+    /// Propagates database and decoding errors including a missing webhook.
+    #[allow(clippy::too_many_arguments)] // The public projection has independently configurable filters.
+    pub async fn webhook_delivery_page(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: Uuid,
+        limit: i64,
+        cursor: Option<jiff::Timestamp>,
+        expose_body: bool,
+    ) -> Result<Vec<WebhookDeliveryView>> {
+        let body = if expose_body {
+            "result_metadata->>'last_response_body'"
+        } else {
+            "NULL::text"
+        };
+        let table = s.qualify("async_operations");
+        let hooks = s.qualify("webhooks");
+        let rows = sqlx::query(&format!("SELECT deliveries.* FROM {hooks} h LEFT JOIN LATERAL (
+            SELECT operation_id,task_payload->>'event_id' AS event_id,coalesce(task_payload->>'url',h.url) AS url,
+            coalesce(task_payload->>'event_type',task_payload->>'event','') AS event_type,status,retry_count,next_retry_at,error_message,
+            result_metadata->'last_status_code' AS last_status_code,{body} AS last_response_body,
+            result_metadata->>'last_attempt_at' AS last_attempt_at,created_at,updated_at
+            FROM {table} WHERE bank_id=$1 AND operation_type='webhook_delivery' AND task_payload->>'webhook_id'=$2::uuid::text
+            AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,operation_id DESC LIMIT $4
+            ) deliveries ON true WHERE h.bank_id=$1 AND h.id=$2 ORDER BY deliveries.created_at DESC,deliveries.operation_id DESC"))
+            .bind(bank).bind(id).bind(cursor.map(crate::to_pg_time).transpose()?).bind(limit)
+            .fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        if rows.is_empty() {
+            return Err(Error::NotFound("Webhook not found".into()));
+        }
+        let mut deliveries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if row
+                .try_get::<Option<Uuid>, _>("operation_id")
+                .map_err(db)?
+                .is_none()
+            {
+                continue;
+            }
+            deliveries.push(WebhookDeliveryView {
+                id: row.try_get("operation_id").map_err(db)?,
+                event_id: row.try_get("event_id").map_err(db)?,
+                webhook_id: id,
+                url: row.try_get("url").map_err(db)?,
+                event_type: row.try_get("event_type").map_err(db)?,
+                status: row.try_get("status").map_err(db)?,
+                attempts: row
+                    .try_get::<i32, _>("retry_count")
+                    .map_err(db)?
+                    .saturating_add(1),
+                next_retry_at: crate::types::optional_moment(row, "next_retry_at")?,
+                last_error: row.try_get("error_message").map_err(db)?,
+                last_response_status: crate::types::optional_json(row, "last_status_code")?,
+                last_response_body: row.try_get("last_response_body").map_err(db)?,
+                last_attempt_at: row.try_get("last_attempt_at").map_err(db)?,
+                created_at: moment(row, "created_at")?,
+                updated_at: moment(row, "updated_at")?,
+            });
+        }
+        Ok(deliveries)
     }
 
     /// Get a webhook within the requested scope.
@@ -107,17 +243,28 @@ impl PgStore {
     /// Propagates webhook conflicts and PostgreSQL errors.
     pub async fn upsert_webhook(&self, s: &Schema<'_>, hook: &Webhook) -> Result<Webhook> {
         let mut conn = self.acquire().await?;
-        let table = s.qualify("webhooks");
-        let row = sqlx::query(&format!(
-            "INSERT INTO {table} AS current (id,bank_id,url,secret,event_types,enabled,http_config)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET url=EXCLUDED.url,secret=EXCLUDED.secret,
-             event_types=EXCLUDED.event_types,enabled=EXCLUDED.enabled,http_config=EXCLUDED.http_config,
-             updated_at=clock_timestamp()
-             WHERE current.bank_id IS NOT DISTINCT FROM EXCLUDED.bank_id RETURNING *",
-        )).bind(hook.id).bind(&hook.bank_id).bind(&hook.url).bind(&hook.secret).bind(&hook.event_types)
-            .bind(hook.enabled).bind(Json(&hook.http_config)).fetch_optional(&mut *conn).await.map_err(db)?
-            .ok_or_else(|| Error::Conflict("Webhook ID is already in use".into()))?;
-        decode_webhook(&row)
+        upsert_webhook_in(&mut conn, s, hook).await
+    }
+
+    /// Register a bank subscription, creating the bank atomically on its first write.
+    ///
+    /// # Errors
+    /// Propagates bank and webhook validation, conflict, and database errors.
+    pub async fn create_bank_webhook(&self, s: &Schema<'_>, hook: &Webhook) -> Result<Webhook> {
+        let bank = hook
+            .bank_id
+            .as_deref()
+            .ok_or_else(|| Error::BadRequest("A bank webhook requires a bank ID".into()))?;
+        self.with_bank_commit(s, bank, async |tx| {
+            let (row, _) = self
+                .ensure_bank_in(tx, s, bank, &crate::BankDefaults::default())
+                .await?;
+            if row.kind != "memory" {
+                return Err(Error::BadRequest("Expected a memory bank".into()));
+            }
+            upsert_webhook_in(tx, s, hook).await
+        })
+        .await
     }
 
     /// Delete a webhook in the requested scope.
@@ -320,6 +467,24 @@ fn delivery_task(
         serialization_key: None,
         payload: serde_json::json!({"type":"webhook_delivery","operation_id":id,"bank_id":bank,"webhook_id":webhook_id,"event":event,"data":data,"event_id":event_id,"source_operation_id":source.unwrap_or(event_id),"timestamp":at,"status":"completed"}),
     }
+}
+
+async fn upsert_webhook_in(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    hook: &Webhook,
+) -> Result<Webhook> {
+    let table = s.qualify("webhooks");
+    let row = sqlx::query(&format!(
+            "INSERT INTO {table} AS current (id,bank_id,url,secret,event_types,enabled,http_config)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET url=EXCLUDED.url,secret=EXCLUDED.secret,
+             event_types=EXCLUDED.event_types,enabled=EXCLUDED.enabled,http_config=EXCLUDED.http_config,
+             updated_at=clock_timestamp()
+             WHERE current.bank_id IS NOT DISTINCT FROM EXCLUDED.bank_id RETURNING *",
+        )).bind(hook.id).bind(&hook.bank_id).bind(&hook.url).bind(&hook.secret).bind(&hook.event_types)
+            .bind(hook.enabled).bind(Json(&hook.http_config)).fetch_optional(conn).await.map_err(db)?
+            .ok_or_else(|| Error::Conflict("Webhook ID is already in use".into()))?;
+    decode_webhook(&row)
 }
 
 async fn get_webhook_in(

@@ -1,0 +1,59 @@
+# Reference operation IDs whose backend implementation is scheduled for a later slice.
+
+# Doc 15 knowledge banks
+create_knowledge_bank
+list_knowledge_banks
+get_knowledge_bank
+delete_knowledge_bank
+get_knowledge_bank_config
+update_knowledge_bank_config
+reset_knowledge_bank_config
+get_knowledge_bank_timeseries
+ingest_knowledge_files
+ingest_knowledge_texts
+list_knowledge_documents
+get_knowledge_document_file
+get_knowledge_passage_media
+get_knowledge_document
+delete_knowledge_document
+list_knowledge_bank_operations
+get_knowledge_bank_operation
+cancel_knowledge_bank_operation
+retry_knowledge_bank_operation
+delete_knowledge_bank_operation
+list_knowledge_bank_tags
+search_knowledge_bank
+
+# Doc 14 document and memory management
+update_memory
+get_document_history
+update_document
+delete_documents
+import_bank_template
+export_bank_template
+export_documents_sync_removed
+import_documents
+export_documents
+export_bank_transfer
+import_bank_transfer
+clone_bank
+get_bank_attachment
+download_file
+file_retain
+
+# Doc 15 sessions
+append_session
+get_session
+update_session
+delete_session
+list_sessions
+search_sessions
+list_session_turns
+
+# Doc 16 observability
+list_audit_logs
+audit_log_stats
+get_audit_log
+list_llm_requests
+llm_request_stats
+get_llm_request

@@ -174,6 +174,25 @@ pub(super) fn build(
     })
 }
 
+pub(super) fn preview(config: &HindsightConfig) -> Result<(String, String)> {
+    let settings = ScopeSettings {
+        observations_mission: config.observations_mission.as_deref().map(Arc::from),
+        max_observations_per_scope: config.max_observations_per_scope,
+        consolidation_source_facts_max_tokens: config.consolidation_source_facts_max_tokens,
+        consolidation_source_facts_max_tokens_per_observation: config
+            .consolidation_source_facts_max_tokens_per_observation,
+    };
+    let mut user = user_header(config, &settings, 1, None);
+    user.push_str(&reference::SPLIT_INPUT_SECTION_TEMPLATE.render(&[
+        ("facts_text", "«the batch of new facts being consolidated»"),
+        (
+            "observations_text",
+            "«the observations this bank already holds»",
+        ),
+    ])?);
+    Ok((Templates::new(config)?.system.to_string(), user))
+}
+
 fn user_header(
     config: &HindsightConfig,
     settings: &ScopeSettings,
