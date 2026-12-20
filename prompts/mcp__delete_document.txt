@@ -1,0 +1,3 @@
+Delete a document and its associated memories.
+
+Permanently removes a document and all memories linked to it.

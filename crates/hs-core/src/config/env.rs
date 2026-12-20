@@ -20,7 +20,12 @@ impl ConfigEnv {
             Env::prefixed(PREFIX)
                 .lowercase(false)
                 .iter()
-                .map(|(suffix, value)| (format!("{PREFIX}{suffix}"), value)),
+                .map(|(suffix, value)| (format!("{PREFIX}{suffix}"), value))
+                .chain(
+                    std::env::var("HINDSIGHT_MCP_BANK_ID")
+                        .ok()
+                        .map(|value| ("HINDSIGHT_MCP_BANK_ID".into(), value)),
+                ),
         )
     }
 
@@ -52,11 +57,16 @@ impl ConfigEnv {
         let mut current_trigger = None;
         let mut gzip_alias = None;
         let mut gzip = None;
+        let mut default_bank = None;
+        let mut legacy_bank = None;
         for (key, value) in entries {
-            if let Some(key) = key.as_ref().strip_prefix(PREFIX) {
+            if key.as_ref() == "HINDSIGHT_MCP_BANK_ID" {
+                legacy_bank = Some(value.into());
+            } else if let Some(key) = key.as_ref().strip_prefix(PREFIX) {
                 match key {
                     "KNOWLEDGE_PAGE_DEFAULT_TRIGGER" => renamed_trigger = Some(value.into()),
                     "PAGE_DEFAULT_TRIGGER" => current_trigger = Some(value.into()),
+                    "MCP_DEFAULT_BANK_ID" => default_bank = Some(value.into()),
                     "HTTP_GZIP_MIN_SIZE" => gzip_alias = Some(value.into()),
                     "GZIP_MIN_SIZE" => gzip = Some(value.into()),
                     _ => {
@@ -64,6 +74,9 @@ impl ConfigEnv {
                     }
                 }
             }
+        }
+        if let Some(value) = default_bank.or(legacy_bank) {
+            self.0.insert("MCP_DEFAULT_BANK_ID".to_owned(), value);
         }
         if let Some(value) = gzip.or(gzip_alias) {
             self.0.insert("GZIP_MIN_SIZE".to_owned(), value);

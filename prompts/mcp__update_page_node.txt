@@ -1,0 +1,5 @@
+Rename or move a folder/page, and/or update a page's options.
+
+Only the arguments you pass are changed; everything else keeps its
+current value. Changing source_query schedules an async refresh so the
+page rebuilds against the new question.

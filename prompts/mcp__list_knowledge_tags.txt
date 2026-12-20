@@ -1,0 +1,1 @@
+List the tags on a knowledge bank's documents, most used first, with how many documents carry each.

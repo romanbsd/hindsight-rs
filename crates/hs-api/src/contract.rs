@@ -6,6 +6,7 @@ use std::{
 use axum::{
     Router,
     handler::Handler,
+    http::{Method, StatusCode},
     routing::{self, MethodRouter},
 };
 use serde_json::Value;
@@ -36,6 +37,257 @@ pub(crate) enum AdmissionLane {
     Reflect,
 }
 
+/// HTTP metadata shared by the router and direct MCP invocation.
+pub(crate) struct Endpoint {
+    pub path: &'static str,
+    pub method: Method,
+    pub lane: Option<AdmissionLane>,
+    pub status: StatusCode,
+    contract: OnceLock<&'static Operation>,
+}
+
+impl Endpoint {
+    const fn new(
+        path: &'static str,
+        method: Method,
+        lane: Option<AdmissionLane>,
+        status: StatusCode,
+    ) -> Self {
+        Self {
+            path,
+            method,
+            lane,
+            status,
+            contract: OnceLock::new(),
+        }
+    }
+    fn method_name(&self) -> &'static str {
+        match self.method {
+            Method::GET => "get",
+            Method::POST => "post",
+            Method::PATCH => "patch",
+            Method::PUT => "put",
+            Method::DELETE => "delete",
+            _ => unreachable!("shared endpoint method"),
+        }
+    }
+    pub fn operation(&self) -> &'static Operation {
+        self.contract.get_or_init(|| {
+            operation(self.path, self.method_name()).expect("shared endpoint is in OpenAPI")
+        })
+    }
+}
+
+pub(crate) mod endpoints {
+    use super::{AdmissionLane, Endpoint, Method, StatusCode};
+    pub(crate) static LIST_BANKS: Endpoint =
+        Endpoint::new("/v1/default/banks", Method::GET, None, StatusCode::OK);
+    pub(crate) static BANK_STATS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/stats",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static DELETE_BANK: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static RETAIN: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories",
+        Method::POST,
+        Some(AdmissionLane::Retain),
+        StatusCode::OK,
+    );
+    pub(crate) static PUT_BANK: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}",
+        Method::PUT,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static RECALL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories/recall",
+        Method::POST,
+        Some(AdmissionLane::Recall),
+        StatusCode::OK,
+    );
+    pub(crate) static REFLECT: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/reflect",
+        Method::POST,
+        Some(AdmissionLane::Reflect),
+        StatusCode::OK,
+    );
+    pub(crate) static CLEAR_MEMORIES: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_MEMORIES: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories/list",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static GET_MEMORY: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/memories/{memory_id}",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_TAGS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/tags",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_DOCUMENTS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/documents",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static GET_DOCUMENT: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/documents/{document_id}",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static DELETE_DOCUMENT: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/documents/{document_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_OPERATIONS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/operations",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static GET_OPERATION: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/operations/{operation_id}",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static CANCEL_OPERATION: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/operations/{operation_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_MODELS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static SEARCH_MODELS: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/search",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static GET_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static CREATE_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models",
+        Method::POST,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static UPDATE_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
+        Method::PATCH,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static DELETE_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static REFRESH_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
+        Method::POST,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static CLEAR_MODEL: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear",
+        Method::POST,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static PAGE_TREE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/tree",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static SEARCH_PAGES: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/search",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static GET_PAGE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/{page_id}",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static CREATE_FOLDER: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/folders",
+        Method::POST,
+        None,
+        StatusCode::CREATED,
+    );
+    pub(crate) static CREATE_PAGE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages",
+        Method::POST,
+        None,
+        StatusCode::CREATED,
+    );
+    pub(crate) static UPDATE_NODE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        Method::PATCH,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static DELETE_NODE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static LIST_DIRECTIVES: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/directives",
+        Method::GET,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static CREATE_DIRECTIVE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/directives",
+        Method::POST,
+        None,
+        StatusCode::OK,
+    );
+    pub(crate) static DELETE_DIRECTIVE: Endpoint = Endpoint::new(
+        "/v1/default/banks/{bank_id}/directives/{directive_id}",
+        Method::DELETE,
+        None,
+        StatusCode::OK,
+    );
+}
+
 macro_rules! method {
     ($name:ident) => {
         pub fn $name<H, T>(&mut self, path: &'static str, handler: H)
@@ -62,6 +314,26 @@ impl Routes {
     {
         self.post(path, handler);
         self.admissions.insert(path, lane);
+    }
+
+    pub fn endpoint<H, T>(&mut self, endpoint: &'static Endpoint, handler: H)
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        endpoint.operation();
+        let router = match endpoint.method {
+            Method::GET => routing::get(handler),
+            Method::POST => routing::post(handler),
+            Method::PATCH => routing::patch(handler),
+            Method::PUT => routing::put(handler),
+            Method::DELETE => routing::delete(handler),
+            _ => unreachable!("shared endpoint method"),
+        };
+        self.add(endpoint.path, endpoint.method_name(), router);
+        if let Some(lane) = endpoint.lane {
+            self.admissions.insert(endpoint.path, lane);
+        }
     }
 
     fn add(
@@ -114,7 +386,6 @@ pub(crate) enum QueryKind {
 }
 pub(crate) struct QueryParameter {
     pub kind: QueryKind,
-    pub default: Option<&'static Value>,
 }
 impl QueryParameter {
     fn from_schema(parameter: &'static Value) -> Self {
@@ -132,7 +403,6 @@ impl QueryParameter {
                 Some("array") => QueryKind::Array,
                 _ => QueryKind::Text,
             },
-            default: schema.get("default"),
         }
     }
 }
@@ -141,6 +411,7 @@ pub(crate) struct Operation {
     pub(crate) has_query: bool,
     pub(crate) parameters: BTreeMap<&'static str, Option<QueryParameter>>,
     pub(crate) required_query_fields: Vec<&'static str>,
+    pub(crate) query_defaults: Vec<(&'static str, &'static Value)>,
     pub(crate) body_fields: Option<&'static serde_json::Map<String, Value>>,
     pub(crate) required_body_fields: Vec<&'static str>,
     pub(crate) body_required: bool,
@@ -202,6 +473,18 @@ pub(crate) fn operation(path: &str, method: &str) -> Option<&'static Operation> 
                                             param["in"] == "query" && param["required"] == true
                                         })
                                         .filter_map(|param| param["name"].as_str())
+                                        .collect(),
+                                    query_defaults: operation["parameters"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|param| param["in"] == "query")
+                                        .filter_map(|param| {
+                                            Some((
+                                                param["name"].as_str()?,
+                                                param["schema"].get("default")?,
+                                            ))
+                                        })
                                         .collect(),
                                     body_fields: body["properties"].as_object(),
                                     required_body_fields: body["required"]

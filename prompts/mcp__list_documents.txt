@@ -1,0 +1,4 @@
+List documents in a memory bank.
+
+Documents are containers for related memories (e.g., a conversation transcript,
+a meeting notes file). Memories created with a document_id are grouped under that document.

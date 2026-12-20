@@ -21,41 +21,26 @@ use uuid::Uuid;
 
 use crate::{
     ApiResult, AppState,
-    contract::{AdmissionLane, Routes},
+    contract::Routes,
     error::{missing, validation},
     extract::{ApiJson, ApiQuery, BankPath},
     http::local,
     query::{Paging, TagQuery},
 };
 
-mod documents;
+pub(crate) mod documents;
 mod graph_view;
-mod wire;
+pub(crate) mod wire;
 use wire::{HttpRecall, HttpReflect};
 
 pub(crate) fn register(routes: &mut Routes) {
-    routes.post_admitted(
-        "/v1/default/banks/{bank_id}/memories",
-        local(retain),
-        AdmissionLane::Retain,
-    );
-    routes.delete("/v1/default/banks/{bank_id}/memories", local(clear));
-    routes.post_admitted(
-        "/v1/default/banks/{bank_id}/memories/recall",
-        recall,
-        AdmissionLane::Recall,
-    );
-    routes.post_admitted(
-        "/v1/default/banks/{bank_id}/reflect",
-        local(reflect),
-        AdmissionLane::Reflect,
-    );
-    routes.get("/v1/default/banks/{bank_id}/memories/list", list_memories);
+    routes.endpoint(&crate::contract::endpoints::RETAIN, local(retain));
+    routes.endpoint(&crate::contract::endpoints::CLEAR_MEMORIES, local(clear));
+    routes.endpoint(&crate::contract::endpoints::RECALL, recall);
+    routes.endpoint(&crate::contract::endpoints::REFLECT, local(reflect));
+    routes.endpoint(&crate::contract::endpoints::LIST_MEMORIES, list_memories);
     routes.post("/v1/default/banks/{bank_id}/memories/get", get_memories);
-    routes.get(
-        "/v1/default/banks/{bank_id}/memories/{memory_id}",
-        get_memory,
-    );
+    routes.endpoint(&crate::contract::endpoints::GET_MEMORY, get_memory);
     routes.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/history",
         history,
@@ -68,7 +53,7 @@ pub(crate) fn register(routes: &mut Routes) {
         "/v1/default/banks/{bank_id}/entities/{entity_id}/regenerate",
         regenerate,
     );
-    routes.get("/v1/default/banks/{bank_id}/tags", tags);
+    routes.endpoint(&crate::contract::endpoints::LIST_TAGS, tags);
     documents::register(routes);
 }
 
@@ -168,7 +153,7 @@ async fn reflect(
 }
 
 #[derive(Deserialize, Default)]
-struct TypeQuery {
+pub(crate) struct TypeQuery {
     #[serde(rename = "type")]
     fact_type: Option<String>,
 }
@@ -189,7 +174,7 @@ fn memory_id(value: &str) -> ApiResult<Uuid> {
     })
 }
 
-async fn clear(
+pub(crate) async fn clear(
     State(s): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(q): ApiQuery<TypeQuery>,
@@ -209,7 +194,7 @@ async fn clear(
 }
 
 #[derive(Serialize)]
-struct PageResponse<T> {
+pub(crate) struct PageResponse<T> {
     items: Vec<T>,
     total: i64,
     limit: i64,
@@ -269,7 +254,7 @@ fn detail_item(mut item: Value) -> Value {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct MemoryQuery {
+pub(crate) struct MemoryQuery {
     #[serde(flatten)]
     paging: Paging,
     #[serde(flatten)]
@@ -285,7 +270,7 @@ struct MemoryQuery {
     start_date: Option<String>,
     end_date: Option<String>,
 }
-async fn list_memories(
+pub(crate) async fn list_memories(
     State(s): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(q): ApiQuery<MemoryQuery>,
@@ -403,7 +388,7 @@ async fn get_memories(
         .collect();
     Ok(Json(json!({"items":found,"missing":missing_ids})))
 }
-async fn get_memory(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+pub(crate) async fn get_memory(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = memory_id(path.name("memory_id")?)?;
     let mut result = lookup(&s, &path, &[id]).await?;
     Ok(Json(result.remove(&id).ok_or_else(|| {
@@ -643,13 +628,13 @@ async fn entity_graph(
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct TagsQuery {
+pub(crate) struct TagsQuery {
     #[serde(flatten)]
     paging: Paging,
     source: Option<String>,
     q: Option<String>,
 }
-async fn tags(
+pub(crate) async fn tags(
     State(s): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(q): ApiQuery<TagsQuery>,

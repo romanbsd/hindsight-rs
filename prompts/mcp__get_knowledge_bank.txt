@@ -1,0 +1,1 @@
+Get a knowledge bank: how many documents and passages it holds, by status and media type.

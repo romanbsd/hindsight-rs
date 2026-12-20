@@ -1,0 +1,4 @@
+Store information to long-term memory and wait for completion.
+
+Unlike retain (which is asynchronous), this tool blocks until the memory
+is fully stored and immediately available for recall.

@@ -1,0 +1,3 @@
+Get the profile of a memory bank.
+
+Returns bank metadata including name, disposition, and mission.

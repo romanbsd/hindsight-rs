@@ -303,6 +303,11 @@ fn trigger_for_create(
     Ok(Value::Object(trigger))
 }
 
+struct ModelSearchOptions<'a> {
+    pages_only: bool,
+    config: Option<&'a HindsightConfig>,
+}
+
 impl MemoryEngine {
     pub(super) async fn model_embedding(&self, name: &str, content: &str) -> Result<Vec<f32>> {
         let mut vectors = self
@@ -661,8 +666,44 @@ impl MemoryEngine {
         scope: &TagFilter,
         ctx: &RequestContext,
     ) -> Result<Vec<MentalModelSearchHit>> {
-        self.search_models(bank, query, limit, scope, ctx, false)
-            .await
+        self.search_models(
+            bank,
+            query,
+            limit,
+            scope,
+            ctx,
+            ModelSearchOptions {
+                pages_only: false,
+                config: None,
+            },
+        )
+        .await
+    }
+
+    /// Search using the effective configuration already resolved for this read.
+    /// # Errors
+    /// Propagates filter validation, provider and database errors.
+    pub async fn search_mental_models_with_config(
+        &self,
+        bank: &str,
+        query: &str,
+        limit: usize,
+        scope: &TagFilter,
+        ctx: &RequestContext,
+        config: &HindsightConfig,
+    ) -> Result<Vec<MentalModelSearchHit>> {
+        self.search_models(
+            bank,
+            query,
+            limit,
+            scope,
+            ctx,
+            ModelSearchOptions {
+                pages_only: false,
+                config: Some(config),
+            },
+        )
+        .await
     }
 
     async fn search_models(
@@ -672,8 +713,9 @@ impl MemoryEngine {
         limit: usize,
         scope: &TagFilter,
         ctx: &RequestContext,
-        pages_only: bool,
+        options: ModelSearchOptions<'_>,
     ) -> Result<Vec<MentalModelSearchHit>> {
+        let ModelSearchOptions { pages_only, config } = options;
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
         validate_scope(scope)?;
@@ -682,7 +724,13 @@ impl MemoryEngine {
             return Ok(Vec::new());
         }
         let schema = self.schema(&ctx)?;
-        let config = self.resolver.resolve(bank, &ctx).await?;
+        let resolved;
+        let config = if let Some(config) = config {
+            config
+        } else {
+            resolved = self.resolver.resolve(bank, &ctx).await?;
+            &resolved
+        };
         let embedding = self.embedder.embed_query(query).await?;
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(50);
         let search = ReflectPageQuery {
@@ -1264,28 +1312,81 @@ impl MemoryEngine {
         scope: &TagFilter,
         ctx: &RequestContext,
     ) -> Result<Vec<MentalModelSearchHit>> {
+        self.search_pages_using(bank, query, limit, scope, ctx, None)
+            .await
+    }
+
+    /// Search pages using the effective configuration already resolved for this read.
+    /// # Errors
+    /// Propagates invalid filters, embedding provider failures and storage errors.
+    pub async fn search_pages_with_config(
+        &self,
+        bank: &str,
+        query: &str,
+        limit: usize,
+        scope: &TagFilter,
+        ctx: &RequestContext,
+        config: &HindsightConfig,
+    ) -> Result<Vec<MentalModelSearchHit>> {
+        self.search_pages_using(bank, query, limit, scope, ctx, Some(config))
+            .await
+    }
+
+    async fn search_pages_using(
+        &self,
+        bank: &str,
+        query: &str,
+        limit: usize,
+        scope: &TagFilter,
+        ctx: &RequestContext,
+        config: Option<&HindsightConfig>,
+    ) -> Result<Vec<MentalModelSearchHit>> {
         let hits = self
-            .search_models(bank, query, limit, scope, ctx, true)
+            .search_models(
+                bank,
+                query,
+                limit,
+                scope,
+                ctx,
+                ModelSearchOptions {
+                    pages_only: true,
+                    config,
+                },
+            )
             .await?;
         if hits.is_empty() {
             return Ok(hits);
         }
-        let tree = self.page_tree(bank, scope, None, ctx).await?;
-        let page_by_model: HashMap<_, _> = tree
+        ctx.check_cancelled()?;
+        let ids = hits
             .iter()
-            .filter_map(|row| {
-                row.node
-                    .mental_model_id
-                    .as_deref()
-                    .map(|id| (id, &row.node))
-            })
-            .collect();
+            .map(|hit| hit.mental_model_id.as_str())
+            .collect::<Vec<_>>();
+        let schema = self.schema(ctx)?;
+        let mut page_by_model = match self
+            .store
+            .page_search_mapping(&schema, bank, &ids, scope)
+            .await?
+        {
+            Some(mapping) => mapping,
+            None => self
+                .page_tree(bank, scope, None, ctx)
+                .await?
+                .into_iter()
+                .filter_map(|row| {
+                    let node = row.node;
+                    node.mental_model_id
+                        .map(|model| (model, (node.id, node.name)))
+                })
+                .collect(),
+        };
+        // Ranked model IDs are unique, so each mapped page can be moved directly.
         Ok(hits
             .into_iter()
             .filter_map(|mut hit| {
-                let page = page_by_model.get(hit.mental_model_id.as_str())?;
-                hit.id.clone_from(&page.id);
-                hit.name.clone_from(&page.name);
+                let (id, name) = page_by_model.remove(&hit.mental_model_id)?;
+                hit.id = id;
+                hit.name = name;
                 Some(hit)
             })
             .collect())

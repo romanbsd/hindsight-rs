@@ -1,0 +1,5 @@
+Clear a mental model's content so the next refresh performs a full re-synthesis.
+
+This is useful for delta-mode models that have accumulated drift over many
+incremental refreshes. After clearing, call refresh_mental_model to trigger
+a clean full rebuild.

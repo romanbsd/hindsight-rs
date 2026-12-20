@@ -163,7 +163,10 @@ config_fields! {
         mcp_auth_token: Option<String> = None, "MCP_AUTH_TOKEN", "Bearer token for MCP authentication (optional).";
         log_format: String = "text".into(), "LOG_FORMAT", "Log format: `text` or `json` (structured logging for cloud platforms).";
         log_json_fields: Option<Vec<String>> = None, "LOG_JSON_FIELDS", "Comma-separated allowlist of JSON log fields to emit (e.g. `severity,message,tenant`).";
-        mcp_enabled: bool = true, "MCP_ENABLED", "Enable MCP server at `/mcp/{bank_id}/`.";
+        mcp_enabled: bool = true, "MCP_ENABLED", "Enable the streamable HTTP MCP server.";
+        mcp_prefix: String = "/mcp".into(), "MCP_PREFIX", "Mount path for streamable HTTP MCP.";
+        mcp_default_bank_id: String = "default".into(), "MCP_DEFAULT_BANK_ID", "Default MCP bank when neither the argument nor the `X-Bank-Id` header supplies one; `HINDSIGHT_MCP_BANK_ID` is accepted as an alias.";
+        mcp_allowed_hosts: Vec<String> = Vec::new(), "MCP_ALLOWED_HOSTS", "Allowed MCP Host headers (empty permits deployment hostnames); browser Origin headers are checked against `HTTP_CORS_ORIGINS`.";
         mcp_stateless: bool = false, "MCP_STATELESS", "Use stateless HTTP transport (POST-only).";
         mcp_instructions: Option<String> = None, "MCP_INSTRUCTIONS", "Additional instructions appended to retain/recall tool descriptions.";
         enable_bank_llm_health: bool = false, "ENABLE_BANK_LLM_HEALTH", "Allow status-only per-bank LLM connectivity probes.";
@@ -278,7 +281,7 @@ config_fields! {
     }
     bank_fields {
         llm_gemini_safety_settings: Option<Value> = None, "LLM_GEMINI_SAFETY_SETTINGS", "Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043).";
-        mcp_enabled_tools: Option<Vec<String>> = None, "MCP_ENABLED_TOOLS", "Comma-separated allowlist of MCP tools to expose globally (empty = all tools).";
+        mcp_enabled_tools: Option<Vec<String>> = None, "MCP_ENABLED_TOOLS", "Comma-separated allowlist of MCP tools (unset = all supported tools; empty list = none).";
         retain_chunk_size: i64 = 3000, "RETAIN_CHUNK_SIZE", "Max characters per chunk for fact extraction.";
         retain_structured_chunk_size: Option<i64> = None, "RETAIN_STRUCTURED_CHUNK_SIZE", "Maximum characters per structured extraction chunk. Unset uses the regular chunk size.";
         retain_extraction_mode: String = "concise".into(), "RETAIN_EXTRACTION_MODE", "Fact extraction mode: `concise`, `verbose`, `verbatim`, `chunks`, or `custom`.";

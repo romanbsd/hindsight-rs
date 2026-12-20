@@ -144,6 +144,44 @@ async fn verify_worker_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
     );
 }
 
+async fn verify_page_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
+    let ledger = schema.qualify("_sqlx_migrations");
+    // A deployed schema must pick up the new lookup index on its next migration.
+    let lookup_index = schema.qualify("idx_kp_bank_model_lookup");
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&lookup_index)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    sqlx::query(&format!("DROP INDEX {lookup_index}"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!("DELETE FROM {ledger} WHERE version=7"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.migrate(schema).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&lookup_index)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*) FROM {ledger} WHERE version=7 AND success"
+        ))
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        1
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn baseline_adoption_and_tenancy() {
@@ -187,6 +225,7 @@ async fn baseline_adoption_and_tenancy() {
     );
 
     verify_worker_index_upgrade(&store, &schema).await;
+    verify_page_index_upgrade(&store, &schema).await;
 
     sqlx::query(&format!("DROP TABLE {ledger}"))
         .execute(store.pool())

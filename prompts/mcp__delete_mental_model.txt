@@ -1,0 +1,3 @@
+Delete a mental model.
+
+Permanently removes a mental model and its generated content.

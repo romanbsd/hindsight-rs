@@ -18,10 +18,27 @@ impl From<Error> for ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let error = self.0;
-        let status = match &error {
+pub(crate) fn public_detail(error: &Error) -> serde_json::Value {
+    match error {
+        Error::Validation(value) => value.clone(),
+        Error::BadRequest(message)
+        | Error::NotFound(message)
+        | Error::Conflict(message)
+        | Error::Gone(message)
+        | Error::Unauthorized(message, _)
+        | Error::Forbidden(message)
+        | Error::Overloaded(message)
+        | Error::Upstream(message)
+        | Error::Rejected {
+            reason: message, ..
+        } => json!(message),
+        _ => json!(error.to_string()),
+    }
+}
+
+impl ApiError {
+    pub(crate) fn status(&self) -> StatusCode {
+        match &self.0 {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
@@ -50,25 +67,18 @@ impl IntoResponse for ApiError {
                 }
             }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let error = self.0;
         if status.is_server_error() {
             tracing::error!(error = ?error, "HTTP operation failed");
         }
-        let detail = match &error {
-            Error::Validation(value) => value.clone(),
-            Error::BadRequest(message)
-            | Error::NotFound(message)
-            | Error::Conflict(message)
-            | Error::Gone(message)
-            | Error::Unauthorized(message, _)
-            | Error::Forbidden(message)
-            | Error::Overloaded(message)
-            | Error::Upstream(message)
-            | Error::Rejected {
-                reason: message, ..
-            } => json!(message),
-            _ => json!(error.to_string()),
-        };
+        let detail = public_detail(&error);
         let mut response = (status, Json(json!({"detail":detail}))).into_response();
         if status == StatusCode::SERVICE_UNAVAILABLE {
             response

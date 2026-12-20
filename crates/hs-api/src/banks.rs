@@ -20,11 +20,11 @@ use crate::{
 };
 
 pub(crate) fn register(routes: &mut Routes) {
-    routes.get("/v1/default/banks", list_banks);
-    routes.put("/v1/default/banks/{bank_id}", put_bank);
+    routes.endpoint(&crate::contract::endpoints::LIST_BANKS, list_banks);
+    routes.endpoint(&crate::contract::endpoints::PUT_BANK, put_bank);
     routes.patch("/v1/default/banks/{bank_id}", patch_bank);
-    routes.delete("/v1/default/banks/{bank_id}", local(delete_bank));
-    routes.get("/v1/default/banks/{bank_id}/stats", stats);
+    routes.endpoint(&crate::contract::endpoints::DELETE_BANK, local(delete_bank));
+    routes.endpoint(&crate::contract::endpoints::BANK_STATS, stats);
     routes.post("/v1/default/banks/{bank_id}/health/llm", llm_health);
     routes.get(
         "/v1/default/banks/{bank_id}/stats/memories-timeseries",
@@ -52,7 +52,7 @@ pub(crate) fn register(routes: &mut Routes) {
 
 #[derive(Deserialize)]
 #[serde(default)]
-struct BankListQuery {
+pub(crate) struct BankListQuery {
     q: Option<String>,
     limit: i64,
     offset: i64,
@@ -82,11 +82,19 @@ struct BankListItem {
     matched_aliases: Vec<String>,
 }
 
-async fn list_banks(
+#[derive(Serialize)]
+pub(crate) struct BankListResponse {
+    banks: Vec<BankListItem>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+}
+
+pub(crate) async fn list_banks(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
     ApiQuery(query): ApiQuery<BankListQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<BankListResponse>> {
     let (offset, limit) = crate::query::Paging {
         limit: query.limit,
         offset: query.offset,
@@ -116,9 +124,12 @@ async fn list_banks(
             matched_aliases: row.matched_aliases,
         });
     }
-    Ok(Json(
-        json!({"banks":banks,"total":total,"limit":limit,"offset":query.offset}),
-    ))
+    Ok(Json(BankListResponse {
+        banks,
+        total,
+        limit,
+        offset: query.offset,
+    }))
 }
 
 /// Legacy fields are translated to the corresponding configuration override.
@@ -262,29 +273,44 @@ async fn write_bank(
         hs_store::validate_new_bank_id(&path.bank)?;
     }
     let updates = input.config_updates()?;
+    let profile = write_profile(state, &path.bank, &path.ctx, create, input.name, updates).await?;
+    Ok(Json(profile_payload(profile, true)))
+}
+
+pub(crate) async fn write_profile(
+    state: &AppState,
+    bank: &str,
+    ctx: &RequestContext,
+    create: bool,
+    name: Option<String>,
+    updates: JsonObject,
+) -> ApiResult<hs_core::config::BankProfile> {
     let prepared = state
         .resolver
-        .prepare_bank_profile(&path.bank, updates, &path.ctx)
+        .prepare_bank_profile(bank, updates, ctx)
         .await?;
     let profile = state
         .store
-        .write_bank_profile(
-            &state.schema()?,
-            &path.bank,
-            create,
-            input.name,
-            prepared,
-            &path.ctx,
-        )
+        .write_bank_profile(&state.schema()?, bank, create, name, prepared, ctx)
         .await?;
-    state.resolver.invalidate_bank(&path.bank, &path.ctx).await;
-    let mission = profile.mission.unwrap_or_default();
-    Ok(Json(json!({
-        "bank_id":path.bank,"name":profile.name.unwrap_or_else(||path.bank.clone()),
-        "disposition":profile.disposition,"mission":mission,"background":mission
-    })))
+    state.resolver.invalidate_bank(bank, ctx).await;
+    Ok(profile)
 }
-async fn delete_bank(State(state): State<Arc<AppState>>, path: BankPath) -> ApiResult<Json<Value>> {
+
+pub(crate) fn profile_payload(profile: hs_core::config::BankProfile, background: bool) -> Value {
+    let mission = profile.mission.unwrap_or_default();
+    let mut value = json!({"bank_id":profile.bank_id,"name":profile.name.unwrap_or_else(||profile.bank_id.clone()),
+        "disposition":profile.disposition,"mission":mission});
+    if background {
+        value["background"] = json!(mission);
+    }
+    value
+}
+
+pub(crate) async fn delete_bank(
+    State(state): State<Arc<AppState>>,
+    path: BankPath,
+) -> ApiResult<Json<Value>> {
     let count = state
         .store
         .delete_bank_counted(&state.schema()?, &path.bank)
@@ -295,11 +321,11 @@ async fn delete_bank(State(state): State<Arc<AppState>>, path: BankPath) -> ApiR
 }
 
 #[derive(Default, Deserialize)]
-struct StatsQuery {
+pub(crate) struct StatsQuery {
     #[serde(default, rename = "refresh")]
     _refresh: bool,
 }
-async fn stats(
+pub(crate) async fn stats(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(_): ApiQuery<StatsQuery>,

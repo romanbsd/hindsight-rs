@@ -1,0 +1,10 @@
+
+            Soft-retire a memory unit (or restore a previously retired one).
+
+            Invalidating moves the fact out of the active set: it's excluded from
+            recall, consolidation, and the knowledge graph, its links are pruned, and
+            its derived observations are recomputed without it — but it's kept for
+            audit and is fully reversible. Pass restore=True to bring it back.
+
+            Only raw world/experience facts can be invalidated; observations are derived.
+    

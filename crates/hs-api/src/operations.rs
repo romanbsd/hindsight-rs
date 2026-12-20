@@ -29,13 +29,13 @@ use crate::{
 type Reply = ApiResult<Json<Value>>;
 
 pub(crate) fn register(routes: &mut Routes) {
-    routes.get("/v1/default/banks/{bank_id}/operations", list_operations);
-    routes.get(
-        "/v1/default/banks/{bank_id}/operations/{operation_id}",
-        get_operation,
+    routes.endpoint(
+        &crate::contract::endpoints::LIST_OPERATIONS,
+        list_operations,
     );
-    routes.delete(
-        "/v1/default/banks/{bank_id}/operations/{operation_id}",
+    routes.endpoint(&crate::contract::endpoints::GET_OPERATION, get_operation);
+    routes.endpoint(
+        &crate::contract::endpoints::CANCEL_OPERATION,
         local(cancel_operation),
     );
     routes.post(
@@ -192,7 +192,7 @@ fn operation_list_item(op: &OperationView) -> OperationListItem<'_> {
 }
 
 #[derive(Serialize)]
-struct OperationsPage<'a> {
+pub(crate) struct OperationsPage<'a> {
     bank_id: &'a str,
     total: i64,
     limit: i64,
@@ -201,7 +201,7 @@ struct OperationsPage<'a> {
 }
 
 #[derive(Serialize)]
-struct OperationDetail<'a> {
+pub(crate) struct OperationDetail<'a> {
     #[serde(flatten)]
     common: CommonOperation<'a>,
     result_metadata: &'a JsonObject,
@@ -211,7 +211,7 @@ struct OperationDetail<'a> {
 
 #[derive(Deserialize)]
 #[serde(default)]
-struct OperationsQuery {
+pub(crate) struct OperationsQuery {
     status: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -231,10 +231,19 @@ impl Default for OperationsQuery {
     }
 }
 async fn list_operations(
+    state: State<Arc<AppState>>,
+    path: BankPath,
+    query: ApiQuery<OperationsQuery>,
+) -> ApiResult<axum::response::Response> {
+    list_operations_with(state, path, query, |page| Ok(Json(page).into_response())).await
+}
+
+pub(crate) async fn list_operations_with<T>(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<OperationsQuery>,
-) -> ApiResult<axum::response::Response> {
+    project: impl FnOnce(OperationsPage<'_>) -> ApiResult<T>,
+) -> ApiResult<T> {
     path.require_bank()?;
     let (limit, offset) = page(query.limit, query.offset, 1, 100)?;
     let (total, operations) = state
@@ -249,27 +258,41 @@ async fn list_operations(
         )
         .await?;
     let operations: Vec<_> = operations.iter().map(operation_list_item).collect();
-    Ok(Json(OperationsPage {
+    project(OperationsPage {
         bank_id: &path.bank,
         total,
         limit,
         offset,
         operations,
     })
-    .into_response())
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct OperationQuery {
+pub(crate) struct OperationQuery {
     #[serde(rename = "include_payload")]
     _include_payload: bool,
 }
 async fn get_operation(
+    state: State<Arc<AppState>>,
+    path: BankPath,
+    query: ApiQuery<OperationQuery>,
+) -> ApiResult<axum::response::Response> {
+    get_operation_with(state, path, query, |detail| {
+        Ok(match detail {
+            Ok(detail) => Json(detail).into_response(),
+            Err(missing) => Json(missing).into_response(),
+        })
+    })
+    .await
+}
+
+pub(crate) async fn get_operation_with<T>(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(_): ApiQuery<OperationQuery>,
-) -> ApiResult<axum::response::Response> {
+    project: impl FnOnce(Result<OperationDetail<'_>, Value>) -> ApiResult<T>,
+) -> ApiResult<T> {
     let id = operation_id(&path)?;
     let Some((op, child_rows)) = state
         .store
@@ -281,12 +304,12 @@ async fn get_operation(
         )
         .await?
     else {
-        return Ok(Json(
+        return project(Err(
             json!({"operation_id":id,"id":id,"status":"not_found","operation_type":null,"task_type":null,
             "created_at":null,"updated_at":null,"started_at":null,"completed_at":null,"error_message":null,
             "mental_model_id":null,"retry_count":null,"next_retry_at":null,"progress":null,"details":null,
             "result_metadata":null,"child_operations":null,"task_payload":null}),
-        ).into_response());
+        ));
     };
     let started_at = op
         .started_at
@@ -299,13 +322,12 @@ async fn get_operation(
         )
         .min();
     // D-091: never expose the persisted task payload.
-    Ok(Json(OperationDetail {
+    project(Ok(OperationDetail {
         common: CommonOperation::new(&op, started_at),
         result_metadata: &op.result_metadata,
         task_payload: (),
         child_operations: child_rows.as_deref(),
-    })
-    .into_response())
+    }))
 }
 
 async fn check_operation_change(
@@ -337,7 +359,7 @@ async fn check_operation_change(
     .into())
 }
 
-async fn cancel_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
+pub(crate) async fn cancel_operation(State(state): State<Arc<AppState>>, path: BankPath) -> Reply {
     let id = operation_id(&path)?;
     let changed = state
         .engine

@@ -1,0 +1,4 @@
+List available memory banks, most recently written first.
+
+Use this tool to discover what memory banks exist in the system.
+Each bank is an isolated memory store (like a separate "brain").

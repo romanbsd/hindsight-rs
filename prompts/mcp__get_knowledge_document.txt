@@ -1,0 +1,1 @@
+Get a knowledge-bank document with all its passages, in order.

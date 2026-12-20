@@ -1,0 +1,3 @@
+Create a folder in the pages.
+
+Folders group pages; they hold no content of their own.

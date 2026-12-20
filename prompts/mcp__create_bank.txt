@@ -1,0 +1,4 @@
+Create a new memory bank or get an existing one.
+
+Memory banks are isolated stores - each one is like a separate "brain" for a user/agent.
+Banks are auto-created with default settings if they don't exist.

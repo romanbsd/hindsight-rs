@@ -1,0 +1,3 @@
+List async operations for a memory bank.
+
+Operations track background tasks like retain processing, mental model refresh, etc.

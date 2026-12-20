@@ -22,7 +22,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-type Job = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + 'static>> + Send>;
+type LocalFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
+type Job = Box<dyn FnOnce() -> Option<LocalFuture> + Send>;
 const ACTIVE_LIMIT: usize = 256;
 const QUEUE_LIMIT: usize = 256;
 
@@ -65,39 +66,60 @@ impl LocalExecutor {
         Ok(())
     }
 
-    async fn call<F, Fut>(&self, factory: F) -> Response
+    pub(crate) async fn call<F, Fut>(&self, factory: F) -> Response
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Response> + 'static,
     {
-        let (mut sender, receiver) = oneshot::channel();
-        let span = tracing::Span::current();
-        let job: Job = Box::new(move || {
-            Box::pin(
-                async move {
-                    tokio::select! {
-                        response=factory()=>{let _=sender.send(response);},
-                        ()=sender.closed()=>{}
-                    }
-                }
-                .instrument(span),
-            )
-        });
+        match self.execute(factory).await {
+            Ok(response) => response,
+            Err(error) => ApiError(error).into_response(),
+        }
+    }
+
+    pub(crate) async fn execute<T, F, Fut>(&self, factory: F) -> hs_core::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = T> + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let job = deferred_job(sender, factory, tracing::Span::current());
         if !tokio::time::timeout(Duration::from_secs(5), self.sender.send(job))
             .await
             .is_ok_and(|result| result.is_ok())
         {
-            return ApiError(Error::Overloaded("HTTP operation executor is busy".into()))
-                .into_response();
+            return Err(Error::Overloaded("HTTP operation executor is busy".into()));
         }
-        match receiver.await {
-            Ok(response) => response,
-            Err(_) => ApiError(Error::Other(anyhow::anyhow!(
-                "HTTP operation executor stopped"
-            )))
-            .into_response(),
-        }
+        receiver
+            .await
+            .map_err(|_| Error::Other(anyhow::anyhow!("HTTP operation executor stopped")))
     }
+}
+
+fn deferred_job<T, F, Fut>(mut sender: oneshot::Sender<T>, factory: F, span: tracing::Span) -> Job
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = T> + 'static,
+{
+    Box::new(move || {
+        if sender.is_closed() {
+            return None;
+        }
+        Some(Box::pin(
+            async move {
+                if sender.is_closed() {
+                    return;
+                }
+                tokio::select! {
+                    response=factory()=>{let _=sender.send(response);},
+                    ()=sender.closed()=>{}
+                }
+            }
+            .instrument(span),
+        ))
+    })
 }
 
 async fn dispatch(mut receiver: mpsc::Receiver<Job>, stop: CancellationToken) {
@@ -106,7 +128,9 @@ async fn dispatch(mut receiver: mpsc::Receiver<Job>, stop: CancellationToken) {
         tokio::select! {
             ()=stop.cancelled()=>{receiver.close();break;}
             job=receiver.recv(),if active.len()<ACTIVE_LIMIT=>{
-                if let Some(job)=job {active.spawn_local(job());}else{break;}
+                if let Some(job)=job {
+                    if let Some(future) = job() { active.spawn_local(future); }
+                }else{break;}
             }
             result=active.join_next(),if !active.is_empty()=>{
                 if let Some(Err(error))=result {tracing::error!(%error,"HTTP operation task failed");}
@@ -144,8 +168,9 @@ macro_rules! local_handler {
             type Future=Pin<Box<dyn Future<Output=Response>+Send>>;
             fn call(self,request:Request,state:Arc<AppState>)->Self::Future{
                 Box::pin(async move{
-                    let executor=state.local_executor.clone();
-                    executor.call(move||async move{
+                    let worker_state=state.clone();
+                    state.local_executor.call(move||async move{
+                        let state=worker_state;
                         let (mut parts,body)=request.into_parts();
                         $(
                             let $part=match $part::from_request_parts(&mut parts,&state).await{
@@ -174,6 +199,32 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use tokio::sync::Notify;
+    #[tokio::test]
+    async fn cancelled_queued_job_never_constructs_its_future() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (sender, mut queued) = mpsc::channel(1);
+        let executor = LocalExecutor {
+            sender,
+            shutdown: CancellationToken::new(),
+            task: Arc::new(Mutex::new(None)),
+        };
+        let constructed = Arc::new(AtomicBool::new(false));
+        let flag = constructed.clone();
+        let caller = tokio::spawn(async move {
+            executor
+                .execute(move || {
+                    flag.store(true, Ordering::SeqCst);
+                    std::future::ready(())
+                })
+                .await
+        });
+        let job = queued.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(job().is_none());
+        assert!(!constructed.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn local_tasks_can_be_cancelled_and_drained() {
         let executor = LocalExecutor::new().unwrap();
@@ -423,5 +474,62 @@ mod pass_benchmark {
         .execute(store.pool())
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cancelled_benchmark {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn previous_job(mut sender: oneshot::Sender<()>) -> Job {
+        let span = tracing::Span::current();
+        Box::new(move || {
+            Some(Box::pin(
+                async move {
+                    if sender.is_closed() {
+                        return;
+                    }
+                    tokio::select! {
+                        ()=std::future::ready(())=>{let _=sender.send(());},
+                        ()=sender.closed()=>{}
+                    }
+                }
+                .instrument(span),
+            ))
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark of cancelling already queued MCP local work"]
+    async fn benchmark_mcp_pass3_cancelled_jobs() {
+        LocalSet::new().run_until(async {
+            for count in [1000,10000] {
+                for cancelled_percent in [0,50,100] {
+                    let mut times=[Vec::new(),Vec::new()];
+                    for round in 0..5 {
+                        for skip in [round%2==0,round%2!=0] {
+                            let mut kept=Vec::new();
+                            let jobs=(0..count).map(|index| {
+                                let (sender,receiver)=oneshot::channel();
+                                if index % 100 < cancelled_percent {drop(receiver);} else {kept.push(receiver);}
+                                if skip {deferred_job(sender,||std::future::ready(()),tracing::Span::current())}else{previous_job(sender)}
+                            }).collect::<Vec<_>>();
+                            let start=Instant::now();
+                            let mut active=JoinSet::new();
+                            for job in jobs {
+                                if let Some(future)=job() {black_box(active.spawn_local(future));}
+                                if active.len()>=ACTIVE_LIMIT {active.join_next().await.unwrap().unwrap();}
+                            }
+                            while let Some(result)=active.join_next().await {result.unwrap();}
+                            times[usize::from(skip)].push(start.elapsed());
+                            for receiver in kept {receiver.await.unwrap();}
+                        }
+                    }
+                    for sample in &mut times { sample.sort(); }
+                    eprintln!("pass3 17 {count} queued jobs cancelled {cancelled_percent}% previous -> skip {:?} -> {:?}",times[0][2],times[1][2]);
+                }
+            }
+        }).await;
     }
 }

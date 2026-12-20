@@ -184,7 +184,7 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | Async runtime | `tokio`, `tokio-util` (CancellationToken), `futures` | |
 | HTTP server | `axum` 0.8, `tower`, `tower-http` (trace, cors, compression-gzip, request-id, limit) | |
 | OpenAPI | `utoipa` 5, `utoipa-axum` 0.2 | Must reproduce `reference/openapi.json`. |
-| MCP | `rmcp` 3.x (`server`, `transport-streamable-http-server`, `macros`) | Official SDK. |
+| MCP | `rmcp` 3.16.x (`server`, `transport-streamable-http-server`, `transport-io`) | Official SDK. |
 | Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `time`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. Convert SQLx timestamps to Jiff at the store boundary. |
 | Vectors | `pgvector` 0.4 (`sqlx`, `halfvec` features) | PostgreSQL vector binding. |
 | LLM clients | `rig-core` 0.47 with `rig-reqwest` and optional `rig-vertexai` | Native Rig models, requests and provider responses (doc 03). |

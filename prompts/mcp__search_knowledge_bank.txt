@@ -1,0 +1,2 @@
+Search a knowledge bank's documents by meaning. Returns the best passages first, each
+with the text around it, as many as fit in max_tokens.

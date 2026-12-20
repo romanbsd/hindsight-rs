@@ -1,0 +1,4 @@
+Update a memory bank's configuration.
+
+Updates the bank's name and/or any bank-level configuration fields.
+Only provided fields will be updated; omitted fields remain unchanged.

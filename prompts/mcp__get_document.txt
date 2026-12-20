@@ -1,0 +1,3 @@
+Get a specific document by ID.
+
+Returns document metadata and associated memory information.

@@ -867,17 +867,19 @@ mod tests {
             }
         }
         let labels = normalize::LabelRules::compile(None);
-        for config in [
-            HindsightConfig {
-                llm_output_language: Some("French".into()),
-                ..Default::default()
-            },
-            HindsightConfig {
-                retain_extraction_mode: "custom".into(),
-                retain_custom_instructions: Some("Keep names verbatim.".into()),
-                ..Default::default()
-            },
-        ] {
+        for custom in [false, true] {
+            let config = if custom {
+                HindsightConfig {
+                    retain_extraction_mode: "custom".into(),
+                    retain_custom_instructions: Some("Keep names verbatim.".into()),
+                    ..Default::default()
+                }
+            } else {
+                HindsightConfig {
+                    llm_output_language: Some("French".into()),
+                    ..Default::default()
+                }
+            };
             let expected = ExtractionPrompt::build(&config, &labels).unwrap().unwrap();
             let shared = ExtractionPrompt::shared(&config, &labels).unwrap().unwrap();
             assert_eq!(shared.system, expected.system);

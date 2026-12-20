@@ -1,0 +1,4 @@
+List knowledge banks, newest first.
+
+A knowledge bank stores documents as they are (text, PDFs, images, audio, video) and
+finds passages in them by meaning. Unlike a memory bank it does not extract facts.

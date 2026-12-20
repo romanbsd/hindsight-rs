@@ -12,12 +12,34 @@ use crate::{Error, Result};
 /// digits when microseconds are present and an explicit UTC offset.
 #[must_use]
 pub fn isoformat_utc(value: Timestamp) -> String {
-    let zoned = value.to_zoned_datetime(TimeZone::UTC);
-    if zoned.datetime().time().subsec_nanosecond() / 1000 == 0 {
-        zoned.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
-    } else {
-        zoned.strftime("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string()
+    isoformat_zoned(value, &TimeZone::UTC)
+}
+
+/// Format an instant in the requested timezone using Python's ISO format.
+///
+/// # Panics
+/// A failure writing to the in-memory `String` is an unreachable invariant violation.
+#[must_use]
+pub fn isoformat_zoned(value: Timestamp, timezone: &TimeZone) -> String {
+    use jiff::fmt::temporal::DateTimePrinter;
+    const SECONDS: DateTimePrinter = DateTimePrinter::new().precision(Some(0));
+    const MICROS: DateTimePrinter = DateTimePrinter::new().precision(Some(6));
+    let zoned = value.to_zoned_datetime(timezone.clone());
+    let micros = zoned.subsec_nanosecond() / 1000;
+    // The strftime representation also covers historical second offsets and
+    // years outside Python's datetime range, so keep that exact fallback.
+    if zoned.year() <= 0 || zoned.offset().seconds() % 60 != 0 {
+        if micros == 0 {
+            return zoned.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        }
+        return zoned.strftime("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string();
     }
+    let mut text = String::with_capacity(32);
+    let printer = if micros == 0 { &SECONDS } else { &MICROS };
+    printer
+        .print_timestamp_with_offset(&value, zoned.offset(), &mut text)
+        .expect("writing the timestamp to a String is infallible");
+    text
 }
 
 /// Serialize an optional instant using the public API's UTC datetime format.
@@ -396,5 +418,32 @@ mod isoformat_tests {
             isoformat_utc(fractional),
             "2025-01-01T00:00:00.100000+00:00"
         );
+    }
+
+    #[test]
+    fn zoned_isoformat_preserves_seconds_and_historical_offsets() {
+        for zone in ["UTC", "America/New_York", "Asia/Kathmandu", "Europe/Paris"] {
+            let timezone = TimeZone::get(zone).unwrap();
+            for input in [
+                "-000001-01-02T03:04:05Z",
+                "1880-01-02T03:04:05.123456789Z",
+                "1969-12-31T23:59:59.999999999Z",
+                "2026-11-01T05:30:00.000000001Z",
+                "2026-11-01T06:30:00.123456789Z",
+            ] {
+                let timestamp: Timestamp = input.parse().unwrap();
+                let zoned = timestamp.to_zoned_datetime(timezone.clone());
+                let format = if zoned.subsec_nanosecond() / 1000 == 0 {
+                    "%Y-%m-%dT%H:%M:%S%:z"
+                } else {
+                    "%Y-%m-%dT%H:%M:%S%.6f%:z"
+                };
+                assert_eq!(
+                    isoformat_zoned(timestamp, &timezone),
+                    zoned.strftime(format).to_string(),
+                    "{zone}: {input}"
+                );
+            }
+        }
     }
 }

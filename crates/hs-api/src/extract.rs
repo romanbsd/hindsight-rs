@@ -24,11 +24,66 @@ impl Ignored {
     }
 }
 
+/// Bank ID resolved against the current schema for this request.
+pub(crate) struct ResolvedBank {
+    pub bank: String,
+    pub identity: Option<(uuid::Uuid, String)>,
+}
+impl ResolvedBank {
+    pub async fn resolve(state: &AppState, bank: &str) -> ApiResult<Self> {
+        Ok(
+            match state.store.resolve_bank(&state.schema()?, bank).await? {
+                Some((bank, internal_id, kind)) => Self {
+                    bank,
+                    identity: Some((internal_id, kind)),
+                },
+                None => Self {
+                    bank: bank.to_owned(),
+                    identity: None,
+                },
+            },
+        )
+    }
+    pub fn is_knowledge(&self) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|(_, kind)| kind == "knowledge")
+    }
+    pub fn into_path(self, ctx: RequestContext, params: PathParams) -> BankPath {
+        BankPath {
+            bank: self.bank,
+            ctx,
+            params,
+            exists: self.identity.is_some(),
+        }
+    }
+}
+
+/// Common MCP paths have zero or one parameter. HTTP paths can carry arbitrary
+/// named parameters, including those used by the wider HTTP surface.
+#[derive(Default)]
+pub(crate) enum PathParams {
+    #[default]
+    None,
+    Single(&'static str, String),
+    Http(BTreeMap<String, String>),
+}
+
+impl PathParams {
+    fn get(&self, key: &str) -> Option<&str> {
+        match self {
+            Self::Single(name, value) if *name == key => Some(value),
+            Self::Http(params) => params.get(key).map(String::as_str),
+            _ => None,
+        }
+    }
+}
+
 /// Canonical bank ID, resource path parameters and request context.
 pub(crate) struct BankPath {
     pub bank: String,
     pub ctx: RequestContext,
-    pub params: BTreeMap<String, String>,
+    params: PathParams,
     pub exists: bool,
 }
 impl BankPath {
@@ -49,7 +104,6 @@ impl BankPath {
     pub fn name(&self, key: &str) -> ApiResult<&str> {
         self.params
             .get(key)
-            .map(String::as_str)
             .ok_or_else(|| validation(json!(["path", key]), "Field required", "missing"))
     }
 }
@@ -70,20 +124,11 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
             .get::<RequestContext>()
             .cloned()
             .unwrap_or_default();
-        let schema = state.schema()?;
-        let resolved = state.store.resolve_bank(&schema, &bank).await?;
-        let exists = resolved.is_some();
-        let bank = match resolved {
-            Some((canonical, _, kind)) if kind == "memory" => canonical,
-            Some(_) => return Err(Error::BadRequest("Expected a memory bank".into()).into()),
-            None => bank,
-        };
-        Ok(Self {
-            bank,
-            ctx,
-            params,
-            exists,
-        })
+        let resolved = ResolvedBank::resolve(state, &bank).await?;
+        if resolved.is_knowledge() {
+            return Err(Error::BadRequest("Expected a memory bank".into()).into());
+        }
+        Ok(resolved.into_path(ctx, PathParams::Http(params)))
     }
 }
 
@@ -136,7 +181,7 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for ApiJson<T> {
                 status: error.status().as_u16(),
                 reason: error.body_text(),
             })?;
-        let mut value = if bytes.is_empty() {
+        let value = if bytes.is_empty() {
             if op.is_some_and(|op| op.body_required) {
                 return Err(validation(json!(["body"]), "Field required", "missing"));
             }
@@ -145,6 +190,16 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for ApiJson<T> {
             serde_json::from_slice(&bytes)
                 .map_err(|error| validation(json!(["body"]), error.to_string(), "json_invalid"))?
         };
+        Self::from_value(value, op, ignored)
+    }
+}
+
+impl<T: DeserializeOwned> ApiJson<T> {
+    pub(crate) fn from_value(
+        mut value: Value,
+        op: Option<&contract::Operation>,
+        ignored: Option<Ignored>,
+    ) -> ApiResult<Self> {
         if let Some(props) = op.and_then(|op| op.body_fields)
             && let Some(fields) = value.as_object_mut()
         {
@@ -225,6 +280,95 @@ impl<T: DeserializeOwned + Send> FromRequestParts<Arc<AppState>> for ApiQuery<T>
     }
 }
 
+impl<T: DeserializeOwned> ApiQuery<T> {
+    pub(crate) fn from_values(
+        mut args: serde_json::Map<String, Value>,
+        operation: Option<&contract::Operation>,
+    ) -> ApiResult<Self> {
+        use contract::QueryKind;
+        let mut error = None;
+        args.retain(|key, value| {
+            let Some(parameter) = operation
+                .and_then(|op| op.parameters.get(key.as_str()))
+                .and_then(Option::as_ref)
+            else {
+                return false;
+            };
+            if error.is_some() {
+                return false;
+            }
+            let parsed = match (parameter.kind, std::mem::take(value)) {
+                (_, Value::Null) => return false,
+                (_, Value::Array(array)) if array.is_empty() => return false,
+                (QueryKind::Array, Value::Array(mut array)) => {
+                    for item in &mut array {
+                        if !item.is_string() {
+                            *item = Value::String(query_text(std::mem::take(item)));
+                        }
+                    }
+                    Ok(Value::Array(array))
+                }
+                (QueryKind::Array, value) => {
+                    Ok(Value::Array(vec![Value::String(query_text(value))]))
+                }
+                (kind, Value::Array(array)) => array
+                    .into_iter()
+                    .try_fold(Value::Null, |_, value| query_scalar(kind, value)),
+                (kind, value) => query_scalar(kind, value),
+            };
+            match parsed {
+                Ok(parsed) => {
+                    *value = parsed;
+                    true
+                }
+                Err((message, kind)) => {
+                    error = Some(QueryError {
+                        key: key.clone(),
+                        message,
+                        kind,
+                    });
+                    false
+                }
+            }
+        });
+        if let Some(error) = error {
+            return Err(error.response());
+        }
+        finish_query(args, operation)
+            .map_err(QueryError::response)
+            .and_then(|value| deserialize(value, "query"))
+            .map(Self)
+    }
+}
+
+fn query_text(value: Value) -> String {
+    match value {
+        Value::String(value) => value,
+        other => other.to_string(),
+    }
+}
+
+fn query_scalar(
+    kind: contract::QueryKind,
+    value: Value,
+) -> Result<Value, (&'static str, &'static str)> {
+    use contract::QueryKind;
+    match (kind, value) {
+        (QueryKind::Integer, Value::Number(number)) if number.is_i64() => Ok(Value::Number(number)),
+        (QueryKind::Boolean, Value::Bool(value)) => Ok(Value::Bool(value)),
+        (QueryKind::Integer, value) => query_text(value)
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| ("Invalid integer", "int_parsing")),
+        (QueryKind::Boolean, value) => match query_text(value).to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" | "t" | "y" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" | "off" | "f" | "n" => Ok(Value::Bool(false)),
+            _ => Err(("Invalid boolean", "bool_parsing")),
+        },
+        (_, value) => Ok(Value::String(query_text(value))),
+    }
+}
+
 fn parse_query(
     parts: &Parts,
     operation: Option<&contract::Operation>,
@@ -249,27 +393,16 @@ fn parse_query(
         if error.is_some() {
             continue;
         }
-        let parsed = match parameter.kind {
-            QueryKind::Integer => value
-                .parse::<i64>()
-                .map(Value::from)
-                .map_err(|_| ("Invalid integer", "int_parsing")),
-            QueryKind::Boolean => match value.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" | "t" | "y" => Ok(Value::Bool(true)),
-                "false" | "0" | "no" | "off" | "f" | "n" => Ok(Value::Bool(false)),
-                _ => Err(("Invalid boolean", "bool_parsing")),
-            },
-            QueryKind::Array => {
-                let entry = values
-                    .entry(key.into_owned())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(array) = entry.as_array_mut() {
-                    array.push(Value::String(value.into_owned()));
-                }
-                continue;
+        if matches!(parameter.kind, QueryKind::Array) {
+            let entry = values
+                .entry(key.into_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(array) = entry.as_array_mut() {
+                array.push(Value::String(value.into_owned()));
             }
-            QueryKind::Text => Ok(Value::String(value.into_owned())),
-        };
+            continue;
+        }
+        let parsed = query_scalar(parameter.kind, Value::String(value.into_owned()));
         match parsed {
             Ok(parsed) => {
                 values.insert(key.into_owned(), parsed);
@@ -291,6 +424,13 @@ fn parse_query(
     if let Some(error) = error {
         return Err(error);
     }
+    finish_query(values, operation)
+}
+
+fn finish_query(
+    mut values: serde_json::Map<String, Value>,
+    operation: Option<&contract::Operation>,
+) -> std::result::Result<Value, QueryError> {
     if let Some(operation) = operation {
         for &key in &operation.required_query_fields {
             if !values.contains_key(key) {
@@ -301,10 +441,8 @@ fn parse_query(
                 });
             }
         }
-        for (&key, parameter) in &operation.parameters {
-            if let Some(default) = parameter.as_ref().and_then(|param| param.default)
-                && !values.contains_key(key)
-            {
+        for &(key, default) in &operation.query_defaults {
+            if !values.contains_key(key) {
                 values.insert(key.to_owned(), default.clone());
             }
         }
@@ -368,5 +506,43 @@ mod body_benchmark {
         let duplicate = br#"{"items":[],"async":false,"async":true}"#;
         assert!(retained(duplicate).r#async);
         assert!(serde_json::from_slice::<Body>(duplicate).is_err());
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[test]
+    fn direct_query_preserves_http_repeated_values_and_defaults() {
+        let op = contract::operation("/v1/default/banks/{bank_id}/memories/list", "get");
+        let request = axum::http::Request::builder()
+            .uri("/v1/default/banks/b/memories/list?tags=alpha&tags=two+words&limit=18&offset=2&q=Rust")
+            .body(()).unwrap();
+        let (parts, ()) = request.into_parts();
+        let expected = parse_query(&parts, op, None)
+            .map_err(QueryError::response)
+            .unwrap();
+        let actual = ApiQuery::<Value>::from_values(
+            json!({"tags":["alpha","two words"],"limit":18,"offset":2,"q":"Rust","extra":"ignored"}).as_object().unwrap().clone(), op
+        ).unwrap().0;
+        assert_eq!(actual, expected);
+        let args = json!({"limit":[1,"oops",2]}).as_object().unwrap().clone();
+        assert!(ApiQuery::<Value>::from_values(args, op).is_err());
+        let args = json!({"tags":[],"offset":null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (parts, ()) = axum::http::Request::builder()
+            .uri("/v1/default/banks/b/memories/list")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            ApiQuery::<Value>::from_values(args, op).unwrap().0,
+            parse_query(&parts, op, None)
+                .map_err(QueryError::response)
+                .unwrap()
+        );
     }
 }

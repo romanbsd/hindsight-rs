@@ -1,0 +1,19 @@
+
+            Edit a memory unit to correct what was extracted.
+
+            Pass any of text / context / occurred_start / occurred_end / mentioned_at /
+            fact_type / entities. For context and the dates, "" clears the field and omitting it
+            leaves it unchanged; entities replaces the fact's entity set ([] detaches
+            all). The memory is re-embedded and its derived observations, links, and
+            graph are recomputed automatically.
+
+            resolve_entities controls how the names in entities are matched. The
+            default True behaves like retain and may resolve a name onto a similar
+            entity that already exists, which silently discards a correction when the
+            bank holds a near-duplicate name. Pass False whenever you are correcting a
+            fact deliberately: an existing entity is then reused only on a
+            case-insensitive name match, and any other name becomes its own entity.
+
+            Only raw world/experience facts can be edited; observations are derived.
+            To retire or restore a fact, use invalidate_memory instead.
+    

@@ -1,0 +1,1 @@
+Delete a document from a knowledge bank, with its passages and stored file.

@@ -1,0 +1,5 @@
+Find pages by relevance (hybrid keyword + semantic search).
+
+Searches page names and content, returning ranked pages with a short
+snippet each. Read a hit in full with get_page. This searches
+the curated pages only — use recall to search raw memories.

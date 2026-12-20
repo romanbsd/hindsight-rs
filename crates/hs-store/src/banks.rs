@@ -490,8 +490,7 @@ impl PgStore {
         let banks = s.qualify("banks");
         sqlx::query_as(&format!(
             "SELECT bank_id,internal_id,kind FROM {banks}
-            WHERE bank_id=coalesce((SELECT bank_id FROM {aliases} WHERE alias=$1),
-                                   (SELECT bank_id FROM {banks} WHERE bank_id=$1))"
+            WHERE bank_id=coalesce((SELECT bank_id FROM {aliases} WHERE alias=$1),$1)"
         ))
         .bind(id)
         .fetch_optional(&mut *self.acquire().await?)

@@ -86,6 +86,13 @@ pub fn render_prompt_preview(
     })
 }
 
+#[derive(Default)]
+struct ReflectInputs<'a> {
+    config: Option<&'a HindsightConfig>,
+    tags: Option<&'a hs_store::tags::TagFilter>,
+    directives_only: bool,
+}
+
 impl MemoryEngine {
     /// Reflect using the configured LLM, bank profile, directives and bounded
     /// read-only retrieval tools.
@@ -100,7 +107,35 @@ impl MemoryEngine {
         request: ReflectRequest,
         ctx: &RequestContext,
     ) -> Result<ReflectResponse> {
-        self.reflect_with_inputs(bank, request, ctx, None).await
+        self.reflect_with_inputs(bank, request, ctx, ReflectInputs::default())
+            .await
+    }
+
+    /// Reflect with the configuration already resolved for the current request.
+    /// When `directives_only` is set without full evidence, the returned evidence
+    /// contains the applied directives and omits memory and page citations.
+    ///
+    /// # Errors
+    /// Returns the same errors as reflect.
+    pub async fn reflect_with_config(
+        &self,
+        bank: &str,
+        request: ReflectRequest,
+        ctx: &RequestContext,
+        config: &HindsightConfig,
+        directives_only: bool,
+    ) -> Result<ReflectResponse> {
+        self.reflect_with_inputs(
+            bank,
+            request,
+            ctx,
+            ReflectInputs {
+                config: Some(config),
+                directives_only,
+                ..ReflectInputs::default()
+            },
+        )
+        .await
     }
 
     // A refresh has already resolved bank configuration and the exact tag
@@ -113,15 +148,24 @@ impl MemoryEngine {
         config: &HindsightConfig,
         tags: &hs_store::tags::TagFilter,
     ) -> Result<ReflectResponse> {
-        self.reflect_with_inputs(bank, request, ctx, Some((config, tags)))
-            .await
+        self.reflect_with_inputs(
+            bank,
+            request,
+            ctx,
+            ReflectInputs {
+                config: Some(config),
+                tags: Some(tags),
+                directives_only: false,
+            },
+        )
+        .await
     }
     async fn reflect_with_inputs(
         &self,
         bank: &str,
         request: ReflectRequest,
         ctx: &RequestContext,
-        resolved: Option<(&HindsightConfig, &hs_store::tags::TagFilter)>,
+        inputs: ReflectInputs<'_>,
     ) -> Result<ReflectResponse> {
         let ctx = self.context(ctx);
         ctx.check_cancelled()?;
@@ -134,7 +178,7 @@ impl MemoryEngine {
         );
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(timeout, self.reflect_inner(bank, request, &ctx, resolved)) => {
+            result = tokio::time::timeout(timeout, self.reflect_inner(bank, request, &ctx, inputs)) => {
                 result.map_err(|_| Error::Upstream("Reflect exceeded its wall-clock timeout".into()))?
             }
         }
@@ -146,7 +190,7 @@ impl MemoryEngine {
         bank: &str,
         mut request: ReflectRequest,
         ctx: &RequestContext,
-        resolved: Option<(&HindsightConfig, &hs_store::tags::TagFilter)>,
+        inputs: ReflectInputs<'_>,
     ) -> Result<ReflectResponse> {
         validate(&request)?;
         let structured = structured_schema(
@@ -158,7 +202,7 @@ impl MemoryEngine {
         let request = &request;
         let schema = self.schema(ctx)?;
         let owned_config;
-        let (config, profile) = if let Some((config, _)) = resolved {
+        let (config, profile) = if let Some(config) = inputs.config {
             (config, self.store.get_bank_profile(&schema, bank).await?)
         } else {
             let (config, profile) = tokio::try_join!(
@@ -194,7 +238,7 @@ impl MemoryEngine {
             request.created_after,
             request.created_before,
         );
-        if let Some((_, tags)) = resolved {
+        if let Some(tags) = inputs.tags {
             filter.tags = tags.clone();
         } else {
             filter = self.resolve_recall_filter(&schema, bank, filter).await?;
@@ -249,7 +293,7 @@ impl MemoryEngine {
             pending: state.pending,
         };
         let agent = Agent::new(slot, model, config, prompts, tools).await?;
-        agent.finish(structured).await
+        agent.finish(structured, inputs.directives_only).await
     }
 }
 
@@ -509,7 +553,11 @@ impl<'a> Agent<'a> {
         })
     }
 
-    async fn finish(mut self, structured: Option<PreparedExtraction>) -> Result<ReflectResponse> {
+    async fn finish(
+        mut self,
+        structured: Option<PreparedExtraction>,
+        directives_only: bool,
+    ) -> Result<ReflectResponse> {
         let (text, citation) = self.run().await?;
         let Self {
             mut completion,
@@ -521,10 +569,16 @@ impl<'a> Agent<'a> {
             mut evidence,
             ..
         } = self;
-        let based_on =
-            completion.request.include.facts.map(|_| {
-                evidence.based_on(citation.as_ref(), std::mem::take(&mut prompts.directives))
-            });
+        let based_on = if completion.request.include.facts.is_some() {
+            Some(evidence.based_on(citation.as_ref(), std::mem::take(&mut prompts.directives)))
+        } else if directives_only {
+            Some(BasedOn {
+                directives: std::mem::take(&mut prompts.directives),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         // Post-processing needs only reverse handle resolution and the UUID
         // allowlist. Release all other reasoning and uncited payloads now.
         drop((citation, prompts, tools, turns, history, blocks));

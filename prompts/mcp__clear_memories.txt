@@ -1,0 +1,3 @@
+Clear all memories from a bank without deleting the bank itself.
+
+Optionally filter by fact type to only clear specific kinds of memories.

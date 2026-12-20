@@ -1,0 +1,5 @@
+Refresh a mental model by re-running its source query.
+
+Schedules an async task to re-run the source query through reflect and update the
+mental model's content with fresh results. Use this after adding new memories or
+when the mental model's content may be stale.

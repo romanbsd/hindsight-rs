@@ -155,7 +155,9 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   Migration 0005 adds a bank-scoped document ordering index and a partial webhook-delivery
   history index on the existing task payload webhook ID (D-098). Migration 0006 adds
   bank-scoped default memory and entity ordering indexes. Doc 11 records
-  the read savings, write overhead and index sizes.
+  the read savings, write overhead and index sizes. Migration 0007 adds a partial
+  bank/model index for ranked knowledge-page lookup (D-098). Doc 12 records
+  the bounded lookup and index measurements.
 - New schema changes after baseline: plain sqlx migrations `NNNN_description.sql`.
   A tenant's ledger prevents reapplying committed migrations. Use idempotent statements
   where appropriate. The baseline deliberately fails on conflicts with an unrecognized

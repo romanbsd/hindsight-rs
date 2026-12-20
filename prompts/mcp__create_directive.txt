@@ -1,0 +1,3 @@
+Create a new directive for a memory bank.
+
+Directives guide how the memory engine processes queries and generates reflections.

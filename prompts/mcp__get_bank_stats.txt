@@ -1,0 +1,3 @@
+Get statistics for a memory bank.
+
+Returns counts of nodes, links, and other metrics.

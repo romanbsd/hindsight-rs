@@ -17,21 +17,25 @@ hs-core.workspace = true
 hs-store.workspace = true
 hs-engine = { version = "0.1.0", path = "../hs-engine", default-features = false }
 jiff.workspace = true
+jsonschema = { version = "0.64.1", default-features = false }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-streamable-http-server", "transport-io"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error = "0.1"
+subtle = "2"
 tokio.workspace = true
 tokio-util.workspace = true
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace", "request-id", "limit"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-jsonschema = { version = "0.64.1", default-features = false }
+rmcp = { version = "3.16", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-async-rw"] }
 sqlx.workspace = true
-tower = { version = "0.5", features = ["util"] }
 hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
 async-trait.workspace = true
+wiremock.workspace = true

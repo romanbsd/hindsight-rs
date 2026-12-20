@@ -1,0 +1,3 @@
+Read a session's turns in order: what the user said, what the assistant said and the tools it
+called, and each tool's output. At most 32768 characters of text per call: a long turn is cut
+(`truncated`); read on from the last `seq` + 1 while `more` is true.

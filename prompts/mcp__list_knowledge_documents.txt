@@ -1,0 +1,1 @@
+List the documents in a knowledge bank, newest first.

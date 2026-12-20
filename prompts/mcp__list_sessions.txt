@@ -1,0 +1,1 @@
+List the bank's sessions (conversations an agent streamed in), most recently active first.

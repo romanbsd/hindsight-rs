@@ -1,0 +1,10 @@
+Browse the pages as a nested tree of folders and pages.
+
+Start here to discover what the bank documents: each page is a living
+markdown document synthesized from the bank's memories, and folders
+group them. Use get_page to read a page's content, or
+search_pages when you know what you are looking for.
+
+Pages report `is_stale`: false means the page is provably up to date;
+true means something was written since its last refresh, so it MAY be
+out of date.

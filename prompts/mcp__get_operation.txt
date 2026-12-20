@@ -1,0 +1,3 @@
+Get the status of an async operation.
+
+Check progress of background tasks like retain processing or mental model refresh.

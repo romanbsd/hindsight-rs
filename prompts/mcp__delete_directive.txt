@@ -1,0 +1,3 @@
+Delete a directive.
+
+Permanently removes a directive from the memory bank.

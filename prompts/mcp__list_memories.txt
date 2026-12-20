@@ -1,0 +1,4 @@
+Browse stored memories with optional filtering.
+
+Lists memory units (facts) stored in the bank. Unlike recall, this is a direct
+browse/search without relevance ranking.

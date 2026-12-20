@@ -1,0 +1,4 @@
+Get a specific mental model by ID.
+
+Returns the mental model with the requested detail level. Use list_mental_models
+first to discover available model IDs.

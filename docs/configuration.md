@@ -169,7 +169,10 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_MCP_AUTH_TOKEN` | `mcp_auth_token` | `Option<String>` | Unset | Bearer token for MCP authentication (optional). |
 | `HINDSIGHT_API_LOG_FORMAT` | `log_format` | `String` | `"text"` | Log format: `text` or `json` (structured logging for cloud platforms). |
 | `HINDSIGHT_API_LOG_JSON_FIELDS` | `log_json_fields` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of JSON log fields to emit (e.g. `severity,message,tenant`). |
-| `HINDSIGHT_API_MCP_ENABLED` | `mcp_enabled` | `bool` | `true` | Enable MCP server at `/mcp/{bank_id}/`. |
+| `HINDSIGHT_API_MCP_ENABLED` | `mcp_enabled` | `bool` | `true` | Enable the streamable HTTP MCP server. |
+| `HINDSIGHT_API_MCP_PREFIX` | `mcp_prefix` | `String` | `"/mcp"` | Mount path for streamable HTTP MCP. |
+| `HINDSIGHT_API_MCP_DEFAULT_BANK_ID` | `mcp_default_bank_id` | `String` | `"default"` | Default MCP bank when neither the argument nor the `X-Bank-Id` header supplies one; `HINDSIGHT_MCP_BANK_ID` is accepted as an alias. |
+| `HINDSIGHT_API_MCP_ALLOWED_HOSTS` | `mcp_allowed_hosts` | `Vec<String>` | `[]` | Allowed MCP Host headers (empty permits deployment hostnames); browser Origin headers are checked against `HTTP_CORS_ORIGINS`. |
 | `HINDSIGHT_API_MCP_STATELESS` | `mcp_stateless` | `bool` | `false` | Use stateless HTTP transport (POST-only). |
 | `HINDSIGHT_API_MCP_INSTRUCTIONS` | `mcp_instructions` | `Option<String>` | Unset | Additional instructions appended to retain/recall tool descriptions. |
 | `HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH` | `enable_bank_llm_health` | `bool` | `false` | Allow status-only per-bank LLM connectivity probes. |
@@ -287,7 +290,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | Environment variable | Field | Type | Default | Description |
 |---|---|---|---|---|
 | `HINDSIGHT_API_LLM_GEMINI_SAFETY_SETTINGS` | `llm_gemini_safety_settings` | `Option<Value>` | Unset | Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043). |
-| `HINDSIGHT_API_MCP_ENABLED_TOOLS` | `mcp_enabled_tools` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of MCP tools to expose globally (empty = all tools). |
+| `HINDSIGHT_API_MCP_ENABLED_TOOLS` | `mcp_enabled_tools` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of MCP tools (unset = all supported tools; empty list = none). |
 | `HINDSIGHT_API_RETAIN_CHUNK_SIZE` | `retain_chunk_size` | `i64` | `3000` | Max characters per chunk for fact extraction. |
 | `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` | `retain_structured_chunk_size` | `Option<i64>` | Unset | Maximum characters per structured extraction chunk. Unset uses the regular chunk size. |
 | `HINDSIGHT_API_RETAIN_EXTRACTION_MODE` | `retain_extraction_mode` | `String` | `"concise"` | Fact extraction mode: `concise`, `verbose`, `verbatim`, `chunks`, or `custom`. |

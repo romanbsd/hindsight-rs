@@ -104,10 +104,10 @@ struct EntityStateWire {
 
 #[derive(Serialize)]
 #[serde(transparent)]
-struct EntityStateRef<'a>(#[serde(with = "EntityStateWire")] &'a EntityState);
+pub(crate) struct EntityStateRef<'a>(#[serde(with = "EntityStateWire")] pub &'a EntityState);
 
 #[allow(clippy::ref_option)] // Serde passes the field by reference.
-fn entity_states<S: Serializer>(
+pub(crate) fn entity_states<S: Serializer>(
     states: &Option<BTreeMap<String, EntityState>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -177,34 +177,77 @@ fn evidence<S: Serializer>(value: &Option<BasedOn>, serializer: S) -> Result<S::
     }
 }
 
-#[derive(Serialize)]
-#[serde(remote = "ReflectFact")]
-struct ReflectFactWire {
-    id: MemoryId,
-    text: String,
-    #[serde(rename = "type")]
-    fact_type: FactType,
-    context: Option<String>,
-    #[serde(serialize_with = "hs_core::time::serialize_optional_timestamp")]
-    occurred_start: Option<Timestamp>,
-    #[serde(serialize_with = "hs_core::time::serialize_optional_timestamp")]
-    occurred_end: Option<Timestamp>,
-    #[serde(serialize_with = "hs_core::time::serialize_optional_timestamp")]
-    mentioned_at: Option<Timestamp>,
-    document_id: Option<String>,
-    chunk_id: Option<String>,
-    tags: Vec<String>,
-    metadata: JsonObject,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    attachments: Vec<Attachment>,
+pub(crate) struct ReflectFactRef<'a> {
+    fact: &'a ReflectFact,
+    type_key: &'static str,
 }
 
-#[derive(Serialize)]
-#[serde(transparent)]
-struct ReflectFactRef<'a>(#[serde(with = "ReflectFactWire")] &'a ReflectFact);
+impl<'a> ReflectFactRef<'a> {
+    pub(crate) fn http(fact: &'a ReflectFact) -> Self {
+        Self {
+            fact,
+            type_key: "type",
+        }
+    }
+
+    pub(crate) fn mcp(fact: &'a ReflectFact) -> Self {
+        Self {
+            fact,
+            type_key: "fact_type",
+        }
+    }
+}
+
+struct PublicTimestamp(Option<Timestamp>);
+impl Serialize for PublicTimestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        hs_core::time::serialize_optional_timestamp(&self.0, serializer)
+    }
+}
+
+impl Serialize for ReflectFactRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fact = self.fact;
+        let attachments = !fact.attachments.is_empty();
+        let mut fields =
+            serializer.serialize_struct("ReflectFact", 11 + usize::from(attachments))?;
+        fields.serialize_field("id", &fact.id)?;
+        fields.serialize_field("text", &fact.text)?;
+        fields.serialize_field(self.type_key, &fact.fact_type)?;
+        fields.serialize_field("context", &fact.context)?;
+        fields.serialize_field("occurred_start", &PublicTimestamp(fact.occurred_start))?;
+        fields.serialize_field("occurred_end", &PublicTimestamp(fact.occurred_end))?;
+        fields.serialize_field("mentioned_at", &PublicTimestamp(fact.mentioned_at))?;
+        fields.serialize_field("document_id", &fact.document_id)?;
+        fields.serialize_field("chunk_id", &fact.chunk_id)?;
+        fields.serialize_field("tags", &fact.tags)?;
+        fields.serialize_field("metadata", &fact.metadata)?;
+        if attachments {
+            fields.serialize_field("attachments", &fact.attachments)?;
+        }
+        fields.end()
+    }
+}
 
 fn reflect_facts<S: Serializer>(facts: &[ReflectFact], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(facts.iter().map(ReflectFactRef))
+    serializer.collect_seq(facts.iter().map(ReflectFactRef::http))
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_recall_json(response: &RecallResponse) -> serde_json::Value {
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct Payload<'a>(#[serde(with = "RecallWire")] &'a RecallResponse);
+    serde_json::from_slice(&serde_json::to_vec(&Payload(response)).unwrap()).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_reflect_json(response: &ReflectResponse) -> serde_json::Value {
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct Payload<'a>(#[serde(with = "ReflectWire")] &'a ReflectResponse);
+    serde_json::from_slice(&serde_json::to_vec(&Payload(response)).unwrap()).unwrap()
 }
 
 #[cfg(test)]

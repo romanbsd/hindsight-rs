@@ -66,6 +66,51 @@ pub async fn initialize_engine(config: Arc<HindsightConfig>) -> Result<EngineRun
     })
 }
 
+/// Engine and optional embedded worker for the two service transports.
+pub struct ServiceRuntime {
+    pub state: Arc<hs_api::AppState>,
+    pub store: Arc<PgStore>,
+    pub worker: Option<hs_engine::worker::Worker>,
+}
+
+/// Initialize the shared service. The HTTP entry point can request eager
+/// reranker initialization according to its startup policy.
+///
+/// # Errors
+/// Propagates logging, model, storage, worker and admission initialization failures.
+pub async fn initialize_service(
+    config: Arc<HindsightConfig>,
+    warm_reranker: bool,
+) -> Result<ServiceRuntime> {
+    initialize_logging(&config)?;
+    let runtime = initialize_engine(config.clone()).await?;
+    if warm_reranker {
+        let timeout = Duration::try_from_secs_f64(config.model_init_timeout)
+            .map_err(|_| Error::BadRequest("Invalid model initialization timeout".into()))?;
+        tokio::time::timeout(timeout, runtime.engine.warm_reranker())
+            .await
+            .map_err(|_| Error::Upstream("Reranker initialization timed out".into()))??;
+    }
+    let worker = config
+        .worker_enabled
+        .then(|| hs_engine::worker::Worker::new(runtime.engine.clone()))
+        .transpose()?;
+    let mut state = hs_api::AppState::new(
+        runtime.store.clone(),
+        runtime.engine,
+        config,
+        runtime.resolver,
+    )?;
+    if let Some(worker) = &worker {
+        state = state.with_worker_status(worker.status());
+    }
+    Ok(ServiceRuntime {
+        state: Arc::new(state),
+        store: runtime.store,
+        worker,
+    })
+}
+
 /// Initialize process-level tracing according to the configured format and level.
 /// # Errors
 /// Invalid log filters or a subscriber initialization failure.
@@ -101,4 +146,56 @@ pub async fn wait_signal(shutdown: CancellationToken) {
     }
     tokio::select! {_=tokio::signal::ctrl_c()=>{},()=shutdown.cancelled()=>return}
     shutdown.cancel();
+}
+
+/// Supervise a server and optional embedded worker until either exits or a
+/// termination signal arrives. Drain the service and worker before closing storage.
+///
+/// # Errors
+/// Propagates service, worker, and executor shutdown failures.
+pub async fn supervise_service(
+    state: &hs_api::AppState,
+    store: &PgStore,
+    worker: Option<hs_engine::worker::Worker>,
+    shutdown: CancellationToken,
+    service: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let signal = tokio::spawn(wait_signal(shutdown.clone()));
+    let worker_run = async {
+        if let Some(worker) = &worker {
+            worker.run(shutdown.clone()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(worker_run, service);
+    let stop = || {
+        shutdown.cancel();
+        state.stop_mcp();
+    };
+    let result = tokio::select! {
+        result = &mut service => {
+            stop();
+            let worker_result = if worker.is_some() { worker_run.await } else { Ok(()) };
+            result.and(worker_result)
+        }
+        result = &mut worker_run => {
+            stop();
+            let service_result = service.await;
+            result.and(service_result)
+        }
+        () = shutdown.cancelled() => {
+            stop();
+            if worker.is_some() {
+                let (result, worker_result) = tokio::join!(service, worker_run);
+                result.and(worker_result)
+            } else {
+                service.await
+            }
+        }
+    };
+    signal.abort();
+    let cleanup = state.shutdown().await;
+    store.pool().close().await;
+    result.and(cleanup)
 }

@@ -1,0 +1,4 @@
+Change a document's tags or observation scopes without re-processing its content.
+
+Give at least one field; any field left out stays as it is. The new tags reach every
+memory of the document, and memories whose observation scopes change are re-consolidated.

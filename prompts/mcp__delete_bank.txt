@@ -1,0 +1,4 @@
+Delete a memory bank and all its data.
+
+WARNING: This permanently deletes the bank and all its memories, documents,
+mental models, directives, and other data. This action cannot be undone.

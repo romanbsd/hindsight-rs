@@ -1,0 +1,5 @@
+Read a page as a markdown document.
+
+Returns the page's YAML frontmatter (id, type, title, description,
+tags, timestamp) followed by its synthesized markdown body. Discover
+page ids with get_page_tree or search_pages.

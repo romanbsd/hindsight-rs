@@ -1,0 +1,1 @@
+Delete a knowledge bank and every document in it. This cannot be undone.

@@ -1,0 +1,10 @@
+Create a page — a living document answering a question.
+
+The page's content is synthesized from the bank's memories by running
+source_query, asynchronously: use the returned operation_id to track
+completion, then read it with get_page. By default the page
+keeps itself current, rebuilding after each consolidation.
+
+EXAMPLES:
+- name="Deployment Runbook", source_query="How is this service deployed and rolled back?"
+- name="Team Preferences", source_query="What tools and conventions does the team prefer?"

@@ -1,0 +1,8 @@
+List mental models (pinned reflections) for a memory bank.
+
+Returns metadata only (id, name, tags, staleness). To read a model's
+synthesized content, call get_mental_model with the id from this list.
+
+Mental models are living documents that stay current by periodically re-running
+a source query through reflect. Use them to maintain up-to-date summaries,
+preferences, or synthesized knowledge.

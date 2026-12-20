@@ -20,12 +20,9 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 
 pub(super) fn register(routes: &mut Routes) {
-    routes.get("/v1/default/banks/{bank_id}/documents", list);
-    routes.get("/v1/default/banks/{bank_id}/documents/{document_id}", get);
-    routes.delete(
-        "/v1/default/banks/{bank_id}/documents/{document_id}",
-        local(delete),
-    );
+    routes.endpoint(&crate::contract::endpoints::LIST_DOCUMENTS, list);
+    routes.endpoint(&crate::contract::endpoints::GET_DOCUMENT, get);
+    routes.endpoint(&crate::contract::endpoints::DELETE_DOCUMENT, local(delete));
     routes.get(
         "/v1/default/banks/{bank_id}/documents/{document_id}/chunks",
         chunks,
@@ -39,7 +36,7 @@ pub(super) fn register(routes: &mut Routes) {
 
 #[derive(Deserialize)]
 #[serde(default)]
-struct DocumentQuery {
+pub(crate) struct DocumentQuery {
     #[serde(flatten)]
     paging: Paging,
     tags: Vec<String>,
@@ -67,7 +64,7 @@ impl Default for DocumentQuery {
     }
 }
 
-async fn list(
+pub(crate) async fn list(
     State(s): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(q): ApiQuery<DocumentQuery>,
@@ -165,7 +162,7 @@ async fn list(
 }
 
 #[derive(serde::Serialize)]
-struct DocumentPage {
+pub(crate) struct DocumentPage {
     items: Vec<hs_store::DocumentListRow>,
     total: i64,
     limit: i64,
@@ -203,7 +200,7 @@ impl DocumentCursor {
     }
 }
 
-async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+pub(crate) async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = path.name("document_id")?;
     let schema = s.schema()?;
     let (doc, counts) = s
@@ -221,7 +218,7 @@ async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     ))
 }
 
-async fn delete(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
+pub(crate) async fn delete(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = path.name("document_id")?;
     let schema = s.schema()?;
     let deleted = s

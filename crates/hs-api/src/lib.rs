@@ -7,6 +7,7 @@ mod error;
 mod extract;
 mod http;
 mod local;
+pub mod mcp;
 mod memory;
 mod metrics;
 mod models;

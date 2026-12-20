@@ -86,10 +86,35 @@ impl MemoryEngine {
         request: RecallRequest,
         ctx: &RequestContext,
     ) -> Result<RecallResponse> {
+        self.recall_with_inputs(bank, request, ctx, None).await
+    }
+
+    /// Recall with the bank configuration already resolved for the current request.
+    ///
+    /// # Errors
+    /// Returns the same validation, provider, storage and cancellation errors as recall.
+    pub async fn recall_with_config(
+        &self,
+        bank: &str,
+        request: RecallRequest,
+        ctx: &RequestContext,
+        config: &HindsightConfig,
+    ) -> Result<RecallResponse> {
+        self.recall_with_inputs(bank, request, ctx, Some(config))
+            .await
+    }
+
+    async fn recall_with_inputs(
+        &self,
+        bank: &str,
+        request: RecallRequest,
+        ctx: &RequestContext,
+        config: Option<&HindsightConfig>,
+    ) -> Result<RecallResponse> {
         let ctx = self.context(ctx);
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
-            result = self.recall_inner(bank, request, &ctx) => result,
+            result = self.recall_inner(bank, request, &ctx, config) => result,
         }
     }
 
@@ -98,11 +123,18 @@ impl MemoryEngine {
         bank: &str,
         request: RecallRequest,
         ctx: &RequestContext,
+        config: Option<&HindsightConfig>,
     ) -> Result<RecallResponse> {
         let started = Instant::now();
         let schema = self.schema(ctx)?;
-        let config = self.resolver.resolve(bank, ctx).await?;
-        let params = Parameters::new(&request, &config)?;
+        let owned_config;
+        let config = if let Some(config) = config {
+            config
+        } else {
+            owned_config = self.resolver.resolve(bank, ctx).await?;
+            &owned_config
+        };
+        let params = Parameters::new(&request, config)?;
         if params.is_empty() {
             return Ok(response::empty(&request.include));
         }
@@ -123,7 +155,7 @@ impl MemoryEngine {
             RecallScope {
                 schema: &schema,
                 bank,
-                config: &config,
+                config,
                 filter: &filter,
                 queries: None,
             },

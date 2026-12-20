@@ -1,0 +1,2 @@
+Search what was said in the bank's sessions: the turns whose words match, best first, each with
+the words around the match. Read the turns around a hit with get_session (its `seq`).

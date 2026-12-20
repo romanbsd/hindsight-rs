@@ -1,0 +1,4 @@
+Create a knowledge bank, or get it if it already exists.
+
+Knowledge banks share their ids with memory banks: an id that is already a memory bank
+is refused.

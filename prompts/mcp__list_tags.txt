@@ -1,0 +1,3 @@
+List tags used in a memory bank.
+
+Tags are used to organize and filter memories, directives, and mental models.

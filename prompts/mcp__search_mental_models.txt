@@ -1,0 +1,5 @@
+Find mental models by relevance (hybrid keyword + semantic search).
+
+Searches the names and content of every mental model in the bank, including
+the ones behind pages, returning ranked models with a short snippet each.
+Read a hit in full with get_mental_model. Use recall to search raw memories.

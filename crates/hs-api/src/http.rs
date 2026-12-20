@@ -3,7 +3,7 @@ pub(crate) use crate::local::local;
 use crate::metrics::HttpMetrics;
 use crate::{
     ApiError, ApiResult,
-    contract::{AdmissionLane, Routes},
+    contract::{AdmissionLane, Endpoint, Routes},
     extract::Ignored,
 };
 use axum::{
@@ -45,6 +45,8 @@ pub struct AppState {
     pub(crate) local_executor: LocalExecutor,
     worker_status: Option<Arc<hs_engine::worker::WorkerStatus>>,
     timeout: Option<Duration>,
+    body_limit: usize,
+    pub(crate) mcp_shutdown: tokio_util::sync::CancellationToken,
 }
 
 struct Lane {
@@ -82,7 +84,7 @@ struct Admission {
 impl AppState {
     /// Assemble the HTTP state once storage and models have initialized.
     /// # Errors
-    /// Invalid HTTP admission settings return an error.
+    /// Invalid HTTP admission, timeout, or body-limit settings return an error.
     pub fn new(
         store: Arc<PgStore>,
         engine: Arc<MemoryEngine>,
@@ -111,6 +113,10 @@ impl AppState {
             .map(Duration::try_from_secs_f64)
             .transpose()
             .map_err(|_| Error::BadRequest("Invalid HTTP_REQUEST_TIMEOUT_SECONDS".into()))?;
+        let body_limit = usize::try_from(config.http_max_body_size)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
         Ok(Self {
             store,
             engine,
@@ -122,6 +128,8 @@ impl AppState {
             local_executor: LocalExecutor::new()?,
             worker_status: None,
             timeout,
+            body_limit,
+            mcp_shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
     /// Include the embedded worker in readiness checks.
@@ -135,7 +143,78 @@ impl AppState {
     /// # Errors
     /// Propagates a failure of the executor thread.
     pub async fn shutdown(&self) -> hs_core::Result<()> {
+        self.stop_mcp();
         self.local_executor.stop().await
+    }
+
+    /// Close MCP streams before the HTTP server begins draining.
+    pub fn stop_mcp(&self) {
+        self.mcp_shutdown.cancel();
+    }
+
+    pub(crate) fn body_limit(&self) -> usize {
+        self.body_limit
+    }
+
+    pub(crate) async fn run_endpoint<T>(
+        &self,
+        lane: Option<AdmissionLane>,
+        future: impl std::future::Future<Output = T>,
+    ) -> ApiResult<T> {
+        let lane = lane.map(|lane| match lane {
+            AdmissionLane::Retain => &self.admission.retain,
+            AdmissionLane::Recall => &self.admission.recall,
+            AdmissionLane::Reflect => &self.admission.reflect,
+        });
+        let _permit = if let Some(lane) = lane
+            && let Some(slots) = &lane.slots
+        {
+            Some(
+                tokio::time::timeout(lane.wait, slots.acquire())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| Error::Overloaded("Request admission timed out".into()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(timeout) = self.timeout {
+            tokio::time::timeout(timeout, future).await.map_err(|_| {
+                Error::Rejected {
+                    status: 504,
+                    reason: "HTTP request timed out".into(),
+                }
+                .into()
+            })
+        } else {
+            Ok(future.await)
+        }
+    }
+
+    pub(crate) async fn mcp_endpoint<T>(
+        &self,
+        endpoint: &Endpoint,
+        future: impl std::future::Future<Output = ApiResult<T>>,
+    ) -> ApiResult<T> {
+        let mut metric = self
+            .metrics
+            .request(endpoint.method.as_str(), endpoint.path);
+        let result = self
+            .run_endpoint(endpoint.lane, future)
+            .await
+            .and_then(|result| result);
+        metric.status = match &result {
+            Ok(_) => endpoint.status.as_u16(),
+            Err(error) => {
+                let status = error.status();
+                if status.is_server_error() {
+                    tracing::error!(error = ?error.0, "HTTP operation failed");
+                }
+                status.as_u16()
+            }
+        };
+        result
     }
 
     pub(crate) fn schema(&self) -> hs_core::Result<Schema<'_>> {
@@ -178,13 +257,10 @@ async fn openapi_handler() -> impl IntoResponse {
 
 /// Router used by the server and in-process integration tests.
 /// # Errors
-/// Rejects invalid body limits and CORS origins.
+/// Rejects invalid CORS origins or an invalid MCP mount prefix.
 pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
     let config = &state.config;
-    let body_limit = usize::try_from(config.http_max_body_size)
-        .ok()
-        .filter(|limit| *limit > 0)
-        .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
+    let body_limit = state.body_limit();
     let origins = &config.http_cors_origins;
     let cors = if origins.is_empty() {
         None
@@ -210,33 +286,17 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
             layer.allow_origin(AllowOrigin::list(allowed))
         })
     };
-    let registered = routes();
-    let middleware_state = MiddlewareState {
-        app: state.clone(),
-        admitted: Arc::new(registered.admissions),
-    };
-    let mut router = registered
-        .router
-        .route("/openapi.json", axum::routing::get(openapi_handler))
-        .route("/v1/version", axum::routing::get(version))
-        .route("/ready", axum::routing::get(health))
-        .route("/live", axum::routing::get(live))
-        .fallback(|| async { ApiError(Error::NotFound("Not Found".into())) })
-        .method_not_allowed_fallback(|| async {
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                Json(json!({"detail":"Method Not Allowed"})),
-            )
-        })
-        .layer(DefaultBodyLimit::max(body_limit))
-        .layer(middleware::from_fn_with_state(
-            middleware_state,
-            request_context,
-        ));
+    let gzip_min_size = config.gzip_min_size;
+    let mcp_state = config.mcp_enabled.then(|| state.clone());
+    let mut router = endpoint_router(state, body_limit);
+    if let Some(state) = mcp_state {
+        let mcp = crate::mcp::http_router(&state, body_limit)?;
+        router = router.merge(mcp);
+    }
     if let Some(cors) = cors {
         router = router.layer(cors);
     }
-    if let Ok(min) = u64::try_from(state.config.gzip_min_size) {
+    if let Ok(min) = u64::try_from(gzip_min_size) {
         router = router.layer(CompressionLayer::new().compress_when(GzipMinimum(min)));
     }
     let request_id = HeaderName::from_static("x-request-id");
@@ -256,8 +316,35 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
                 tracing::info_span!("http.request",method=%request.method(),route,request_id)
             }),
         )
-        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid))
-        .with_state(state))
+        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid)))
+}
+
+// Register the HTTP endpoints and common request middleware.
+pub(crate) fn endpoint_router(state: Arc<AppState>, body_limit: usize) -> Router {
+    let registered = routes();
+    let middleware_state = MiddlewareState {
+        app: state.clone(),
+        admitted: Arc::new(registered.admissions),
+    };
+    registered
+        .router
+        .route("/openapi.json", axum::routing::get(openapi_handler))
+        .route("/v1/version", axum::routing::get(version))
+        .route("/ready", axum::routing::get(health))
+        .route("/live", axum::routing::get(live))
+        .fallback(|| async { ApiError(Error::NotFound("Not Found".into())) })
+        .method_not_allowed_fallback(|| async {
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({"detail":"Method Not Allowed"})),
+            )
+        })
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn_with_state(
+            middleware_state,
+            request_context,
+        ))
+        .with_state(state)
 }
 
 #[derive(Clone, Copy)]
@@ -279,32 +366,47 @@ impl Predicate for GzipMinimum {
             .is_none_or(|size| size >= self.0)
     }
 }
-fn context_from_headers(
+pub(crate) fn bearer_token(value: &str) -> Option<&str> {
+    value
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        .map(|_| value[7..].trim())
+}
+pub(crate) fn context_from_headers(
     config: &HindsightConfig,
     headers: &axum::http::HeaderMap,
+) -> RequestContext {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    context_with_key(
+        config,
+        headers,
+        authorization.map(|value| {
+            bearer_token(value)
+                .unwrap_or_else(|| value.trim())
+                .to_owned()
+        }),
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+pub(crate) fn context_with_key(
+    config: &HindsightConfig,
+    headers: &axum::http::HeaderMap,
+    api_key: Option<String>,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> RequestContext {
     let mut ctx = RequestContext {
         schema: Some(config.database_schema.clone()),
         user_initiated: true,
+        api_key,
+        cancel,
         ..RequestContext::default()
     };
     ctx.user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    ctx.api_key = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|value| {
-            if value
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-            {
-                value[7..].trim().to_owned()
-            } else {
-                value.trim().to_owned()
-            }
-        });
     for name in &config.extension_passthrough_headers {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             ctx.extra_headers
@@ -325,6 +427,19 @@ async fn request_context(
     next: Next,
 ) -> Response {
     let state = &middleware.app;
+    #[cfg(test)]
+    let ctx = request
+        .extensions()
+        .get::<crate::mcp::ForwardedContext>()
+        .map_or_else(
+            || context_from_headers(&state.config, request.headers()),
+            |forwarded| {
+                forwarded
+                    .0
+                    .derive(|ctx| ctx.cancel = ctx.cancel.child_token())
+            },
+        );
+    #[cfg(not(test))]
     let ctx = context_from_headers(&state.config, request.headers());
     let guard = ctx.cancel.clone().drop_guard();
     let (mut parts, body) = request.into_parts();
@@ -348,38 +463,13 @@ async fn request_context(
             .extensions()
             .get::<MatchedPath>()
             .and_then(|path| middleware.admitted.get(path.as_str()))
-            .map(|lane| match lane {
-                AdmissionLane::Retain => &state.admission.retain,
-                AdmissionLane::Recall => &state.admission.recall,
-                AdmissionLane::Reflect => &state.admission.reflect,
-            })
+            .copied()
     } else {
         None
     };
-    let _permit = if let Some(lane) = lane
-        && let Some(slots) = &lane.slots
-    {
-        if let Ok(Ok(permit)) = tokio::time::timeout(lane.wait, slots.acquire()).await {
-            Some(permit)
-        } else {
-            metric.status = 503;
-            return ApiError(Error::Overloaded("Request admission timed out".into()))
-                .into_response();
-        }
-    } else {
-        None
-    };
-    let mut response = if let Some(timeout) = state.timeout {
-        match tokio::time::timeout(timeout, next.run(request)).await {
-            Ok(response) => response,
-            Err(_) => ApiError(Error::Rejected {
-                status: 504,
-                reason: "HTTP request timed out".into(),
-            })
-            .into_response(),
-        }
-    } else {
-        next.run(request).await
+    let mut response = match state.run_endpoint(lane, next.run(request)).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
     };
     metric.status = response.status().as_u16();
     if let Some(ignored) = &ignored
@@ -445,4 +535,19 @@ async fn metrics(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoRespo
         )],
         body,
     ))
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::bearer_token;
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_rejects_other_schemes() {
+        assert_eq!(bearer_token("bEaReR  secret  "), Some("secret"));
+        assert_eq!(bearer_token("Bearer "), Some(""));
+        assert_eq!(bearer_token("Basic secret"), None);
+        assert_eq!(bearer_token("Bearer"), None);
+        assert_eq!(bearer_token("secret"), None);
+        assert_eq!(bearer_token("✦✦✦abc"), None);
+    }
 }

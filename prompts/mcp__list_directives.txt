@@ -1,0 +1,4 @@
+List directives for a memory bank.
+
+Directives are instructions that guide how the memory engine processes and
+responds to queries. They influence reflect behavior and memory organization.

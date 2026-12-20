@@ -1,0 +1,4 @@
+Update a mental model's metadata.
+
+Changes the name, source query, or tags of an existing mental model.
+To regenerate the content, use refresh_mental_model after updating the source query.

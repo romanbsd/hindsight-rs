@@ -85,6 +85,18 @@ impl MemoryEngine {
         self.resolver.clone()
     }
 
+    /// Run owned CPU work on the engine's shared bounded pool when the
+    /// estimated payload reaches the offload threshold.
+    /// # Errors
+    /// Propagates pool cancellation or worker join failure.
+    pub async fn cpu_work<T: Send + 'static>(
+        &self,
+        bytes: usize,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        hs_core::cpu::bounded_cpu_if_large(&self.cpu_slots, bytes, work).await
+    }
+
     pub(crate) fn context(&self, ctx: &RequestContext) -> RequestContext {
         ctx.derive(|ctx| {
             if ctx.schema.is_none() {

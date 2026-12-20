@@ -1,0 +1,1 @@
+Cancel a pending or running async operation.

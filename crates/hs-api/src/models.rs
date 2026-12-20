@@ -32,57 +32,48 @@ pub(crate) fn register(routes: &mut Routes) {
 }
 
 fn register_models(routes: &mut Routes) {
-    routes.get("/v1/default/banks/{bank_id}/mental-models", list_models);
-    routes.post(
-        "/v1/default/banks/{bank_id}/mental-models",
+    routes.endpoint(&crate::contract::endpoints::LIST_MODELS, list_models);
+    routes.endpoint(
+        &crate::contract::endpoints::CREATE_MODEL,
         local(create_model),
     );
-    routes.get(
-        "/v1/default/banks/{bank_id}/mental-models/search",
-        search_models,
-    );
-    routes.get(
-        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
-        get_model,
-    );
-    routes.patch(
-        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
+    routes.endpoint(&crate::contract::endpoints::SEARCH_MODELS, search_models);
+    routes.endpoint(&crate::contract::endpoints::GET_MODEL, get_model);
+    routes.endpoint(
+        &crate::contract::endpoints::UPDATE_MODEL,
         local(update_model),
     );
-    routes.delete(
-        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
+    routes.endpoint(
+        &crate::contract::endpoints::DELETE_MODEL,
         local(delete_model),
     );
     routes.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/history",
         model_history,
     );
-    routes.post(
-        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
+    routes.endpoint(
+        &crate::contract::endpoints::REFRESH_MODEL,
         local(refresh_model),
     );
     routes.post(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/dry-run-refresh",
         local(dry_run_model),
     );
-    routes.post(
-        "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear",
-        local(clear_model),
-    );
+    routes.endpoint(&crate::contract::endpoints::CLEAR_MODEL, local(clear_model));
 }
 
 fn register_pages(routes: &mut Routes) {
-    routes.get("/v1/default/banks/{bank_id}/pages/tree", page_tree);
+    routes.endpoint(&crate::contract::endpoints::PAGE_TREE, page_tree);
     routes.get("/v1/default/banks/{bank_id}/knowledge-base/tree", page_tree);
-    routes.post(
-        "/v1/default/banks/{bank_id}/pages/folders",
+    routes.endpoint(
+        &crate::contract::endpoints::CREATE_FOLDER,
         local(create_folder),
     );
     routes.post(
         "/v1/default/banks/{bank_id}/knowledge-base/folders",
         local(create_folder),
     );
-    routes.post("/v1/default/banks/{bank_id}/pages", local(create_page));
+    routes.endpoint(&crate::contract::endpoints::CREATE_PAGE, local(create_page));
     routes.post(
         "/v1/default/banks/{bank_id}/knowledge-base/pages",
         local(create_page),
@@ -92,28 +83,22 @@ fn register_pages(routes: &mut Routes) {
         "/v1/default/banks/{bank_id}/knowledge-base/export",
         export_pages,
     );
-    routes.get("/v1/default/banks/{bank_id}/pages/search", search_pages);
+    routes.endpoint(&crate::contract::endpoints::SEARCH_PAGES, search_pages);
     routes.get(
         "/v1/default/banks/{bank_id}/knowledge-base/search",
         search_pages,
     );
-    routes.get("/v1/default/banks/{bank_id}/pages/{page_id}", get_page);
+    routes.endpoint(&crate::contract::endpoints::GET_PAGE, get_page);
     routes.get(
         "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
         get_page,
     );
-    routes.patch(
-        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
-        local(update_node),
-    );
+    routes.endpoint(&crate::contract::endpoints::UPDATE_NODE, local(update_node));
     routes.patch(
         "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
         local(update_node),
     );
-    routes.delete(
-        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
-        local(delete_node),
-    );
+    routes.endpoint(&crate::contract::endpoints::DELETE_NODE, local(delete_node));
     routes.delete(
         "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
         local(delete_node),
@@ -121,9 +106,12 @@ fn register_pages(routes: &mut Routes) {
 }
 
 fn register_directives(routes: &mut Routes) {
-    routes.get("/v1/default/banks/{bank_id}/directives", list_directives);
-    routes.post(
-        "/v1/default/banks/{bank_id}/directives",
+    routes.endpoint(
+        &crate::contract::endpoints::LIST_DIRECTIVES,
+        list_directives,
+    );
+    routes.endpoint(
+        &crate::contract::endpoints::CREATE_DIRECTIVE,
         local(create_directive),
     );
     routes.get(
@@ -134,8 +122,8 @@ fn register_directives(routes: &mut Routes) {
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
         local(update_directive),
     );
-    routes.delete(
-        "/v1/default/banks/{bank_id}/directives/{directive_id}",
+    routes.endpoint(
+        &crate::contract::endpoints::DELETE_DIRECTIVE,
         local(delete_directive),
     );
 }
@@ -198,7 +186,7 @@ impl ListMatch {
     }
 }
 #[derive(Deserialize)]
-struct ModelListQuery {
+pub(crate) struct ModelListQuery {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -215,12 +203,12 @@ struct ModelListQuery {
     exclude_knowledge_pages: bool,
 }
 #[derive(Deserialize)]
-struct GetModelQuery {
+pub(crate) struct GetModelQuery {
     #[serde(default = "full")]
     detail: Detail,
 }
 #[derive(Deserialize)]
-struct SearchQuery {
+pub(crate) struct SearchQuery {
     q: String,
     #[serde(default = "search_limit")]
     limit: i64,
@@ -257,7 +245,7 @@ fn trigger_input(trigger: Option<JsonObject>) -> Option<JsonObject> {
         trigger
     })
 }
-fn trigger_response(trigger: Option<Value>) -> Value {
+pub(crate) fn trigger_response(trigger: Option<Value>) -> Value {
     let Some(Value::Object(mut trigger)) = trigger else {
         return Value::Null;
     };
@@ -276,7 +264,7 @@ fn trigger_response(trigger: Option<Value>) -> Value {
     )
 }
 #[derive(Serialize)]
-struct ModelResponse {
+pub(crate) struct ModelResponse {
     id: String,
     bank_id: String,
     name: String,
@@ -354,25 +342,36 @@ fn mutation_response(model: MentalModel) -> ModelResponse {
 }
 
 #[derive(Serialize)]
-struct ModelPage {
-    items: Vec<ModelResponse>,
-    total: i64,
+pub(crate) struct ModelPage<T> {
+    #[serde(flatten)]
+    pub(crate) page: PageItems<T>,
     limit: i64,
     offset: i64,
 }
 
-fn deleted(ok: bool, what: &str) -> ApiResult<Json<Value>> {
+#[derive(Serialize)]
+pub(crate) struct PageItems<T> {
+    items: Vec<T>,
+    total: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Deleted {
+    status: &'static str,
+}
+
+fn deleted(ok: bool, what: &str) -> ApiResult<Json<Deleted>> {
     if !ok {
         return Err(missing(what));
     }
-    Ok(Json(json!({"status":"deleted"})))
+    Ok(Json(Deleted { status: "deleted" }))
 }
 
-async fn list_models(
+pub(crate) async fn list_models(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<ModelListQuery>,
-) -> ApiResult<Json<ModelPage>> {
+) -> ApiResult<Json<ModelPage<ModelResponse>>> {
     path.require_named_bank()?;
     let (page, limit) = paging(query.offset, query.limit)?;
     let tags = query.tags_match.filter(query.tags);
@@ -389,13 +388,15 @@ async fn list_models(
         )
         .await?;
     Ok(Json(ModelPage {
-        items: items.into_iter().map(model_response).collect(),
-        total,
+        page: PageItems {
+            items: items.into_iter().map(model_response).collect(),
+            total,
+        },
         limit,
         offset: query.offset,
     }))
 }
-async fn get_model(
+pub(crate) async fn get_model(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<GetModelQuery>,
@@ -417,7 +418,7 @@ async fn get_model(
     Ok(Json(model_response(model)))
 }
 #[derive(Deserialize)]
-struct CreateModelBody {
+pub(crate) struct CreateModelBody {
     id: Option<String>,
     name: String,
     source_query: String,
@@ -431,7 +432,7 @@ struct CreateModelBody {
 fn default_model_tokens() -> i32 {
     2048
 }
-async fn create_model(
+pub(crate) async fn create_model(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<CreateModelBody>,
@@ -454,7 +455,7 @@ async fn create_model(
     ))
 }
 #[derive(Deserialize, Default)]
-struct UpdateModelBody {
+pub(crate) struct UpdateModelBody {
     name: Option<String>,
     source_query: Option<String>,
     tags: Option<Vec<String>>,
@@ -473,7 +474,7 @@ impl UpdateModelBody {
         })
     }
 }
-async fn update_model(
+pub(crate) async fn update_model(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<UpdateModelBody>,
@@ -492,10 +493,10 @@ async fn update_model(
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
     Ok(Json(mutation_response(model)))
 }
-async fn delete_model(
+pub(crate) async fn delete_model(
     State(state): State<Arc<AppState>>,
     path: BankPath,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Deleted>> {
     let id = path.name("mental_model_id")?;
     deleted(
         state
@@ -506,16 +507,31 @@ async fn delete_model(
     )
 }
 async fn clear_model(
-    State(state): State<Arc<AppState>>,
+    state: State<Arc<AppState>>,
     path: BankPath,
 ) -> ApiResult<Json<ModelResponse>> {
+    Ok(Json(mutation_response(
+        clear_model_data(state, path).await?,
+    )))
+}
+
+pub(crate) async fn clear_model_id(
+    state: State<Arc<AppState>>,
+    path: BankPath,
+) -> ApiResult<Json<String>> {
+    Ok(Json(clear_model_data(state, path).await?.id))
+}
+
+async fn clear_model_data(
+    State(state): State<Arc<AppState>>,
+    path: BankPath,
+) -> ApiResult<MentalModel> {
     let id = path.name("mental_model_id")?;
-    let model = state
+    state
         .engine
         .clear_mental_model(&path.bank, id, &TagFilter::default(), &path.ctx)
         .await?
-        .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
-    Ok(Json(mutation_response(model)))
+        .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))
 }
 #[derive(serde::Serialize)]
 #[serde(remote = "hs_store::MentalModelHistory")]
@@ -556,10 +572,10 @@ enum ManualMode {
     Full,
 }
 #[derive(Deserialize)]
-struct RefreshBody {
+pub(crate) struct RefreshBody {
     mode: Option<ManualMode>,
 }
-async fn refresh_model(
+pub(crate) async fn refresh_model(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<Option<RefreshBody>>,
@@ -601,12 +617,32 @@ async fn dry_run_model(
     }
     Ok(Json(result))
 }
-async fn query_search(
+#[derive(Serialize)]
+struct SearchHitWire {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mental_model_id: Option<String>,
+    name: String,
+    source_query: String,
+    snippet: String,
+    score: f64,
+    #[serde(serialize_with = "hs_core::time::serialize_timestamp")]
+    updated_at: jiff::Timestamp,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchResponse {
+    results: Vec<SearchHitWire>,
+    total: usize,
+}
+
+pub(crate) async fn query_search(
     state: &AppState,
     path: &BankPath,
     query: SearchQuery,
     pages_only: bool,
-) -> ApiResult<Json<Value>> {
+    config: Option<&hs_core::config::HindsightConfig>,
+) -> ApiResult<Json<SearchResponse>> {
     path.require_named_bank()?;
     if query.q.is_empty() {
         return Err(validation(
@@ -624,44 +660,62 @@ async fn query_search(
     }
     let limit = usize::try_from(query.limit.min(50)).unwrap_or(50);
     let tags = query.tags.combined()?;
-    let hits = if pages_only {
-        state
-            .engine
-            .search_pages(&path.bank, &query.q, limit, &tags, &path.ctx)
-            .await?
-    } else {
-        state
-            .engine
-            .search_mental_models(&path.bank, &query.q, limit, &tags, &path.ctx)
-            .await?
+    let hits = match (pages_only, config) {
+        (true, Some(config)) => {
+            state
+                .engine
+                .search_pages_with_config(&path.bank, &query.q, limit, &tags, &path.ctx, config)
+                .await?
+        }
+        (false, Some(config)) => {
+            state
+                .engine
+                .search_mental_models_with_config(
+                    &path.bank, &query.q, limit, &tags, &path.ctx, config,
+                )
+                .await?
+        }
+        (true, None) => {
+            state
+                .engine
+                .search_pages(&path.bank, &query.q, limit, &tags, &path.ctx)
+                .await?
+        }
+        (false, None) => {
+            state
+                .engine
+                .search_mental_models(&path.bank, &query.q, limit, &tags, &path.ctx)
+                .await?
+        }
     };
     let total = hits.len();
     let results = hits
         .into_iter()
-        .map(|hit| {
-            let mut result = json!(hit);
-            result["updated_at"] = json!(isoformat_utc(hit.updated_at));
-            if !pages_only && let Some(fields) = result.as_object_mut() {
-                fields.remove("mental_model_id");
-            }
-            result
+        .map(|hit| SearchHitWire {
+            id: hit.id,
+            mental_model_id: pages_only.then_some(hit.mental_model_id),
+            name: hit.name,
+            source_query: hit.source_query,
+            snippet: hit.snippet,
+            score: hit.score,
+            updated_at: hit.updated_at,
         })
-        .collect::<Vec<_>>();
-    Ok(Json(json!({"results":results,"total":total})))
+        .collect();
+    Ok(Json(SearchResponse { results, total }))
 }
-async fn search_models(
+pub(crate) async fn search_models(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<SearchQuery>,
-) -> ApiResult<Json<Value>> {
-    query_search(&state, &path, query, false).await
+) -> ApiResult<Json<SearchResponse>> {
+    query_search(&state, &path, query, false, None).await
 }
-async fn search_pages(
+pub(crate) async fn search_pages(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<SearchQuery>,
-) -> ApiResult<Json<Value>> {
-    query_search(&state, &path, query, true).await
+) -> ApiResult<Json<SearchResponse>> {
+    query_search(&state, &path, query, true, None).await
 }
 
 #[derive(Deserialize, Default, PartialEq, Eq)]
@@ -672,21 +726,55 @@ enum TreeDetail {
     Metadata,
 }
 #[derive(Deserialize)]
-struct TreeQuery {
+pub(crate) struct TreeQuery {
     #[serde(default)]
     detail: TreeDetail,
     #[serde(flatten)]
     tags: TagQuery,
 }
-fn node_response(node: &KnowledgePage, model: Option<&ModelRead>) -> Value {
-    json!({"id":node.id,"kind":node.kind,"name":node.name,"parent_id":node.parent_id,"mental_model_id":node.mental_model_id,"managed":node.managed,"description":model.and_then(|m|m.source_query.as_deref()),"tags":model.map_or(&[][..],|m|m.tags.as_slice()),"timestamp":isoformat_utc(model.map_or(node.updated_at,|m|m.last_refreshed_at)),"is_stale":model.and_then(|m|m.is_stale),"last_refresh_failed_at":model.and_then(|m|m.last_refresh_failed_at).map(isoformat_utc),"trigger":trigger_response(model.and_then(|m|m.trigger.clone())),"children":[]})
+#[derive(Serialize)]
+pub(crate) struct NodeResponse {
+    id: String,
+    kind: hs_store::KnowledgePageKind,
+    name: String,
+    parent_id: Option<String>,
+    mental_model_id: Option<String>,
+    managed: bool,
+    description: Option<String>,
+    tags: Vec<String>,
+    #[serde(serialize_with = "hs_core::time::serialize_timestamp")]
+    timestamp: jiff::Timestamp,
+    is_stale: Option<bool>,
+    #[serde(serialize_with = "hs_core::time::serialize_optional_timestamp")]
+    last_refresh_failed_at: Option<jiff::Timestamp>,
+    trigger: Value,
+    children: Vec<NodeResponse>,
 }
+
+fn node_response(node: KnowledgePage, model: Option<&ModelRead>) -> NodeResponse {
+    NodeResponse {
+        id: node.id,
+        kind: node.kind,
+        name: node.name,
+        parent_id: node.parent_id,
+        mental_model_id: node.mental_model_id,
+        managed: node.managed,
+        description: model.and_then(|m| m.source_query.clone()),
+        tags: model.map_or_else(Vec::new, |m| m.tags.clone()),
+        timestamp: model.map_or(node.updated_at, |m| m.last_refreshed_at),
+        is_stale: model.and_then(|m| m.is_stale),
+        last_refresh_failed_at: model.and_then(|m| m.last_refresh_failed_at),
+        trigger: trigger_response(model.and_then(|m| m.trigger.clone())),
+        children: Vec::new(),
+    }
+}
+
 fn nested_children(
     by_parent: &mut HashMap<String, Vec<KnowledgePage>>,
     nodes: Vec<KnowledgePage>,
-    models: &HashMap<String, ModelRead>,
+    models: &HashMap<&str, &ModelRead>,
     depth: usize,
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<Vec<NodeResponse>> {
     if nodes.is_empty() {
         return Ok(Vec::new());
     }
@@ -696,38 +784,90 @@ fn nested_children(
     nodes
         .into_iter()
         .map(|node| {
-            let mut value = node_response(
-                &node,
-                node.mental_model_id.as_ref().and_then(|id| models.get(id)),
-            );
             let children = by_parent.remove(&node.id).unwrap_or_default();
-            value["children"] =
-                Value::Array(nested_children(by_parent, children, models, depth + 1)?);
+            let model = node
+                .mental_model_id
+                .as_deref()
+                .and_then(|id| models.get(id).copied());
+            let mut value = node_response(node, model);
+            value.children = nested_children(by_parent, children, models, depth + 1)?;
             Ok(value)
         })
         .collect()
 }
-fn nested_nodes(
+
+#[derive(Serialize)]
+pub(crate) struct PageTreeResponse {
+    roots: Vec<NodeResponse>,
+}
+
+pub(crate) fn tree_projection(
     nodes: Vec<KnowledgePage>,
-    models: &HashMap<String, ModelRead>,
-) -> ApiResult<Vec<Value>> {
+    rows: &[ModelRead],
+) -> ApiResult<PageTreeResponse> {
+    let models = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    let has_parent = {
+        let ids: std::collections::HashSet<_> = nodes.iter().map(|node| node.id.as_str()).collect();
+        nodes
+            .iter()
+            .map(|node| node.parent_id.as_deref().is_some_and(|id| ids.contains(id)))
+            .collect::<Vec<_>>()
+    };
     let mut by_parent = HashMap::<String, Vec<KnowledgePage>>::new();
     let mut roots = Vec::new();
-    let ids: std::collections::HashSet<_> = nodes.iter().map(|node| node.id.clone()).collect();
-    for node in nodes {
-        if let Some(parent) = node.parent_id.as_ref().filter(|id| ids.contains(*id)) {
+    for (node, has_parent) in nodes.into_iter().zip(has_parent) {
+        if let Some(parent) = node.parent_id.as_ref().filter(|_| has_parent) {
             by_parent.entry(parent.clone()).or_default().push(node);
         } else {
             roots.push(node);
         }
     }
-    nested_children(&mut by_parent, roots, models, 0)
+    Ok(PageTreeResponse {
+        roots: nested_children(&mut by_parent, roots, &models, 0)?,
+    })
 }
-async fn page_tree(
+
+/// Estimate only the serialized metadata and hierarchy, never the model body.
+pub(crate) fn tree_work_bytes(nodes: &[KnowledgePage], rows: &[ModelRead]) -> usize {
+    use hs_core::cpu::{CPU_WORK_BYTES, charge, charge_value};
+    let mut remaining = CPU_WORK_BYTES;
+    let small = nodes
+        .iter()
+        .all(|node| charge(&mut remaining, 256) && charge(&mut remaining, node.name.len()))
+        && rows.iter().all(|model| {
+            charge(
+                &mut remaining,
+                model.source_query.as_ref().map_or(0, String::len),
+            ) && model
+                .tags
+                .iter()
+                .all(|tag| charge(&mut remaining, tag.len()))
+                && model
+                    .trigger
+                    .as_ref()
+                    .is_none_or(|value| charge_value(&mut remaining, value))
+        });
+    if small {
+        CPU_WORK_BYTES - remaining
+    } else {
+        CPU_WORK_BYTES
+    }
+}
+
+pub(crate) async fn page_tree(
+    state: State<Arc<AppState>>,
+    path: BankPath,
+    query: ApiQuery<TreeQuery>,
+) -> ApiResult<Json<PageTreeResponse>> {
+    page_tree_with(state, path, query, |tree| Ok(Json(tree))).await
+}
+
+pub(crate) async fn page_tree_with<T: Send + 'static>(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<TreeQuery>,
-) -> ApiResult<Json<Value>> {
+    project: impl FnOnce(PageTreeResponse) -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
     path.require_named_bank()?;
     let scope = TagFilter::default();
     let filter = query.tags.combined()?;
@@ -741,20 +881,23 @@ async fn page_tree(
             &path.ctx,
         )
         .await?;
-    let models = rows.into_iter().map(|m| (m.id.clone(), m)).collect();
-    let roots = nested_nodes(tree.into_iter().map(|n| n.node).collect(), &models)?;
-    Ok(Json(json!({"roots":roots})))
+    let nodes = tree.into_iter().map(|node| node.node).collect::<Vec<_>>();
+    let bytes = tree_work_bytes(&nodes, &rows);
+    state
+        .engine
+        .cpu_work(bytes, move || project(tree_projection(nodes, &rows)?))
+        .await?
 }
 #[derive(Deserialize)]
-struct CreateFolderBody {
+pub(crate) struct CreateFolderBody {
     name: String,
     parent_id: Option<String>,
 }
-async fn create_folder(
+pub(crate) async fn create_folder(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<CreateFolderBody>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<NodeResponse>)> {
     let node = state
         .engine
         .create_page_folder(
@@ -768,10 +911,10 @@ async fn create_folder(
             &path.ctx,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(node_response(&node, None))))
+    Ok((StatusCode::CREATED, Json(node_response(node, None))))
 }
 #[derive(Deserialize)]
-struct CreatePageBody {
+pub(crate) struct CreatePageBody {
     name: String,
     source_query: String,
     parent_id: Option<String>,
@@ -779,7 +922,7 @@ struct CreatePageBody {
     max_tokens: Option<i32>,
     trigger: Option<JsonObject>,
 }
-async fn create_page(
+pub(crate) async fn create_page(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<CreatePageBody>,
@@ -807,7 +950,22 @@ async fn create_page(
         ),
     ))
 }
-async fn get_page(State(state): State<Arc<AppState>>, path: BankPath) -> ApiResult<Json<Value>> {
+async fn get_page(state: State<Arc<AppState>>, path: BankPath) -> ApiResult<Json<Value>> {
+    page_payload(state, path, true).await
+}
+
+pub(crate) async fn get_page_summary(
+    state: State<Arc<AppState>>,
+    path: BankPath,
+) -> ApiResult<Json<Value>> {
+    page_payload(state, path, false).await
+}
+
+async fn page_payload(
+    State(state): State<Arc<AppState>>,
+    path: BankPath,
+    include_body: bool,
+) -> ApiResult<Json<Value>> {
     let id = path.name("page_id")?;
     let page = state
         .engine
@@ -819,9 +977,11 @@ async fn get_page(State(state): State<Arc<AppState>>, path: BankPath) -> ApiResu
     model.name = page.node.name;
     let (kind, tags) = page_type(model.tags.as_deref().unwrap_or_default());
     let markdown = render_page_markdown(&model, true);
-    Ok(Json(
-        json!({"id":model.id,"name":model.name,"type":kind,"tags":tags,"description":model.source_query,"timestamp":isoformat_utc(model.last_refreshed_at),"body":model.content,"markdown":markdown}),
-    ))
+    let mut value = json!({"id":model.id,"name":model.name,"type":kind,"tags":tags,"description":model.source_query,"timestamp":isoformat_utc(model.last_refreshed_at),"markdown":markdown});
+    if include_body {
+        value["body"] = json!(model.content);
+    }
+    Ok(Json(value))
 }
 async fn export_pages(
     State(state): State<Arc<AppState>>,
@@ -840,17 +1000,17 @@ fn deserialize_parent<'de, D: Deserializer<'de>>(d: D) -> Result<PageParent, D::
         .map(|parent| parent.map_or(PageParent::Root, PageParent::Folder))
 }
 #[derive(Deserialize)]
-struct NodePatchBody {
+pub(crate) struct NodePatchBody {
     #[serde(default, deserialize_with = "deserialize_parent")]
     parent_id: PageParent,
     #[serde(flatten)]
     model: UpdateModelBody,
 }
-async fn update_node(
+pub(crate) async fn update_node(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<NodePatchBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<NodeResponse>> {
     let id = path.name("node_id")?;
     let changes = PageNodePatch {
         parent: body.parent_id,
@@ -878,9 +1038,12 @@ async fn update_node(
     } else {
         None
     };
-    Ok(Json(node_response(&node, model.as_ref())))
+    Ok(Json(node_response(node, model.as_ref())))
 }
-async fn delete_node(State(state): State<Arc<AppState>>, path: BankPath) -> ApiResult<Json<Value>> {
+pub(crate) async fn delete_node(
+    State(state): State<Arc<AppState>>,
+    path: BankPath,
+) -> ApiResult<Json<Deleted>> {
     deleted(
         state
             .engine
@@ -896,7 +1059,7 @@ async fn delete_node(State(state): State<Arc<AppState>>, path: BankPath) -> ApiR
 }
 
 #[derive(Deserialize)]
-struct DirectiveQuery {
+pub(crate) struct DirectiveQuery {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -921,11 +1084,11 @@ fn directive_response(mut d: Directive) -> Value {
     value["updated_at"] = json!(isoformat_utc(d.updated_at));
     value
 }
-async fn list_directives(
+pub(crate) async fn list_directives(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiQuery(query): ApiQuery<DirectiveQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ModelPage<Value>>> {
     path.require_named_bank()?;
     let (page, limit) = paging(query.offset, query.limit)?;
     let filter = query.tags_match.filter(query.tags);
@@ -939,11 +1102,16 @@ async fn list_directives(
             page,
         )
         .await?;
-    Ok(Json(
-        json!({"items":items.into_iter().map(directive_response).collect::<Vec<_>>(),"total":total,"limit":limit,"offset":query.offset}),
-    ))
+    Ok(Json(ModelPage {
+        page: PageItems {
+            items: items.into_iter().map(directive_response).collect(),
+            total,
+        },
+        limit,
+        offset: query.offset,
+    }))
 }
-async fn create_directive(
+pub(crate) async fn create_directive(
     State(state): State<Arc<AppState>>,
     path: BankPath,
     ApiJson(body): ApiJson<CreateDirective>,
@@ -989,10 +1157,10 @@ async fn update_directive(
         .ok_or_else(|| missing("Directive not found"))?;
     Ok(Json(directive_response(directive)))
 }
-async fn delete_directive(
+pub(crate) async fn delete_directive(
     State(state): State<Arc<AppState>>,
     path: BankPath,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Deleted>> {
     deleted(
         state
             .engine

@@ -2047,6 +2047,49 @@ impl PgStore {
         Ok(page.finish(rows.iter().map(decode_page).collect::<Result<_>>()?))
     }
 
+    /// Resolve just the ranked model IDs to their latest visible page names.
+    /// A legacy node with a backing model on a folder or children on a page
+    /// needs the full tree visibility algorithm.
+    /// # Errors
+    /// Propagates database and row decoding errors.
+    pub async fn page_search_mapping(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        ids: &[&str],
+        scope: &TagFilter,
+    ) -> Result<Option<HashMap<String, (String, String)>>> {
+        let pages = s.qualify("knowledge_pages");
+        let models = s.qualify("mental_models");
+        let mut conn = self.acquire().await?;
+        let rows = sqlx::query(&format!(
+            "SELECT kp.id,kp.name,kp.mental_model_id,kp.kind,m.tags,
+                    EXISTS(SELECT 1 FROM {pages} child WHERE child.bank_id=kp.bank_id AND child.parent_id=kp.id) AS has_children
+             FROM {pages} kp LEFT JOIN {models} m ON m.id=kp.mental_model_id AND m.bank_id=kp.bank_id
+             WHERE kp.bank_id=$1 AND kp.mental_model_id=ANY($2)
+             ORDER BY kp.sort_order,kp.name,kp.id"
+        )).bind(bank).bind(ids).fetch_all(&mut *conn).await.map_err(db)?;
+        let mut mapping = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let kind: String = row.try_get("kind").map_err(db)?;
+            let has_children: bool = row.try_get("has_children").map_err(db)?;
+            if kind != "page" || has_children {
+                return Ok(None);
+            }
+            let tags: Option<Vec<String>> = row.try_get("tags").map_err(db)?;
+            if scope.matches(tags.as_deref()) {
+                mapping.insert(
+                    row.try_get("mental_model_id").map_err(db)?,
+                    (
+                        row.try_get("id").map_err(db)?,
+                        row.try_get("name").map_err(db)?,
+                    ),
+                );
+            }
+        }
+        Ok(Some(mapping))
+    }
+
     /// Read the bank's flat page tree with backing visibility tags.
     ///
     /// # Errors

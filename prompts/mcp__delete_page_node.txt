@@ -1,0 +1,4 @@
+Delete a folder or page and everything under it.
+
+Deleting a folder also deletes its whole subtree, and each deleted page
+takes its backing mental model with it. This cannot be undone.

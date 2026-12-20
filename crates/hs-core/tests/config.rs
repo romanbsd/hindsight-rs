@@ -1324,3 +1324,22 @@ async fn profile_update_does_not_recreate_a_deleted_bank_and_bypasses_config_rou
         "Remember design decisions"
     );
 }
+
+#[test]
+fn mcp_default_bank_legacy_environment_alias_and_global_allowlist() {
+    let legacy = HindsightConfig::from_env_vars([
+        ("HINDSIGHT_MCP_BANK_ID", "legacy"),
+        ("HINDSIGHT_API_MCP_PREFIX", "/custom/mcp"),
+        ("HINDSIGHT_API_MCP_ENABLED_TOOLS", ","),
+    ])
+    .unwrap();
+    assert_eq!(legacy.mcp_default_bank_id, "legacy");
+    assert_eq!(legacy.mcp_prefix, "/custom/mcp");
+    assert_eq!(legacy.mcp_enabled_tools, Some(vec![]));
+    let current = HindsightConfig::from_env_vars([
+        ("HINDSIGHT_API_MCP_DEFAULT_BANK_ID", "current"),
+        ("HINDSIGHT_MCP_BANK_ID", "legacy"),
+    ])
+    .unwrap();
+    assert_eq!(current.mcp_default_bank_id, "current");
+}
