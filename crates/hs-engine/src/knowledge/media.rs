@@ -444,8 +444,6 @@ async fn render_pdf_batch(
             "-scale-to",
             render_size,
             "-png",
-            "-pngcompression",
-            "3",
             path,
             prefix,
         ],
