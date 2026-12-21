@@ -154,10 +154,10 @@ async fn memory_edit_invalidate_restore_preserves_causal_links_and_search() {
         (after.text, after.embedding, after.search_vector),
         (before.text, before.embedding, before.search_vector)
     );
-    let causal: i64 = sqlx::query_scalar(&format!(
+    let causal: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE from_unit_id=$1 AND to_unit_id=$2 AND link_type='causes'",
         schema.qualify("memory_links")
-    ))
+    )))
     .bind(first)
     .bind(second)
     .fetch_one(f.store.pool())
@@ -237,10 +237,10 @@ async fn partial_retag_and_bulk_delete_preview_and_worker() {
     .await;
     assert_eq!(future["counts"]["documents"], 0);
     let stale = observation(&f, &schema, &[id, keep]).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET consolidated_at=clock_timestamp() WHERE id=$1",
         schema.qualify("memory_units")
-    ))
+    )))
     .bind(keep)
     .execute(f.store.pool())
     .await
@@ -471,9 +471,9 @@ async fn benchmark_doc14_pass3_curation_and_retag() {
     let docs = schema.qualify("documents");
     let units = schema.qualify("memory_units");
     let chunks = schema.qualify("chunks");
-    sqlx::query(&format!("INSERT INTO {docs}(bank_id,id,tags,retain_params) VALUES('curation','retag',ARRAY['old'],jsonb_build_object('metadata',jsonb_build_object('large',repeat('x',1024))))")).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {chunks}(bank_id,document_id,chunk_id,chunk_index,chunk_text) VALUES('curation','retag','curation_retag_0',0,'text')")).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes,metadata,context,consolidated_at) SELECT 'curation',CASE WHEN i%3=0 THEN NULL ELSE 'retag' END,'curation_retag_0','fact','world',ARRAY['old','other:'||(i%16)::text],jsonb_build_array(jsonb_build_array('old')),jsonb_build_object('large',repeat('x',1024)),'old context',clock_timestamp() FROM generate_series(1,4000)i")).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(bank_id,id,tags,retain_params) VALUES('curation','retag',ARRAY['old'],jsonb_build_object('metadata',jsonb_build_object('large',repeat('x',1024))))"))).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(bank_id,document_id,chunk_id,chunk_index,chunk_text) VALUES('curation','retag','curation_retag_0',0,'text')"))).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes,metadata,context,consolidated_at) SELECT 'curation',CASE WHEN i%3=0 THEN NULL ELSE 'retag' END,'curation_retag_0','fact','world',ARRAY['old','other:'||(i%16)::text],jsonb_build_array(jsonb_build_array('old')),jsonb_build_object('large',repeat('x',1024)),'old context',clock_timestamp() FROM generate_series(1,4000)i"))).execute(f.store.pool()).await.unwrap();
     let mut retag = Vec::new();
     let mut context = Vec::new();
     for i in 0..7 {
@@ -487,7 +487,7 @@ async fn benchmark_doc14_pass3_curation_and_retag() {
         )
         .await;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
-        let n:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {units} WHERE bank_id='curation' AND chunk_id='curation_retag_0' AND $1=ANY(tags) AND observation_scopes=jsonb_build_array(jsonb_build_array($1::text))")).bind(tag).fetch_one(f.store.pool()).await.unwrap();
+        let n:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {units} WHERE bank_id='curation' AND chunk_id='curation_retag_0' AND $1=ANY(tags) AND observation_scopes=jsonb_build_array(jsonb_build_array($1::text))"))).bind(tag).fetch_one(f.store.pool()).await.unwrap();
         assert_eq!(n, 4000);
         if i > 0 {
             retag.push(elapsed);
@@ -502,7 +502,7 @@ async fn benchmark_doc14_pass3_curation_and_retag() {
         )
         .await;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
-        let n:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {units} WHERE bank_id='curation' AND chunk_id='curation_retag_0' AND context=$1 AND metadata->>'large'=repeat('x',1024)")).bind(text).fetch_one(f.store.pool()).await.unwrap();
+        let n:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {units} WHERE bank_id='curation' AND chunk_id='curation_retag_0' AND context=$1 AND metadata->>'large'=repeat('x',1024)"))).bind(text).fetch_one(f.store.pool()).await.unwrap();
         assert_eq!(n, 4000);
         if i > 0 {
             context.push(elapsed);

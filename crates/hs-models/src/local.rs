@@ -12,7 +12,7 @@ use fastembed::{
     InitOptionsUserDefined, OutputKey, Pooling, RerankInitOptionsUserDefined, TextEmbedding,
     TextRerank, TokenizerFiles, UserDefinedEmbeddingModel, UserDefinedRerankingModel,
 };
-use hf_hub::api::sync::{ApiBuilder, ApiRepo};
+use hf_hub::{HFClient, HFRepositorySync, RepoTypeModel, split_id};
 use hs_core::{Error, Result, config::HindsightConfig};
 use once_cell::sync::OnceCell;
 use ort::{environment::Environment, session::builder::AutoDevicePolicy};
@@ -26,7 +26,7 @@ use crate::{
 
 enum ModelFiles {
     Local(PathBuf),
-    Hub(Box<ApiRepo>),
+    Hub(Box<HFRepositorySync<RepoTypeModel>>),
 }
 
 impl ModelFiles {
@@ -34,21 +34,24 @@ impl ModelFiles {
         if Path::new(source).is_dir() {
             return Ok(Self::Local(source.into()));
         }
-        let mut builder = ApiBuilder::from_env().with_progress(false);
+        let mut builder = HFClient::builder();
         if let Some(cache) = cache {
-            builder = builder.with_cache_dir(cache.into());
+            builder = builder.cache_dir(cache);
         }
-        let api = builder
-            .build()
+        let client = builder
+            .build_sync()
             .context("creating Hugging Face model client")?;
-        Ok(Self::Hub(Box::new(api.model(source.to_owned()))))
+        let (owner, name) = split_id(source);
+        Ok(Self::Hub(Box::new(client.model(owner, name))))
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
         match self {
             Self::Local(directory) => Ok(directory.join(name)),
             Self::Hub(repo) => Ok(repo
-                .get(name)
+                .download_file()
+                .filename(name)
+                .send()
                 .with_context(|| format!("retrieving model file {name}"))?),
         }
     }

@@ -73,7 +73,7 @@ pub struct LlmFilter<'a> {
     pub group: bool,
 }
 
-fn equal<'q>(query: &mut QueryBuilder<'q, Postgres>, column: &str, value: Option<&'q str>) {
+fn equal(query: &mut QueryBuilder<Postgres>, column: &str, value: Option<&str>) {
     if let Some(value) = value {
         query
             .push(" AND ")
@@ -83,7 +83,7 @@ fn equal<'q>(query: &mut QueryBuilder<'q, Postgres>, column: &str, value: Option
     }
 }
 
-fn dates(query: &mut QueryBuilder<'_, Postgres>, range: &LogDates) -> Result<()> {
+fn dates(query: &mut QueryBuilder<Postgres>, range: &LogDates) -> Result<()> {
     if let Some(start) = range.start {
         query
             .push(" AND started_at >= ")
@@ -95,12 +95,12 @@ fn dates(query: &mut QueryBuilder<'_, Postgres>, range: &LogDates) -> Result<()>
     Ok(())
 }
 
-fn bank<'q>(query: &mut QueryBuilder<'q, Postgres>, bank_id: &'q str) {
+fn bank(query: &mut QueryBuilder<Postgres>, bank_id: &str) {
     query.push(" WHERE bank_id = ").push_bind(bank_id);
 }
 
 impl AuditFilter<'_> {
-    fn apply<'q>(&'q self, query: &mut QueryBuilder<'q, Postgres>, bank_id: &'q str) -> Result<()> {
+    fn apply<'q>(&'q self, query: &mut QueryBuilder<Postgres>, bank_id: &'q str) -> Result<()> {
         bank(query, bank_id);
         equal(query, "action", self.action.filter(|s| !s.is_empty()));
         equal(query, "transport", self.transport.filter(|s| !s.is_empty()));
@@ -110,7 +110,7 @@ impl AuditFilter<'_> {
 impl LlmFilter<'_> {
     fn apply<'q>(
         &'q self,
-        query: &mut QueryBuilder<'q, Postgres>,
+        query: &mut QueryBuilder<Postgres>,
         schema: &Schema<'_>,
         bank_id: &'q str,
     ) -> Result<()> {
@@ -252,7 +252,7 @@ impl LlmPreview {
     }
 }
 
-fn page_order(query: &mut QueryBuilder<'_, Postgres>, page: Page) {
+fn page_order(query: &mut QueryBuilder<Postgres>, page: Page) {
     query
         .push(" ORDER BY started_at DESC,id DESC LIMIT ")
         .push_bind(page.limit)
@@ -300,10 +300,10 @@ impl PgStore {
         bank_id: &str,
         id: Uuid,
     ) -> Result<Option<AuditDetail>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {AUDIT_COLUMNS},request,response FROM {} WHERE bank_id=$1 AND id=$2",
             schema.qualify("audit_log")
-        ))
+        )))
         .bind(bank_id)
         .bind(id)
         .fetch_optional(self.pool())
@@ -401,10 +401,10 @@ impl PgStore {
         bank_id: &str,
         id: Uuid,
     ) -> Result<Option<LlmEntry>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {LLM_COLUMNS},input,output FROM {} WHERE bank_id=$1 AND id=$2",
             schema.qualify("llm_requests")
-        ))
+        )))
         .bind(bank_id)
         .bind(id)
         .fetch_optional(self.pool())

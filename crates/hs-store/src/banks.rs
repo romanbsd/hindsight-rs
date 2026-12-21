@@ -99,10 +99,10 @@ pub(crate) async fn bank_identity_in(
     locked: bool,
 ) -> Result<Option<Uuid>> {
     let lock = if locked { " FOR KEY SHARE" } else { "" };
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT internal_id FROM {} WHERE bank_id=$1{lock}",
         s.qualify("banks")
-    ))
+    )))
     .bind(bank)
     .fetch_optional(conn)
     .await
@@ -150,10 +150,10 @@ impl PgStore {
         identity: Option<Uuid>,
     ) -> Result<Option<hs_core::config::BankProfile>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT bank_id,name,disposition,mission FROM {} WHERE bank_id=$1 AND ($2::uuid IS NULL OR internal_id=$2)",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .bind(identity)
         .fetch_optional(&mut *conn)
@@ -237,12 +237,12 @@ impl PgStore {
         lock_bank_name(conn, s, bank).await?;
         let banks = s.qualify("banks");
         let aliases = s.qualify("bank_aliases");
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {banks} (bank_id, name, disposition, mission, config)
              SELECT $1, $2, $3, $4, $5
              WHERE NOT EXISTS (SELECT 1 FROM {aliases} WHERE alias = $1)
              ON CONFLICT (bank_id) DO NOTHING RETURNING *",
-        ))
+        )))
         .bind(bank)
         .bind(defaults.name.as_deref().unwrap_or(bank))
         .bind(Json(defaults.disposition))
@@ -287,10 +287,10 @@ impl PgStore {
                     "Template receipt belongs to another bank".into(),
                 ));
             }
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {} WHERE bank_id=$1 AND internal_id=$2 FOR KEY SHARE",
                 s.qualify("banks")
-            ))
+            )))
             .bind(bank)
             .bind(identity)
             .fetch_optional(conn)
@@ -320,11 +320,11 @@ impl PgStore {
     ) -> Result<Paged<Bank>> {
         let mut conn = self.acquire().await?;
         let banks = s.qualify("banks");
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {banks} WHERE ($1::text IS NULL OR kind = $1)
                AND ($2::text IS NULL OR strpos(lower(coalesce(name, '')), lower($2)) > 0)
              ORDER BY bank_id LIMIT $3 OFFSET $4",
-        ))
+        )))
         .bind(&filter.kind)
         .bind(&filter.name_contains)
         .bind(page.limit + 1)
@@ -355,9 +355,9 @@ impl PgStore {
         let mut tx = self.begin_bank_commit(s, bank).await?;
         ctx.check_cancelled()?;
         let banks = s.qualify("banks");
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {banks} WHERE bank_id=$1 FOR UPDATE"
-        ))
+        )))
         .bind(bank)
         .fetch_optional(&mut *tx)
         .await
@@ -378,9 +378,9 @@ impl PgStore {
         }
         let (profile, config) = prepared.apply(&bank_row)?;
         if name.is_some() || config.is_some() {
-            sqlx::query(&format!("UPDATE {banks} SET name=coalesce($2,name),
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {banks} SET name=coalesce($2,name),
                 config=coalesce($3,config),updated_at=CASE WHEN $2::text IS NOT NULL THEN clock_timestamp() ELSE updated_at END
-                WHERE bank_id=$1"))
+                WHERE bank_id=$1")))
                 .bind(bank).bind(name).bind(config.map(Json)).execute(&mut *tx).await.map_err(db)?;
         }
         let created = created.then_some(bank_row.internal_id);
@@ -397,14 +397,14 @@ impl PgStore {
     pub async fn update_bank(&self, s: &Schema<'_>, bank: &str, patch: &BankPatch) -> Result<Bank> {
         self.with_bank_commit(s, bank, async |tx| {
             let banks = s.qualify("banks");
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {banks} SET name = CASE WHEN $2 THEN $3 ELSE name END,
                    mission = CASE WHEN $4 THEN $5 ELSE mission END,
                    mission_changed_at = CASE WHEN $4 AND mission IS DISTINCT FROM $5
                                               THEN clock_timestamp() ELSE mission_changed_at END,
                    disposition = coalesce($6, disposition), updated_at = clock_timestamp()
                  WHERE bank_id = $1 RETURNING *",
-            ))
+            )))
             .bind(bank)
             .bind(patch.name.is_some())
             .bind(patch.name.as_ref().and_then(Option::as_deref))
@@ -432,7 +432,7 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
     ) -> Result<Vec<String>> {
-        sqlx::query_scalar(&format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations"))).bind(bank).fetch_all(conn).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations")))).bind(bank).fetch_all(conn).await.map_err(db)
     }
 
     /// Delete a bank, non-cascading data, and its partial vector indexes atomically.
@@ -450,9 +450,9 @@ impl PgStore {
     pub async fn delete_bank_counted(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
         self.with_bank_commit(s, bank, async |tx| {
             let banks = s.qualify("banks");
-            let id: Option<Uuid> = sqlx::query_scalar(&format!(
+            let id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT internal_id FROM {banks} WHERE bank_id = $1 FOR UPDATE"
-            ))
+            )))
             .bind(bank)
             .fetch_optional(&mut **tx)
             .await
@@ -464,21 +464,21 @@ impl PgStore {
             }
             for fact in vectors::FACT_TYPES {
                 let index = s.qualify(&vectors::bank_index_name(fact, id));
-                sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
                     .execute(&mut **tx)
                     .await
                     .map_err(db)?;
             }
-            let documents:Vec<String>=sqlx::query_scalar(&format!("SELECT id FROM {} WHERE bank_id=$1",s.qualify("documents"))).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
+            let documents:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT id FROM {} WHERE bank_id=$1",s.qualify("documents")))).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             Self::delete_document_attachments_in(tx,s,bank,&documents).await?;
             let docs=s.qualify("documents");let files=s.qualify("file_storage");
-            sqlx::query(&format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.bank_id<>$1 AND d.file_storage_key=f.storage_key)"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.bank_id<>$1 AND d.file_storage_key=f.storage_key)")))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?;
             let ops=s.qualify("async_operations");
-            let operation_files: Vec<crate::operations::RetiredOperationFiles> = sqlx::query_as(&format!("SELECT {} FROM {ops} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank','file_convert_retain')",crate::operations::RETIRED_OPERATION_FILES))
+            let operation_files: Vec<crate::operations::RetiredOperationFiles> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM {ops} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank','file_convert_retain')",crate::operations::RETIRED_OPERATION_FILES)))
                 .bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             crate::operations::remove_native_operation_files_in(tx,s,&operation_files).await?;
-            sqlx::query(&format!("DELETE FROM {files} WHERE starts_with(storage_key,$2) AND storage_key IN (SELECT task_payload->>'storage_key' FROM {ops} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank'))"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {files} WHERE starts_with(storage_key,$2) AND storage_key IN (SELECT task_payload->>'storage_key' FROM {ops} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank'))")))
                 .bind(bank).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
             let mut deleted = 0;
             for table in [
@@ -494,7 +494,7 @@ impl PgStore {
             ] {
                 let countable = matches!(table, "memory_units" | "entities" | "documents");
                 let table = s.qualify(table);
-                let result = sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1"))
+                let result = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE bank_id = $1")))
                     .bind(bank)
                     .execute(&mut **tx)
                     .await
@@ -503,7 +503,7 @@ impl PgStore {
                     deleted += result.rows_affected();
                 }
             }
-            sqlx::query(&format!("DELETE FROM {banks} WHERE bank_id = $1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {banks} WHERE bank_id = $1")))
                 .bind(bank)
                 .execute(&mut **tx)
                 .await
@@ -557,10 +557,10 @@ impl PgStore {
         let table = s.qualify("memory_units");
         let mut invalidated = false;
         if let Some(kind) = fact.filter(|kind| *kind != FactType::Observation) {
-            let stale: Vec<hs_core::types::MemoryId> = sqlx::query_scalar(&format!(
+            let stale: Vec<hs_core::types::MemoryId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT o.id FROM {table} o WHERE o.bank_id=$1 AND o.fact_type='observation'
                      AND o.source_memory_ids && ARRAY(SELECT id FROM {table} WHERE bank_id=$1 AND fact_type=$2)"
-                ))
+                )))
                 .bind(bank)
                 .bind(PgFactType(kind))
                 .fetch_all(&mut *tx)
@@ -569,18 +569,18 @@ impl PgStore {
             invalidated = !stale.is_empty();
             crate::retain::invalidate_known_observations(&mut tx, s, bank, &stale).await?;
         } else {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1",
                 s.qualify("observation_history")
-            ))
+            )))
             .bind(bank)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         }
-        let deleted = sqlx::query(&format!(
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE bank_id = $1 AND ($2::text IS NULL OR fact_type = $2)"
-        ))
+        )))
         .bind(bank)
         .bind(fact.map(PgFactType))
         .execute(&mut *tx)
@@ -588,9 +588,9 @@ impl PgStore {
         .map_err(db)?
         .rows_affected();
         let archived = s.qualify("invalidated_memory_units");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {archived} WHERE bank_id=$1 AND ($2::text IS NULL OR fact_type=$2)"
-        ))
+        )))
         .bind(bank)
         .bind(fact.map(PgFactType))
         .execute(&mut *tx)
@@ -627,15 +627,15 @@ impl PgStore {
             let operations = s.qualify("async_operations");
             // Only document/attachment keys are candidates. Preserve shared legacy
             // blobs still referenced by another bank and unfinished operations.
-            sqlx::query(&format!("DELETE FROM {files} f WHERE storage_key IN ({document_keys})
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {files} f WHERE storage_key IN ({document_keys})
                 AND NOT EXISTS(SELECT 1 FROM {attachments} a WHERE a.bank_id<>$1 AND a.storage_key=f.storage_key)
                 AND NOT EXISTS(SELECT 1 FROM {documents} d WHERE d.bank_id<>$1 AND d.file_storage_key=f.storage_key)
                 AND NOT EXISTS(SELECT 1 FROM {operations} o WHERE o.status IN ('pending','processing','failed','cancelled')
-                    AND o.task_payload->>'storage_key'=f.storage_key)"))
+                    AND o.task_payload->>'storage_key'=f.storage_key)")))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?;
             Vec::new()
         } else {
-            sqlx::query_scalar(&document_keys)
+            sqlx::query_scalar(sqlx::AssertSqlSafe(document_keys.clone()))
                 .bind(bank)
                 .fetch_all(&mut **tx)
                 .await
@@ -649,10 +649,10 @@ impl PgStore {
             "entity_maintenance_queue",
             "bank_stats_cache",
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1",
                 s.qualify(table)
-            ))
+            )))
             .bind(bank)
             .execute(&mut **tx)
             .await
@@ -701,10 +701,10 @@ impl PgStore {
     ) -> Result<Option<(String, Uuid, String)>> {
         let aliases = s.qualify("bank_aliases");
         let banks = s.qualify("banks");
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT bank_id,internal_id,kind FROM {banks}
             WHERE bank_id=coalesce((SELECT bank_id FROM {aliases} WHERE alias=$1),$1)"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *self.acquire().await?)
         .await
@@ -758,7 +758,7 @@ impl PgStore {
              AND ($4::text[] IS NULL OR b.bank_id=ANY($4) OR EXISTS(SELECT 1 FROM {aliases} scope_alias WHERE scope_alias.bank_id=b.bank_id AND scope_alias.alias=ANY($4)))"
         );
         let search = search.filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH matched AS NOT MATERIALIZED (SELECT b.bank_id,b.created_at FROM {banks} b WHERE {filter}),
               candidates AS (
                 SELECT b.bank_id,b.created_at,greatest(
@@ -776,7 +776,7 @@ impl PgStore {
                     AND NOT (p.bank_id ILIKE $1 OR coalesce(b.name,'') ILIKE $1) ORDER BY alias) AS matched_aliases
              FROM (SELECT count(*) AS total FROM matched) c LEFT JOIN page p ON true
              LEFT JOIN {banks} b ON b.bank_id=p.bank_id ORDER BY coalesce(p.last_write_at,p.created_at) DESC,p.bank_id"
-        )).bind(&search).bind(limit).bind(offset).bind(allowed).fetch_all(&mut *conn).await.map_err(db)?;
+        ))).bind(&search).bind(limit).bind(offset).bind(allowed).fetch_all(&mut *conn).await.map_err(db)?;
         let page = crate::http_reads::decode_counted_page(&rows, |row| {
             Ok(BankListRow {
                 bank: decode_bank(row)?,
@@ -800,7 +800,7 @@ impl PgStore {
     ) -> Result<Vec<BankAliasEntry>> {
         let mut conn = self.acquire().await?;
         let aliases = s.qualify("bank_aliases");
-        sqlx::query(&format!("SELECT alias,is_primary FROM {aliases} WHERE bank_id=$1 ORDER BY is_primary DESC,created_at,alias"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT alias,is_primary FROM {aliases} WHERE bank_id=$1 ORDER BY is_primary DESC,created_at,alias")))
             .bind(bank).fetch_all(&mut *conn).await.map_err(db)?
             .iter().map(|row| Ok(BankAliasEntry {
                 alias: row.try_get("alias").map_err(db)?,
@@ -831,11 +831,11 @@ impl PgStore {
                 return Err(bank_missing());
             }
             lock_bank_name(tx, s, alias).await?;
-            let result = sqlx::query(&format!(
+            let result = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {aliases}(alias,bank_id)
                  SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM {banks} WHERE bank_id=$1)
                  ON CONFLICT (alias) DO NOTHING"
-            ))
+            )))
             .bind(alias)
             .bind(bank)
             .execute(&mut **tx)
@@ -876,9 +876,9 @@ impl PgStore {
     pub async fn delete_bank_alias(&self, s: &Schema<'_>, bank: &str, alias: &str) -> Result<()> {
         self.with_bank_commit(s, bank, async |tx| {
             let aliases = s.qualify("bank_aliases");
-            let removed = sqlx::query(&format!(
+            let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {aliases} WHERE alias=$1 AND bank_id=$2"
-            ))
+            )))
             .bind(alias)
             .bind(bank)
             .execute(&mut **tx)
@@ -904,7 +904,7 @@ impl PgStore {
         let documents = s.qualify("documents");
         let models = s.qualify("mental_models");
         let unit_entities = s.qualify("unit_entities");
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
               "WITH entity_counts AS (
                    SELECT entity_id,count(*) AS n FROM {unit_entities} ue
                    JOIN {units} u ON u.id=ue.unit_id WHERE u.bank_id=$1 GROUP BY entity_id
@@ -926,7 +926,7 @@ impl PgStore {
                 coalesce(sum(pending),0)::bigint AS pending_consolidation,
                 coalesce(sum(failed),0)::bigint AS failed_consolidation
                 FROM fact_stats",
-            ))
+            )))
             .bind(bank).fetch_one(&mut *conn).await.map_err(db)?;
         let mut links_by_type: BTreeMap<String, i64> = json(&row, "links")?;
         let entity_links: i64 = row.try_get("entity_links").map_err(db)?;
@@ -982,18 +982,18 @@ async fn set_primary_alias(
 ) -> Result<()> {
     let aliases = s.qualify("bank_aliases");
     if primary {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {aliases} SET is_primary=false WHERE bank_id=$1 AND is_primary AND alias<>$2"
-        ))
+        )))
         .bind(bank)
         .bind(alias)
         .execute(&mut *conn)
         .await
         .map_err(db)?;
     }
-    if sqlx::query(&format!(
+    if sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {aliases} SET is_primary=$3 WHERE bank_id=$1 AND alias=$2"
-    ))
+    )))
     .bind(bank)
     .bind(alias)
     .bind(primary)
@@ -1067,10 +1067,10 @@ impl BankConfigStore for PgStore {
 }
 
 async fn get_bank_in(conn: &mut PgConnection, s: &Schema<'_>, bank: &str) -> Result<Option<Bank>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE bank_id = $1",
         s.qualify("banks")
-    ))
+    )))
     .bind(bank)
     .fetch_optional(conn)
     .await
@@ -1087,10 +1087,10 @@ pub(crate) async fn config_row(
     lock: bool,
 ) -> Result<Option<JsonObject>> {
     let lock = if lock { " FOR UPDATE" } else { "" };
-    let raw: Option<Json<JsonObject>> = sqlx::query_scalar(&format!(
+    let raw: Option<Json<JsonObject>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT config FROM {} WHERE bank_id = $1{lock}",
         s.qualify("banks"),
-    ))
+    )))
     .bind(bank)
     .fetch_optional(conn)
     .await
@@ -1104,10 +1104,10 @@ async fn set_overrides(
     bank: &str,
     overrides: &JsonObject,
 ) -> Result<()> {
-    let updated = sqlx::query(&format!(
+    let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET config = $2 WHERE bank_id = $1",
         s.qualify("banks")
-    ))
+    )))
     .bind(bank)
     .bind(Json(overrides))
     .execute(conn)

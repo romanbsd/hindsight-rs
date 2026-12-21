@@ -488,7 +488,7 @@ impl PgStore {
         }
         let units = s.qualify("memory_units");
         if !matches!(mode, RewriteMode::LockedSnapshot) {
-            let count:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM (SELECT id FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation' ORDER BY id FOR UPDATE) matched"))
+            let count:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM (SELECT id FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation' ORDER BY id FOR UPDATE) matched")))
             .bind(bank).bind(&ids).fetch_one(&mut **tx).await.map_err(db)?;
             if usize::try_from(count).ok() != Some(ids.len()) {
                 return Err(Error::NotFound(
@@ -498,10 +498,13 @@ impl PgStore {
         }
         let history_table = s.qualify("observation_history");
         if let Some(args) = history {
-            sqlx::query_with(&observation_history_sql(&units, &history_table), args)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?;
+            sqlx::query_with(
+                sqlx::AssertSqlSafe(observation_history_sql(&units, &history_table).clone()),
+                args,
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
             if let Some(limit) = history_limit.filter(|limit| *limit > 0) {
                 trim_observation_history(tx, &history_table, bank, &ids, limit).await?;
             }
@@ -510,7 +513,7 @@ impl PgStore {
         let full = matches!(mode, RewriteMode::ReturnRows);
         let sql = observation_update_sql(&units, &sv, full);
         if full {
-            let rows = sqlx::query_with(&sql, replacements)
+            let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql.clone()), replacements)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(db)?;
@@ -521,7 +524,7 @@ impl PgStore {
             }
             Ok(rows)
         } else {
-            let count = sqlx::query_with(&sql, replacements)
+            let count = sqlx::query_with(sqlx::AssertSqlSafe(sql.clone()), replacements)
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?
@@ -651,10 +654,10 @@ impl PgStore {
         }
         let units = s.qualify("memory_units");
         let history = s.qualify("observation_history");
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH deleted_history AS (DELETE FROM {history} WHERE bank_id=$1 AND observation_id=ANY($2))
              DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation'"
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .execute(&mut **tx)
@@ -805,7 +808,7 @@ impl PgStore {
             .await
             .map_err(db)?;
         let units = s.qualify("memory_units");
-        let groups = |query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>| {
+        let groups = |query: &mut sqlx::QueryBuilder<sqlx::Postgres>| {
             query.push(format!("SELECT ARRAY(SELECT DISTINCT tag FROM unnest(m.tags) tag ORDER BY tag) AS scope,count(*) AS population FROM {units} m WHERE bank_id=")).push_bind(bank.to_owned()).push(" AND fact_type='observation'");
         };
         let mut total = sqlx::QueryBuilder::new("SELECT count(*) FROM (");
@@ -842,13 +845,13 @@ impl PgStore {
             let units=s.qualify("memory_units");
             let history=s.qualify("observation_history");
             let banks=s.qualify("banks");
-            sqlx::query(&format!("DELETE FROM {history} WHERE bank_id=$1")).bind(bank)
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {history} WHERE bank_id=$1"))).bind(bank)
                 .execute(&mut **tx).await.map_err(db)?;
-            let count=sqlx::query(&format!("DELETE FROM {units} WHERE bank_id=$1 AND fact_type='observation'"))
+            let count=sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {units} WHERE bank_id=$1 AND fact_type='observation'")))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?.rows_affected();
-            sqlx::query(&format!("UPDATE {units} SET consolidated_at=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience')"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {units} SET consolidated_at=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience')")))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?;
-            sqlx::query(&format!("UPDATE {banks} SET last_consolidated_at=NULL WHERE bank_id=$1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {banks} SET last_consolidated_at=NULL WHERE bank_id=$1")))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?;
             Ok(count)
         }).await
@@ -880,14 +883,14 @@ impl PgStore {
     ) -> Result<u64> {
         self.with_bank_commit(s,bank,async |tx|{
             if ctx.has_tag_scope() {
-                let tags: Option<Vec<String>> = sqlx::query_scalar(&format!("SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",s.qualify("memory_units"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+                let tags: Option<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",s.qualify("memory_units")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
                 let tags = tags.filter(|tags|crate::tags::TagFilter::matches_groups(&ctx.tag_scope,Some(tags))).ok_or_else(|| Error::NotFound("Memory unit not found".into()))?;
                 hs_core::scopes::check_write_tags(ctx,&tags)?;
             }
-            let count: i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND fact_type='observation' AND $2=ANY(source_memory_ids)",s.qualify("memory_units")))
+            let count: i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND fact_type='observation' AND $2=ANY(source_memory_ids)",s.qualify("memory_units"))))
                 .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
             crate::retain::invalidate_retain_observations(tx,s,bank,&[id]).await?;
-            sqlx::query(&format!("UPDATE {} SET consolidated_at=NULL WHERE bank_id=$1 AND id=$2 AND fact_type IN ('world','experience')",s.qualify("memory_units"))).bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET consolidated_at=NULL WHERE bank_id=$1 AND id=$2 AND fact_type IN ('world','experience')",s.qualify("memory_units")))).bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
             Ok(count.unsigned_abs())
         }).await
     }
@@ -898,7 +901,7 @@ impl PgStore {
     /// Propagates database errors.
     pub async fn recover_consolidation(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
         self.with_bank_commit(s,bank,async |tx|{
-            Ok(sqlx::query(&format!("UPDATE {} SET consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_at=NULL,consolidation_outage_failures=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience') AND consolidation_failed_at IS NOT NULL",s.qualify("memory_units")))
+            Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_at=NULL,consolidation_outage_failures=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience') AND consolidation_failed_at IS NOT NULL",s.qualify("memory_units"))))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?.rows_affected())
         }).await
     }
@@ -916,10 +919,10 @@ impl PgStore {
     ) -> Result<Paged<Vec<String>>> {
         let mut conn = self.acquire().await?;
         let units = s.qualify("memory_units");
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT ARRAY(SELECT DISTINCT tag FROM unnest(m.tags) tag ORDER BY tag) AS scope
              FROM {units} m WHERE bank_id=$1 AND fact_type='observation' ORDER BY scope LIMIT $2 OFFSET $3",
-        )).bind(bank).bind(page.limit + 1).bind(page.offset)
+        ))).bind(bank).bind(page.limit + 1).bind(page.offset)
             .fetch_all(&mut *conn).await.map_err(db)?;
         Ok(page.finish(
             rows.iter()
@@ -945,10 +948,10 @@ async fn trim_observation_history(
     ids: &[MemoryId],
     limit: i64,
 ) -> Result<()> {
-    sqlx::query(&format!("DELETE FROM {history} WHERE bank_id=$1 AND id IN (
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {history} WHERE bank_id=$1 AND id IN (
       SELECT old.id FROM unnest($2::uuid[]) i(observation_id)
       CROSS JOIN LATERAL (SELECT id FROM {history} h WHERE h.bank_id=$1 AND h.observation_id=i.observation_id
-        ORDER BY changed_at DESC,id DESC OFFSET $3) old)"))
+        ORDER BY changed_at DESC,id DESC OFFSET $3) old)")))
         .bind(bank).bind(ids).bind(limit).execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
@@ -976,9 +979,9 @@ async fn consolidation_state(
     consolidated: bool,
 ) -> Result<u64> {
     let units = s.qualify("memory_units");
-    Ok(sqlx::query(&format!(
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {units} SET consolidated_at=CASE WHEN $3 THEN clock_timestamp() ELSE NULL END,
          consolidation_failed_at=NULL,consolidation_outage_at=NULL,consolidation_outage_failures=NULL
          WHERE bank_id=$1 AND id=ANY($2) AND fact_type <> 'observation'",
-    )).bind(bank).bind(ids).bind(consolidated).execute(&mut **tx).await.map_err(db)?.rows_affected())
+    ))).bind(bank).bind(ids).bind(consolidated).execute(&mut **tx).await.map_err(db)?.rows_affected())
 }

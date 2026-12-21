@@ -50,9 +50,9 @@ impl TagFilter {
     /// Append borrowed compound predicates without building an owned filter.
     /// # Errors
     /// Rejects excessively complex groups.
-    pub fn push_groups_sql<'a>(
-        groups: &'a [TagGroup],
-        sql: &mut QueryBuilder<'a, Postgres>,
+    pub fn push_groups_sql(
+        groups: &[TagGroup],
+        sql: &mut QueryBuilder<Postgres>,
         column: &'static str,
     ) -> Result<()> {
         Self::validate_groups(groups)?;
@@ -74,11 +74,7 @@ impl TagFilter {
     /// # Errors
     ///
     /// Rejects filters large enough to exhaust query parameters or nesting resources.
-    pub fn push_sql<'a>(
-        &'a self,
-        sql: &mut QueryBuilder<'a, Postgres>,
-        column: &'static str,
-    ) -> Result<()> {
+    pub fn push_sql(&self, sql: &mut QueryBuilder<Postgres>, column: &'static str) -> Result<()> {
         self.validate()?;
         if !self.tags.is_empty() || self.mode == TagsMatch::Exact {
             sql.push(" AND ");
@@ -123,12 +119,7 @@ fn matches_group(tags: &[String], group: &TagGroup) -> bool {
     }
 }
 
-fn push_leaf<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
-    column: &str,
-    tags: &'a [String],
-    mode: TagsMatch,
-) {
+fn push_leaf(sql: &mut QueryBuilder<Postgres>, column: &str, tags: &[String], mode: TagsMatch) {
     sql.push("(").push(column);
     if mode == TagsMatch::Exact && tags.is_empty() {
         sql.push(" IS NULL OR ").push(column).push(" = '{}')");
@@ -162,7 +153,7 @@ fn push_leaf<'a>(
     sql.push(")");
 }
 
-fn push_group<'a>(sql: &mut QueryBuilder<'a, Postgres>, column: &str, group: &'a TagGroup) {
+fn push_group(sql: &mut QueryBuilder<Postgres>, column: &str, group: &TagGroup) {
     match group {
         TagGroup::Leaf {
             tags,
@@ -179,10 +170,10 @@ fn push_group<'a>(sql: &mut QueryBuilder<'a, Postgres>, column: &str, group: &'a
     }
 }
 
-fn push_join<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+fn push_join(
+    sql: &mut QueryBuilder<Postgres>,
     column: &str,
-    children: &'a [TagGroup],
+    children: &[TagGroup],
     join: &str,
     empty: &str,
 ) {

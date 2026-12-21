@@ -540,7 +540,7 @@ async fn load_sources(
             WHERE c.bank_id=$1",
             s.qualify("chunks")
         );
-        let mut query = sqlx::query(&query)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
             .bind(bank)
             .bind(&chunk_ids)
             .bind(&document_ids)
@@ -611,7 +611,10 @@ async fn load_reflect_documents(
             s.qualify("documents")
         )
     };
-    let mut query = sqlx::query(&query).bind(bank).bind(docs).bind(probe.chars);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
+        .bind(bank)
+        .bind(docs)
+        .bind(probe.chars);
     if let Some(window) = window {
         query = query.bind(window);
     }
@@ -880,7 +883,7 @@ async fn read_sources(
             s.qualify("chunks")
         ),
     };
-    let mut query = sqlx::query_as::<_, (String, Option<String>)>(&sql)
+    let mut query = sqlx::query_as::<_, (String, Option<String>)>(sqlx::AssertSqlSafe(sql.clone()))
         .bind(bank)
         .bind(&keys);
     if matches!(kind, SourceKind::Chunk) {
@@ -1018,15 +1021,15 @@ mod tests {
         let chunks = schema.qualify("chunks");
         let units = schema.qualify("memory_units");
         for (kind, repeats) in [("long", 4500), ("short", 4), ("medium", 60)] {
-            sqlx::query(&format!("INSERT INTO {docs}(id,bank_id,original_text) SELECT $1||n,'bank',repeat('Compiler evidence and source provenance. 中華. ',$2) FROM generate_series(1,100) n"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(id,bank_id,original_text) SELECT $1||n,'bank',repeat('Compiler evidence and source provenance. 中華. ',$2) FROM generate_series(1,100) n")))
                 .bind(kind).bind(repeats).execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text) SELECT 'c'||$1||n,$1||n,'bank',0,repeat('Compiler evidence and chunk. 中華. ',least($2,200)) FROM generate_series(1,100) n"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text) SELECT 'c'||$1||n,$1||n,'bank',0,repeat('Compiler evidence and chunk. 中華. ',least($2,200)) FROM generate_series(1,100) n")))
                 .bind(kind).bind(repeats).execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) SELECT md5($1||n)::uuid,'bank',$1||n,'c'||$1||n,'fixture','world' FROM generate_series(1,100) n"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) SELECT md5($1||n)::uuid,'bank',$1||n,'c'||$1||n,'fixture','world' FROM generate_series(1,100) n")))
                 .bind(kind).execute(store.pool()).await.unwrap();
         }
         for table in [docs, chunks, units] {
-            sqlx::query(&format!("ANALYZE {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -1075,10 +1078,10 @@ mod tests {
             );
         }
         benchmark_last_use_compaction(&store, &schema).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1086,8 +1089,8 @@ mod tests {
 
     async fn benchmark_last_use_compaction(store: &PgStore, schema: &Schema<'_>) {
         // Large compressed source texts exercise full and staged completion.
-        sqlx::query(&format!("INSERT INTO {}(id,bank_id,original_text) SELECT 'compress'||n,'bank',repeat(' ',250000) FROM generate_series(1,20) n", schema.qualify("documents"))).execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {}(id,bank_id,document_id,text,fact_type) SELECT md5('compress'||n)::uuid,'bank','compress'||n,'fixture','world' FROM generate_series(1,20) n", schema.qualify("memory_units"))).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,original_text) SELECT 'compress'||n,'bank',repeat(' ',250000) FROM generate_series(1,20) n", schema.qualify("documents")))).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,document_id,text,fact_type) SELECT md5('compress'||n)::uuid,'bank','compress'||n,'fixture','world' FROM generate_series(1,20) n", schema.qualify("memory_units")))).execute(store.pool()).await.unwrap();
         for (kind, count, tokens) in [
             ("long", 100, 1000),
             ("medium", 100, 16000),

@@ -187,10 +187,10 @@ impl PgStore {
     /// # Errors
     /// Propagates PostgreSQL errors.
     pub async fn get_file(&self, s: &Schema<'_>, key: &str) -> Result<Option<Vec<u8>>> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {} WHERE storage_key=$1",
             s.qualify("file_storage")
-        ))
+        )))
         .bind(key)
         .fetch_optional(&mut *self.acquire().await?)
         .await
@@ -228,10 +228,10 @@ impl PgStore {
         size: i64,
         exact: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(&format!(
+        let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT CASE WHEN CASE WHEN $3 THEN octet_length(data)=$2 ELSE octet_length(data)<=$2 END THEN data END FROM {} WHERE storage_key=$1",
             s.qualify("file_storage")
-        ))
+        )))
         .bind(key)
         .bind(size)
         .bind(exact)
@@ -288,12 +288,13 @@ impl PgStore {
                 .iter()
                 .map(|(_, size)| i64::try_from(*size).map_err(anyhow::Error::from))
                 .collect::<std::result::Result<_, _>>()?;
-            let rows: Vec<(bool, Option<Vec<u8>>)> = sqlx::query_as(&query)
-                .bind(keys)
-                .bind(sizes)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db)?;
+            let rows: Vec<(bool, Option<Vec<u8>>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(query.clone()))
+                    .bind(keys)
+                    .bind(sizes)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db)?;
             for (present, data) in rows {
                 if !present {
                     return Err(Error::NotFound("Attachment bytes are missing".into()));
@@ -315,10 +316,10 @@ impl PgStore {
     /// # Errors
     /// Propagates PostgreSQL errors.
     pub async fn delete_file(&self, s: &Schema<'_>, key: &str) -> Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE storage_key=$1",
             s.qualify("file_storage")
-        ))
+        )))
         .bind(key)
         .execute(&mut *self.acquire().await?)
         .await
@@ -352,14 +353,14 @@ impl PgStore {
         }
         let table = s.qualify("attachments");
         let incoming = attachment_records();
-        let rows:Vec<AttachmentWriteState> = sqlx::query_as(&format!("WITH incoming AS ({incoming})
+        let rows:Vec<AttachmentWriteState> = sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH incoming AS ({incoming})
             SELECT i.storage_key AS proposed_key, coalesce(a.storage_key,i.storage_key) AS storage_key,
               a.bank_id IS NOT NULL AS reference_exists,
               EXISTS(SELECT 1 FROM {} f WHERE f.storage_key=coalesce(a.storage_key,i.storage_key)) AS native_blob_exists,
               (EXISTS(SELECT 1 FROM {table} conflicting WHERE conflicting.bank_id=i.bank_id AND conflicting.short_id=i.short_id AND conflicting.attachment_hash<>i.attachment_hash)
                OR EXISTS(SELECT 1 FROM incoming conflicting WHERE conflicting.bank_id=i.bank_id AND conflicting.short_id=i.short_id AND conflicting.attachment_hash<>i.attachment_hash)) AS collision
             FROM incoming i LEFT JOIN {table} a ON a.bank_id=i.bank_id AND a.document_id=i.document_id AND a.attachment_hash=i.attachment_hash",
-            s.qualify("file_storage")))
+            s.qualify("file_storage"))))
             .bind(sqlx::types::Json(attachments)).fetch_all(&mut **tx).await.map_err(db)?;
         if rows.iter().any(|row| row.collision) {
             return Err(Error::Conflict("Attachment short ID collision".into()));
@@ -376,8 +377,8 @@ impl PgStore {
         attachments: &[&StoredAttachment],
     ) -> Result<()> {
         if !attachments.is_empty() {
-            sqlx::query(&format!("INSERT INTO {} ({COLUMNS}) {} ON CONFLICT(bank_id,document_id,attachment_hash) DO NOTHING",
-                s.qualify("attachments"),attachment_records()))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} ({COLUMNS}) {} ON CONFLICT(bank_id,document_id,attachment_hash) DO NOTHING",
+                s.qualify("attachments"),attachment_records())))
                 .bind(sqlx::types::Json(attachments)).execute(&mut **tx).await.map_err(db)?;
         }
         Ok(())
@@ -392,10 +393,10 @@ impl PgStore {
         bank: &str,
         document: &str,
     ) -> Result<Vec<StoredAttachment>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM {} WHERE bank_id=$1 AND document_id=$2 ORDER BY short_id",
             s.qualify("attachments")
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .fetch_all(&mut *self.acquire().await?)
@@ -416,10 +417,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM {} WHERE bank_id=$1 AND document_id=$2 AND short_id=ANY($3)",
             s.qualify("attachments")
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .bind(ids)
@@ -475,10 +476,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let rows: Vec<(String, Vec<String>)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, Vec<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id,tags FROM {} WHERE bank_id=$1 AND id=ANY($2)",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut *self.acquire().await?)
@@ -551,7 +552,7 @@ impl PgStore {
         } else {
             String::new()
         };
-        let rows:Vec<StoredAttachment>=sqlx::query_as(&format!("SELECT {COLUMNS} FROM {} a WHERE a.bank_id=$1 AND a.document_id=ANY($2){predicate} ORDER BY a.document_id,a.short_id",s.qualify("attachments")))
+        let rows:Vec<StoredAttachment>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM {} a WHERE a.bank_id=$1 AND a.document_id=ANY($2){predicate} ORDER BY a.document_id,a.short_id",s.qualify("attachments"))))
             .bind(bank).bind(ids).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         for row in rows {
             grouped
@@ -573,7 +574,7 @@ impl PgStore {
     ) -> Result<std::collections::BTreeMap<String, Vec<StoredAttachment>>> {
         let chunks = s.qualify("chunks");
         let matches = chunk_attachment_matches(s);
-        let rows:Vec<(String,sqlx::types::Json<StoredAttachment>)>=sqlx::query_as(&format!("SELECT c.chunk_id,to_jsonb(a) FROM {chunks} c JOIN LATERAL ({matches}) a ON true WHERE c.bank_id=$1 AND c.chunk_id=ANY($2) ORDER BY c.chunk_id,a.short_id"))
+        let rows:Vec<(String,sqlx::types::Json<StoredAttachment>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT c.chunk_id,to_jsonb(a) FROM {chunks} c JOIN LATERAL ({matches}) a ON true WHERE c.bank_id=$1 AND c.chunk_id=ANY($2) ORDER BY c.chunk_id,a.short_id")))
             .bind(bank).bind(ids).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         Ok(group_attachment_rows(rows))
     }
@@ -637,11 +638,11 @@ impl PgStore {
         let attachments = s.qualify("attachments");
         let operations = s.qualify("async_operations");
         let predicate = attachment_reference(s, "a");
-        sqlx::query_scalar(&format!("WITH removed AS (DELETE FROM {attachments} a WHERE a.bank_id=$1 AND a.document_id=$2 AND NOT {predicate}
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH removed AS (DELETE FROM {attachments} a WHERE a.bank_id=$1 AND a.document_id=$2 AND NOT {predicate}
             AND NOT EXISTS(SELECT 1 FROM {operations} op WHERE op.bank_id=a.bank_id AND op.serialization_key=a.document_id
               AND op.status IN ('pending','processing','failed','cancelled') AND strpos(op.task_payload::text,'⟦hs-att:'||a.short_id||'⟧')>0)
             RETURNING storage_key), native_delete AS (DELETE FROM {} WHERE storage_key IN (SELECT storage_key FROM removed))
-            SELECT storage_key FROM removed",s.qualify("file_storage")))
+            SELECT storage_key FROM removed",s.qualify("file_storage"))))
             .bind(bank).bind(document).fetch_all(&mut **tx).await.map_err(db)
     }
 
@@ -676,9 +677,9 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<Vec<String>> {
-        sqlx::query_scalar(&format!("SELECT storage_key FROM {} WHERE bank_id=$1 AND document_id=ANY($2)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {} WHERE bank_id=$1 AND document_id=ANY($2)
             UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND id=ANY($2) AND file_storage_key IS NOT NULL",
-            s.qualify("attachments"), s.qualify("documents")))
+            s.qualify("attachments"), s.qualify("documents"))))
             .bind(bank).bind(ids).fetch_all(conn).await.map_err(db)
     }
 
@@ -700,7 +701,7 @@ impl PgStore {
         bank: &str,
         keys: &[String],
     ) -> Result<Vec<String>> {
-        sqlx::query_scalar(&format!("SELECT k FROM unnest($2::text[]) k
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT k FROM unnest($2::text[]) k
             WHERE NOT EXISTS(SELECT 1 FROM {} a WHERE a.bank_id=$1 AND a.storage_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} d WHERE d.bank_id=$1 AND d.file_storage_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} op WHERE op.bank_id=$1
@@ -708,7 +709,7 @@ impl PgStore {
             AND NOT EXISTS(SELECT 1 FROM {} d WHERE d.bank_id=$1 AND d.storage_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} p WHERE p.bank_id=$1 AND p.media_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} p WHERE p.bank_id=$1 AND p.media_key=k)",
-            s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("kb_documents"),s.qualify("kb_passages"),s.qualify("kb_staged_passages")))
+            s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("kb_documents"),s.qualify("kb_passages"),s.qualify("kb_staged_passages"))))
             .bind(bank).bind(keys).fetch_all(conn).await.map_err(db)
     }
 
@@ -735,7 +736,7 @@ impl PgStore {
                 "Ignoring legacy file keys outside the bank storage scope"
             );
         }
-        sqlx::query(&format!("INSERT INTO {} (bank_id,storage_key) SELECT $1,k FROM unnest($2::text[]) k WHERE current_setting('hindsight.cloud_files',true)='on' ON CONFLICT DO NOTHING", s.qualify("cloud_file_cleanup")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (bank_id,storage_key) SELECT $1,k FROM unnest($2::text[]) k WHERE current_setting('hindsight.cloud_files',true)='on' ON CONFLICT DO NOTHING", s.qualify("cloud_file_cleanup"))))
             .bind(bank).bind(safe).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -744,7 +745,7 @@ impl PgStore {
     /// # Errors
     /// Propagates database errors.
     pub async fn due_cloud_cleanup(&self, s: &Schema<'_>) -> Result<Vec<(String, Vec<String>)>> {
-        sqlx::query_as(&format!("SELECT bank_id,array_agg(storage_key) FROM (SELECT bank_id,storage_key FROM {} WHERE next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,bank_id,storage_key LIMIT 128) due GROUP BY bank_id", s.qualify("cloud_file_cleanup")))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT bank_id,array_agg(storage_key) FROM (SELECT bank_id,storage_key FROM {} WHERE next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,bank_id,storage_key LIMIT 128) due GROUP BY bank_id", s.qualify("cloud_file_cleanup"))))
             .fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
@@ -772,22 +773,22 @@ impl PgStore {
             .await
             .map_err(db)?;
         let table = s.qualify("cloud_file_cleanup");
-        let queued: Vec<String> = sqlx::query_scalar(&format!("SELECT storage_key FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2) AND next_attempt_at<=clock_timestamp()"))
+        let queued: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2) AND next_attempt_at<=clock_timestamp()")))
             .bind(bank).bind(keys).fetch_all(&mut *conn).await.map_err(db)?;
         let mut safe = Self::unreferenced_file_keys_on(&mut conn, s, bank, &queued).await?;
         safe.retain(|key| validate_scoped_file_key(s, bank, key).is_ok());
         let result = delete(&safe).await;
         if result.is_ok() {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2)"
-            ))
+            )))
             .bind(bank)
             .bind(&queued)
             .execute(&mut *conn)
             .await
             .map_err(db)?;
         } else {
-            sqlx::query(&format!("UPDATE {table} SET attempts=least(attempts,1000000)+1, next_attempt_at=clock_timestamp()+make_interval(secs=>least(3600.0,power(2.0,least(attempts,12)))) WHERE bank_id=$1 AND storage_key=ANY($2)"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET attempts=least(attempts,1000000)+1, next_attempt_at=clock_timestamp()+make_interval(secs=>least(3600.0,power(2.0,least(attempts,12)))) WHERE bank_id=$1 AND storage_key=ANY($2)")))
                 .bind(bank).bind(&queued).execute(&mut *conn).await.map_err(db)?;
         }
         result
@@ -802,7 +803,7 @@ impl PgStore {
         bank: &str,
         documents: &[String],
     ) -> Result<()> {
-        sqlx::query(&format!("WITH removed AS (DELETE FROM {} WHERE bank_id=$1 AND document_id=ANY($2) RETURNING storage_key) DELETE FROM {} WHERE storage_key IN (SELECT storage_key FROM removed)",s.qualify("attachments"),s.qualify("file_storage")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("WITH removed AS (DELETE FROM {} WHERE bank_id=$1 AND document_id=ANY($2) RETURNING storage_key) DELETE FROM {} WHERE storage_key IN (SELECT storage_key FROM removed)",s.qualify("attachments"),s.qualify("file_storage"))))
             .bind(bank).bind(documents).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -816,10 +817,10 @@ impl PgStore {
         bank: &str,
         id: uuid::Uuid,
     ) -> Result<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2)",
             s.qualify("async_operations")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_one(&mut **tx)
@@ -836,10 +837,10 @@ impl PgStore {
         bank: &str,
         document: &str,
     ) -> Result<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND id=$2)",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .fetch_one(&mut **tx)
@@ -862,7 +863,7 @@ impl PgStore {
         let key = file_conversion_checkpoint_key(s, bank, claim.operation_id);
         self.with_bank_commit(s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,Some(claim)).await?;
-            let changed = sqlx::query(&format!("UPDATE {} SET result_metadata=result_metadata || jsonb_build_object('parser',$3::text,'file_conversion_checkpoint',$4::text),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND operation_type='file_convert_retain'",s.qualify("async_operations")))
+            let changed = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=result_metadata || jsonb_build_object('parser',$3::text,'file_conversion_checkpoint',$4::text),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND operation_type='file_convert_retain'",s.qualify("async_operations"))))
                 .bind(bank).bind(claim.operation_id).bind(parser).bind(&key).execute(&mut **tx).await.map_err(db)?;
             if changed.rows_affected()!=1 {return Err(Error::Cancelled);}
             Self::put_file_in(tx,s,&key,text.as_bytes()).await
@@ -884,23 +885,23 @@ impl PgStore {
         let claim = ctx.worker_claim.as_ref().ok_or(Error::Cancelled)?;
         self.with_bank_commit(s,bank,async|tx|{
             Self::require_worker_claim_in(tx,s,bank,Some(claim)).await?;
-            let result=sqlx::query(&format!("UPDATE {} SET file_storage_key=$3,file_original_name=$4,file_content_type=$5 WHERE bank_id=$1 AND id=$2",s.qualify("documents")))
+            let result=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET file_storage_key=$3,file_original_name=$4,file_content_type=$5 WHERE bank_id=$1 AND id=$2",s.qualify("documents"))))
                 .bind(bank).bind(document).bind(fields.key).bind(fields.filename).bind(fields.mime).execute(&mut **tx).await.map_err(db)?;
             if result.rows_affected()==0{return Err(Error::NotFound("Retained document not found".into()));}
             let checkpoint = file_conversion_checkpoint_key(s,bank,claim.operation_id);
             let operation = s.qualify("async_operations");
-            let stored:Option<Option<String>> = sqlx::query_scalar(&format!("SELECT result_metadata->>'file_conversion_checkpoint' FROM {operation} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='file_convert_retain'"))
+            let stored:Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT result_metadata->>'file_conversion_checkpoint' FROM {operation} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='file_convert_retain'")))
                 .bind(bank).bind(claim.operation_id).fetch_optional(&mut **tx).await.map_err(db)?;
             let mut retired = Vec::with_capacity(2);
             if let Some(stored) = stored.ok_or(Error::Cancelled)? {
                 if stored != checkpoint {return Err(Error::Conflict("Invalid file conversion checkpoint".into()));}
                 retired.push(checkpoint.as_str());
-                sqlx::query(&format!("UPDATE {operation} SET result_metadata=result_metadata - 'file_conversion_checkpoint' WHERE bank_id=$1 AND operation_id=$2"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {operation} SET result_metadata=result_metadata - 'file_conversion_checkpoint' WHERE bank_id=$1 AND operation_id=$2")))
                     .bind(bank).bind(claim.operation_id).execute(&mut **tx).await.map_err(db)?;
             }
             if remove_native_source { retired.push(fields.key); }
             if !retired.is_empty() {
-                sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage")))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))))
                     .bind(&retired).execute(&mut **tx).await.map_err(db)?;
             }
             Ok(())
@@ -911,10 +912,10 @@ impl PgStore {
 /// Resolve direct and inherited fact attachments for the current memory alias `m`.
 /// HTTP detail requests apply trusted source visibility and the observation's tag
 /// compatibility rule. Recall already determines which source relations to expose.
-pub(crate) fn push_fact_attachment_matches<'a>(
-    sql: &mut sqlx::QueryBuilder<'a, sqlx::Postgres>,
+pub(crate) fn push_fact_attachment_matches(
+    sql: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     s: &Schema<'_>,
-    scope: Option<&'a TagFilter>,
+    scope: Option<&TagFilter>,
 ) -> Result<()> {
     let units = s.qualify("memory_units");
     let attachments = s.qualify("attachments");
@@ -1076,10 +1077,10 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

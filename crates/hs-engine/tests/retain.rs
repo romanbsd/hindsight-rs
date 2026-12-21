@@ -1122,7 +1122,7 @@ async fn sparse_delta_commits_only_the_dirty_window() {
     let function = schema.qualify("retain_count_writes");
     let documents = schema.qualify("documents");
     let chunks = schema.qualify("chunks");
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE {audit}(n int);
          CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS
          $$ BEGIN INSERT INTO {audit} VALUES(CASE WHEN TG_TABLE_NAME='documents' THEN 1 ELSE 2 END); RETURN NEW; END $$;
@@ -1130,7 +1130,7 @@ async fn sparse_delta_commits_only_the_dirty_window() {
          FOR EACH ROW EXECUTE FUNCTION {function}();
          CREATE TRIGGER prune_count AFTER DELETE ON {chunks}
          FOR EACH STATEMENT EXECUTE FUNCTION {function}();"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1139,10 +1139,11 @@ async fn sparse_delta_commits_only_the_dirty_window() {
         .retain_batch("bank", vec![input(&parts)], RetainOptions::default(), &ctx)
         .await
         .unwrap();
-    let writes: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {audit}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let writes: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {audit}")))
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
     assert_eq!(writes, 1);
     assert_eq!(&after.unit_ids[0][..39], &before.unit_ids[0][..39]);
     assert_ne!(after.unit_ids[0][39], before.unit_ids[0][39]);
@@ -1161,10 +1162,12 @@ async fn sparse_delta_commits_only_the_dirty_window() {
             .len(),
         38
     );
-    let prunes: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {audit} WHERE n=2"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let prunes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {audit} WHERE n=2"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(prunes, 1);
     assert_eq!(embedder.count.load(Ordering::Relaxed), 41);
 }
@@ -1202,10 +1205,10 @@ async fn reprocess_uses_prior_date_in_prompt_normalization_and_storage() {
         .await
         .unwrap();
     // Simulate a much older default-dated retain without relying on wall clock sleeps.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET event_date='2025-02-10 10:00:00+00',mentioned_at='2025-02-10 10:00:00+00' WHERE id=$1",
         schema.qualify("memory_units"),
-    )).bind(first.unit_ids[0][0]).execute(store.pool()).await.unwrap();
+    ))).bind(first.unit_ids[0][0]).execute(store.pool()).await.unwrap();
     let reprocessed = engine
         .reprocess_document("bank", "old", &ctx)
         .await
@@ -1224,10 +1227,10 @@ async fn reprocess_uses_prior_date_in_prompt_normalization_and_storage() {
     );
     assert_eq!(rows[0].mentioned_at, rows[0].event_date);
     assert_eq!(requests.load(Ordering::Relaxed), 2);
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET content_hash='old-chunker-hash' WHERE document_id='old'",
         schema.qualify("chunks"),
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1355,10 +1358,10 @@ async fn delta_accounting_counts_context_and_preserves_full_submission_sentinel(
         .unwrap();
     assert_eq!(full_replace.processed_content_tokens, None);
     let schema = Schema::from_context(&ctx).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET content_hash=NULL WHERE document_id='billing' AND chunk_index=0",
         schema.qualify("chunks"),
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1405,11 +1408,11 @@ async fn queued_ann_failure_keeps_facts_and_blocks_completion_until_repaired() {
     assert_eq!(claimed[0].operation_id, ids[0]);
     let function = schema.qualify("retain_fail_ann");
     let links = schema.qualify("memory_links");
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS
          $$ BEGIN IF NEW.link_type='semantic' THEN RAISE EXCEPTION 'synthetic ANN failure'; END IF; RETURN NEW; END $$;
          CREATE TRIGGER retain_fail_ann BEFORE INSERT ON {links} FOR EACH ROW EXECUTE FUNCTION {function}();"
-    )).execute(store.pool()).await.unwrap();
+    ))).execute(store.pool()).await.unwrap();
     assert!(matches!(
         engine.run_queued_retain("bank", &claimed[0], &ctx).await,
         Err(Error::Db(_))
@@ -1448,10 +1451,12 @@ async fn queued_ann_failure_keeps_facts_and_blocks_completion_until_repaired() {
             .await
             .unwrap()
     );
-    sqlx::query(&format!("DROP TRIGGER retain_fail_ann ON {links}"))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER retain_fail_ann ON {links}"
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     let claimed = store
         .claim_batch(&schema, "worker", &["retain".into()], 1)
         .await
@@ -1930,13 +1935,13 @@ async fn directional_temporal_top_k_matches_range_sort_with_ties_and_exclusions(
         .unwrap();
     let mut expected = Vec::new();
     for index in [0, 99, 101] {
-        let rows:Vec<(Uuid,f64)>=sqlx::query_as(&format!(
+        let rows:Vec<(Uuid,f64)>=sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id,greatest(0.3,1-abs(extract(epoch FROM (coalesce(occurred_start,mentioned_at,event_date)-$3)))/86400)::float8
              FROM {} WHERE bank_id=$1 AND fact_type=$2 AND NOT(id=ANY($4))
              AND coalesce(occurred_start,mentioned_at,event_date) BETWEEN $3-interval '24 hours' AND $3+interval '24 hours'
              ORDER BY abs(extract(epoch FROM (coalesce(occurred_start,mentioned_at,event_date)-$3))),id LIMIT 20",
             schema.qualify("memory_units"),
-        )).bind("bank").bind(probes[index].fact_type.as_str()).bind(hs_store::to_pg_time(at).unwrap()).bind(excluded)
+        ))).bind("bank").bind(probes[index].fact_type.as_str()).bind(hs_store::to_pg_time(at).unwrap()).bind(excluded)
             .fetch_all(store.pool()).await.unwrap();
         expected.extend(rows.into_iter().map(|(id, weight)| (index, id, weight)));
     }
@@ -1984,10 +1989,10 @@ async fn assert_removed_operation_rolls_back(batch: i64) {
         )
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE operation_id=$1",
             schema.qualify("async_operations")
-        ))
+        )))
         .bind(ids[0])
         .execute(store.pool())
         .await
@@ -2114,10 +2119,10 @@ async fn queued_retain_restores_authorization_and_user_origin() {
     );
     engine.drain_extensions().await;
     assert!(policy.0.load(Ordering::SeqCst));
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -2180,10 +2185,10 @@ async fn async_retain_checks_effective_scopes_before_queueing_and_returns_origin
             .result_metadata["items_count"],
         2
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();

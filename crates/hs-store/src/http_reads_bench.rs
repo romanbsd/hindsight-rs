@@ -23,10 +23,13 @@ fn report(name: &str, mut samples: [Vec<Duration>; 2]) {
 }
 
 async fn drop_schema(store: &PgStore, name: &str) {
-    sqlx::query(&format!("DROP SCHEMA {} CASCADE", crate::quote_ident(name)))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {} CASCADE",
+        crate::quote_ident(name)
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
 }
 
 async fn compare_discovery(store: &PgStore, allowed: &[String], label: &str) {
@@ -81,7 +84,10 @@ async fn doc13_pass1_benchmark_discovery_and_retention() {
                 .unwrap();
             }
         }
-        sqlx::raw_sql(&ddl).execute(store.pool()).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl.clone()))
+            .execute(store.pool())
+            .await
+            .unwrap();
     }
     let allowed = &names[..12];
     compare_discovery(&store, allowed, "9 discovery 12 of 96 schemas").await;
@@ -89,11 +95,11 @@ async fn doc13_pass1_benchmark_discovery_and_retention() {
     let extra: Vec<_> = (96..512).map(|i| format!("{prefix}_{i:03}")).collect();
     for name in &extra {
         let schema = Schema::new(name).unwrap();
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE SCHEMA {}; CREATE TABLE {} (operation_id uuid primary key)",
             crate::quote_ident(name),
             schema.qualify("async_operations")
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -111,7 +117,7 @@ async fn doc13_pass1_benchmark_discovery_and_retention() {
     let mut samples = [Vec::new(), Vec::new()];
     for round in 0..7 {
         for new in [round % 2 == 0, round % 2 != 0] {
-            sqlx::query(&format!("INSERT INTO {expired} VALUES (gen_random_uuid(),'bank','completed',now()-interval '2 days',NULL,NULL,NULL)")).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {expired} VALUES (gen_random_uuid(),'bank','completed',now()-interval '2 days',NULL,NULL,NULL)"))).execute(store.pool()).await.unwrap();
             let start = Instant::now();
             let candidates = if new {
                 store
@@ -250,9 +256,9 @@ async fn doc13_pass1_benchmark_delivery_and_lookup() {
                 }
             }
             samples[usize::from(new)].push(start.elapsed());
-            let (count,distinct,matching):(i64,i64,i64)=sqlx::query_as(&format!("SELECT count(*),count(DISTINCT task_payload->>'event_id'),count(*) FILTER (WHERE task_payload->>'status'='block' AND task_payload->>'source_operation_id'='') FROM {operations}")).fetch_one(store.pool()).await.unwrap();
+            let (count,distinct,matching):(i64,i64,i64)=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*),count(DISTINCT task_payload->>'event_id'),count(*) FILTER (WHERE task_payload->>'status'='block' AND task_payload->>'source_operation_id'='') FROM {operations}"))).fetch_one(store.pool()).await.unwrap();
             assert_eq!((count, distinct, matching), (60, 30, 60));
-            sqlx::query(&format!("DELETE FROM {operations}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {operations}")))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -260,7 +266,7 @@ async fn doc13_pass1_benchmark_delivery_and_lookup() {
     }
     report("14 defense webhooks 30 decisions two subscribers", samples);
     let units = schema.qualify("memory_units");
-    let ids:Vec<Uuid>=sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,tags,metadata) SELECT $1,repeat('fixture memory ',80)||i,ARRAY[CASE WHEN i%10=0 THEN 'visible' ELSE 'hidden' END],jsonb_build_object('index',i) FROM generate_series(1,2000) i RETURNING id")).bind(bank).fetch_all(store.pool()).await.unwrap();
+    let ids:Vec<Uuid>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,tags,metadata) SELECT $1,repeat('fixture memory ',80)||i,ARRAY[CASE WHEN i%10=0 THEN 'visible' ELSE 'hidden' END],jsonb_build_object('index',i) FROM generate_series(1,2000) i RETURNING id"))).bind(bank).fetch_all(store.pool()).await.unwrap();
     let scope = TagFilter {
         tags: vec!["visible".into()],
         mode: TagsMatch::AnyStrict,
@@ -361,7 +367,7 @@ async fn benchmark_pass2_retention(store: &PgStore, prefix: &str) {
     let schemas: Vec<_> = (0..64).map(|i| format!("{prefix}_{i:03}")).collect();
     for name in &schemas {
         let s = Schema::new(name).unwrap();
-        sqlx::raw_sql(&format!("CREATE SCHEMA {}; CREATE TABLE {} (status text, updated_at timestamptz); CREATE TABLE {} (started_at timestamptz); CREATE TABLE {} (started_at timestamptz)", crate::quote_ident(name),s.qualify("async_operations"),s.qualify("audit_log"),s.qualify("llm_requests"))).execute(store.pool()).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {}; CREATE TABLE {} (status text, updated_at timestamptz); CREATE TABLE {} (started_at timestamptz); CREATE TABLE {} (started_at timestamptz)", crate::quote_ident(name),s.qualify("async_operations"),s.qualify("audit_log"),s.qualify("llm_requests")))).execute(store.pool()).await.unwrap();
     }
     let policies = [
         (RetentionTable::Operations, 1),
@@ -372,7 +378,7 @@ async fn benchmark_pass2_retention(store: &PgStore, prefix: &str) {
         for (i, name) in schemas.iter().enumerate() {
             if dense || i == 3 {
                 let s = Schema::new(name).unwrap();
-                sqlx::raw_sql(&format!("INSERT INTO {} VALUES('completed',now()-interval '2 days'); INSERT INTO {} VALUES(now()-interval '2 days'); INSERT INTO {} VALUES(now()-interval '2 days')",s.qualify("async_operations"),s.qualify("audit_log"),s.qualify("llm_requests"))).execute(store.pool()).await.unwrap();
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO {} VALUES('completed',now()-interval '2 days'); INSERT INTO {} VALUES(now()-interval '2 days'); INSERT INTO {} VALUES(now()-interval '2 days')",s.qualify("async_operations"),s.qualify("audit_log"),s.qualify("llm_requests")))).execute(store.pool()).await.unwrap();
             }
         }
         for count in [12, 64] {
@@ -407,10 +413,13 @@ async fn benchmark_pass2_retention(store: &PgStore, prefix: &str) {
     }
     // Missing relation fallback preserves other eligible policies.
     let first = Schema::new(&schemas[0]).unwrap();
-    sqlx::query(&format!("DROP TABLE {}", first.qualify("audit_log")))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {}",
+        first.qualify("audit_log")
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     let groups = store
         .scoped_retention_candidates(&schemas[..2], &policies)
         .await
@@ -440,16 +449,16 @@ async fn doc13_pass3_benchmark_worker_readiness() {
     let names: Vec<_> = (0..128).map(|i| format!("{prefix}_{i:03}")).collect();
     for name in &names {
         let s = Schema::new(name).unwrap();
-        sqlx::raw_sql(&format!("CREATE SCHEMA {}; CREATE TABLE {} (status text, task_payload jsonb, operation_type text, next_retry_at timestamptz)",crate::quote_ident(name),s.qualify("async_operations"))).execute(store.pool()).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {}; CREATE TABLE {} (status text, task_payload jsonb, operation_type text, next_retry_at timestamptz)",crate::quote_ident(name),s.qualify("async_operations")))).execute(store.pool()).await.unwrap();
     }
     for dense in [false, true] {
         for (index, name) in names.iter().enumerate() {
             if dense || index % 17 == 0 {
                 let s = Schema::new(name).unwrap();
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {} VALUES('pending','{{}}','retain',NULL)",
                     s.qualify("async_operations")
-                ))
+                )))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -516,10 +525,10 @@ async fn previous_document_write_visible(
     doc: &str,
     ctx: &hs_core::RequestContext,
 ) -> Result<bool> {
-    let tags: Option<Vec<String>> = sqlx::query_scalar(&format!(
+    let tags: Option<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",
         s.qualify("documents")
-    ))
+    )))
     .bind(bank)
     .bind(doc)
     .fetch_optional(&mut **tx)
@@ -530,7 +539,7 @@ async fn previous_document_write_visible(
         return Ok(false);
     }
     hs_core::scopes::check_write_tags(ctx, &tags)?;
-    let tags:Vec<Vec<String>>=sqlx::query_scalar(&format!("SELECT DISTINCT coalesce(m.tags,ARRAY[]::varchar[]) FROM {} m WHERE m.bank_id=$1 AND (m.document_id=$2 OR m.chunk_id IN (SELECT chunk_id FROM {} WHERE bank_id=$1 AND document_id=$2))",s.qualify("memory_units"),s.qualify("chunks"))).bind(bank).bind(doc).fetch_all(&mut **tx).await.map_err(db)?;
+    let tags:Vec<Vec<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT DISTINCT coalesce(m.tags,ARRAY[]::varchar[]) FROM {} m WHERE m.bank_id=$1 AND (m.document_id=$2 OR m.chunk_id IN (SELECT chunk_id FROM {} WHERE bank_id=$1 AND document_id=$2))",s.qualify("memory_units"),s.qualify("chunks")))).bind(bank).bind(doc).fetch_all(&mut **tx).await.map_err(db)?;
     for tags in tags {
         if !TagFilter::matches_groups(&ctx.tag_scope, Some(&tags)) {
             return Err(hs_core::Error::Forbidden(
@@ -560,7 +569,7 @@ async fn doc13_pass3_benchmark_document_scope() {
     let docs = s.qualify("documents");
     let units = s.qualify("memory_units");
     let chunks = s.qualify("chunks");
-    sqlx::raw_sql(&format!("CREATE SCHEMA {}; CREATE TABLE {docs} (bank_id text,id text,tags varchar[]); CREATE TABLE {units} (bank_id text,document_id text,chunk_id text,tags varchar[]); CREATE TABLE {chunks} (bank_id text,document_id text,chunk_id text); INSERT INTO {docs} VALUES('bench','doc',ARRAY['visible'])",crate::quote_ident(&name))).execute(store.pool()).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {}; CREATE TABLE {docs} (bank_id text,id text,tags varchar[]); CREATE TABLE {units} (bank_id text,document_id text,chunk_id text,tags varchar[]); CREATE TABLE {chunks} (bank_id text,document_id text,chunk_id text); INSERT INTO {docs} VALUES('bench','doc',ARRAY['visible'])",crate::quote_ident(&name)))).execute(store.pool()).await.unwrap();
     let ctx = RequestContext {
         tag_scope: vec![TagGroup::Leaf {
             tags: vec!["visible".into()],
@@ -572,11 +581,11 @@ async fn doc13_pass3_benchmark_document_scope() {
         ..Default::default()
     };
     for count in [8, 1000, 10000] {
-        sqlx::query(&format!("TRUNCATE {units}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("TRUNCATE {units}")))
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query(&format!("INSERT INTO {units} SELECT 'bench','doc',NULL,ARRAY['visible','topic:'||(i%128),'group:'||(i/128)] FROM generate_series(1,$1) i")).bind(count).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units} SELECT 'bench','doc',NULL,ARRAY['visible','topic:'||(i%128),'group:'||(i/128)] FROM generate_series(1,$1) i"))).bind(count).execute(store.pool()).await.unwrap();
         let mut samples = [vec![], vec![]];
         for round in 0..7 {
             for new in [round % 2 == 0, round % 2 != 0] {
@@ -597,9 +606,9 @@ async fn doc13_pass3_benchmark_document_scope() {
             samples,
         );
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units} VALUES('bench','doc',NULL,ARRAY['hidden'])"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();

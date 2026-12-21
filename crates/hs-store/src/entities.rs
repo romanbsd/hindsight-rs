@@ -130,7 +130,7 @@ impl PgStore {
             .map_err(db)?;
         let mut candidates = Vec::new();
         for batch in names.chunks(self.entity_candidate_batch) {
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT n.name AS input_name, found.* FROM unnest($1::text[]) WITH ORDINALITY n(name, position)
                  CROSS JOIN LATERAL (
                    SELECT {projection}, public.similarity(lower(e.canonical_name), lower(n.name)) AS similarity
@@ -138,7 +138,7 @@ impl PgStore {
                      AND lower(e.canonical_name) OPERATOR(public.%) lower(n.name)
                    ORDER BY similarity DESC, e.id LIMIT $3
                  ) found ORDER BY n.position, found.similarity DESC, found.id",
-            )).bind(batch).bind(bank).bind(self.entity_candidate_limit)
+            ))).bind(batch).bind(bank).bind(self.entity_candidate_limit)
                 .fetch_all(&mut *tx).await.map_err(db)?;
             for row in rows {
                 candidates.push(decode(&row)?);
@@ -177,12 +177,12 @@ impl PgStore {
             .map(|entity| if entity.label { "label" } else { "regular" })
             .collect();
         let table = s.qualify("entities");
-        let inserted = sqlx::query(&format!(
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} (bank_id,id,canonical_name,metadata,entity_kind)
              SELECT $1,u.* FROM unnest($2::uuid[], $3::text[], $4::jsonb[], $5::text[]) u
              WHERE EXISTS (SELECT 1 FROM {} WHERE bank_id=$1)",
             s.qualify("banks"),
-        ))
+        )))
         .bind(bank)
         .bind(&ids)
         .bind(names)
@@ -230,11 +230,11 @@ impl PgStore {
         }
         let (ids, counts): (Vec<_>, Vec<_>) = mentions.iter().copied().unzip();
         let table = s.qualify("entities");
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} e SET mention_count=e.mention_count+u.n::int,last_seen=clock_timestamp()
              FROM (SELECT id,sum(count) AS n FROM unnest($2::uuid[],$3::int[]) AS input(id,count) GROUP BY id) u
              WHERE e.bank_id=$1 AND e.id=u.id"
-        )).bind(bank).bind(ids).bind(counts).execute(&mut **tx).await.map_err(db)?.rows_affected())
+        ))).bind(bank).bind(ids).bind(counts).execute(&mut **tx).await.map_err(db)?.rows_affected())
     }
 
     /// Record entity co-occurrences, canonicalizing the pair order and combining duplicate pairs.
@@ -273,7 +273,7 @@ impl PgStore {
         let (left, right): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
         let table = s.qualify("entity_cooccurrences");
         let entities = s.qualify("entities");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS current (entity_id_1, entity_id_2, cooccurrence_count)
              SELECT least(u.a,u.b), greatest(u.a,u.b), sum(u.count)::int
              FROM unnest($2::uuid[], $3::uuid[], $4::int[]) u(a,b,count)
@@ -283,7 +283,7 @@ impl PgStore {
              ON CONFLICT (entity_id_1,entity_id_2) DO UPDATE SET
                 cooccurrence_count=current.cooccurrence_count + EXCLUDED.cooccurrence_count,
                 last_cooccurred=clock_timestamp()",
-        ))
+        )))
         .bind(bank)
         .bind(left)
         .bind(right)
@@ -308,13 +308,13 @@ impl PgStore {
         let mut conn = self.acquire().await?;
         let table = s.qualify("entity_cooccurrences");
         let entities = s.qualify("entities");
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT c.entity_id_1,c.entity_id_2,c.cooccurrence_count FROM {table} c
              JOIN {entities} a ON a.id=c.entity_id_1 AND a.bank_id=$1
              JOIN {entities} b ON b.id=c.entity_id_2 AND b.bank_id=$1
              WHERE c.entity_id_1=ANY($2) OR c.entity_id_2=ANY($2)
              ORDER BY c.cooccurrence_count DESC, c.entity_id_1, c.entity_id_2",
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -365,10 +365,10 @@ impl PgStore {
         id: EntityId,
     ) -> Result<Option<Entity>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("entities")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut *conn)

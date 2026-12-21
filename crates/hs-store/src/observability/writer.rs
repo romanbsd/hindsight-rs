@@ -248,13 +248,13 @@ fn batch_json(rows: &[&str]) -> String {
     result
 }
 async fn attach_memories(pool: &PgPool, s: &Schema<'_>, patches: &[&str]) -> sqlx::Result<()> {
-    sqlx::query(&format!("WITH patches AS (SELECT * FROM jsonb_to_recordset($1::jsonb) r(trace_id text,document_id text,memory_ids jsonb)), target AS (SELECT t.id,p.memory_ids FROM {} t JOIN patches p ON p.trace_id=t.trace_id AND t.metadata->>'document_id'=p.document_id ORDER BY t.id FOR UPDATE OF t) UPDATE {} t SET metadata=jsonb_set(t.metadata,'{{memory_ids}}',target.memory_ids) FROM target WHERE t.id=target.id",s.qualify("llm_requests"),s.qualify("llm_requests"))).bind(batch_json(patches)).execute(pool).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("WITH patches AS (SELECT * FROM jsonb_to_recordset($1::jsonb) r(trace_id text,document_id text,memory_ids jsonb)), target AS (SELECT t.id,p.memory_ids FROM {} t JOIN patches p ON p.trace_id=t.trace_id AND t.metadata->>'document_id'=p.document_id ORDER BY t.id FOR UPDATE OF t) UPDATE {} t SET metadata=jsonb_set(t.metadata,'{{memory_ids}}',target.memory_ids) FROM target WHERE t.id=target.id",s.qualify("llm_requests"),s.qualify("llm_requests")))).bind(batch_json(patches)).execute(pool).await?;
     Ok(())
 }
 async fn insert_llm(pool: &PgPool, s: &Schema<'_>, rows: &[&str]) -> sqlx::Result<()> {
     // D-109: fence by captured bank UUID (legacy timestamp fallback) and row lock. A deleted bank's
     // late calls cannot revive its trace rows, including after recreation.
-    sqlx::query(&format!("WITH input AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::jsonb) r(
+    sqlx::query(sqlx::AssertSqlSafe(format!("WITH input AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::jsonb) r(
       id uuid,bank_id text,operation text,scope text,trace_id text,span_id text,parent_span_id text,
       provider text,model text,status text,started_at timestamptz,ended_at timestamptz,duration_ms int,
       input_tokens int,output_tokens int,cached_tokens int,total_tokens int,thoughts_tokens int,
@@ -263,13 +263,13 @@ async fn insert_llm(pool: &PgPool, s: &Schema<'_>, rows: &[&str]) -> sqlx::Resul
       INSERT INTO {} (id,bank_id,operation,scope,trace_id,span_id,parent_span_id,provider,model,status,
       started_at,ended_at,duration_ms,input_tokens,output_tokens,cached_tokens,total_tokens,thoughts_tokens,input,output,error,llm_info,metadata)
       SELECT i.* FROM input i LEFT JOIN banks b ON b.bank_id=i.bank_id WHERE i.bank_id IS NULL OR (b.bank_id IS NOT NULL AND CASE WHEN i.metadata ? 'bank_internal_id' THEN i.metadata->>'bank_internal_id'=b.internal_id::text ELSE i.started_at>=b.created_at END)
-      ON CONFLICT(id) DO NOTHING",s.qualify("banks"),s.qualify("llm_requests"))).bind(batch_json(rows)).execute(pool).await?;
+      ON CONFLICT(id) DO NOTHING",s.qualify("banks"),s.qualify("llm_requests")))).bind(batch_json(rows)).execute(pool).await?;
     Ok(())
 }
 async fn insert_audit(pool: &PgPool, s: &Schema<'_>, rows: &[&str]) -> sqlx::Result<()> {
-    sqlx::query(&format!("INSERT INTO {} (id,action,transport,bank_id,started_at,ended_at,request,response,metadata)
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (id,action,transport,bank_id,started_at,ended_at,request,response,metadata)
       SELECT * FROM jsonb_to_recordset($1::jsonb) r(id uuid,action text,transport text,bank_id text,started_at timestamptz,ended_at timestamptz,request jsonb,response jsonb,metadata jsonb)
-      ON CONFLICT(id) DO NOTHING",s.qualify("audit_log"))).bind(batch_json(rows)).execute(pool).await?;
+      ON CONFLICT(id) DO NOTHING",s.qualify("audit_log")))).bind(batch_json(rows)).execute(pool).await?;
     Ok(())
 }
 

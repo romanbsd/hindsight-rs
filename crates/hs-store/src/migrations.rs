@@ -95,15 +95,18 @@ impl PgStore {
                 continue;
             }
             // Hold the same lock ALTER TABLE needs before checking that there are no rows.
-            sqlx::query(&format!("LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE"))
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-            let populated: bool =
-                sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {relation})"))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE"
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            let populated: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS (SELECT 1 FROM {relation})"
+            )))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
             if populated {
                 return Err(Error::Conflict(format!(
                     "{relation}.embedding is vector({current}), expected vector({expected}); run hindsight-admin reembed"
@@ -112,17 +115,17 @@ impl PgStore {
             let model_index = "idx_mental_models_embedding";
             if table == "mental_models" && expected > HNSW_MAX_DIMENSIONS {
                 // D-020: the empty models table can switch to exact vector search.
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DROP INDEX IF EXISTS {}",
                     schema.qualify(model_index)
-                ))
+                )))
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
             }
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE {relation} ALTER COLUMN embedding TYPE public.vector({expected})"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -130,10 +133,10 @@ impl PgStore {
                 && current > HNSW_MAX_DIMENSIONS
                 && expected <= HNSW_MAX_DIMENSIONS
             {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "CREATE INDEX IF NOT EXISTS {model_index} ON {relation}
                      USING hnsw (embedding public.vector_cosine_ops)"
-                ))
+                )))
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
@@ -148,10 +151,10 @@ async fn migrate(connection: &mut PgConnection, schema: &Schema<'_>) -> Result<(
     bootstrap_extensions(connection).await?;
     let mut tx = connection.begin().await.map_err(db)?;
     schema_lock(&mut tx, schema).await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE SCHEMA IF NOT EXISTS {}",
         quote_ident(schema.as_str())
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .map_err(db)?;
@@ -169,11 +172,12 @@ async fn migrate(connection: &mut PgConnection, schema: &Schema<'_>) -> Result<(
         .await
         .map_err(db)?;
     if has_version {
-        let revisions: Vec<String> =
-            sqlx::query_scalar(&format!("SELECT version_num FROM {version_table}"))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db)?;
+        let revisions: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT version_num FROM {version_table}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
         if !matches!(revisions.as_slice(), [revision] if ALEMBIC_COMPAT.lines().any(|acceptable| acceptable == revision))
         {
             return Err(Error::Conflict(format!(
@@ -196,7 +200,7 @@ async fn run_ledger(
     adopt: bool,
 ) -> Result<()> {
     let ledger = schema.qualify("_sqlx_migrations");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {ledger} (
             version BIGINT PRIMARY KEY,
             description TEXT NOT NULL,
@@ -205,13 +209,13 @@ async fn run_ledger(
             checksum BYTEA NOT NULL,
             execution_time BIGINT NOT NULL
         )",
-    ))
+    )))
     .execute(&mut **tx)
     .await
     .map_err(db)?;
-    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(&format!(
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT version, success, checksum FROM {ledger} ORDER BY version"
-    ))
+    )))
     .fetch_all(&mut **tx)
     .await
     .map_err(db)?;
@@ -245,16 +249,16 @@ async fn run_ledger(
                     "Tenant migrations must be transactional".into(),
                 ));
             }
-            sqlx::raw_sql(&migration.sql)
+            sqlx::raw_sql(migration.sql.clone())
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?;
         }
         let elapsed = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {ledger} (version, description, success, checksum, execution_time)
              VALUES ($1, $2, true, $3, $4)",
-        ))
+        )))
         .bind(migration.version)
         .bind(migration.description.as_ref())
         .bind(migration.checksum.as_ref())
@@ -274,10 +278,10 @@ async fn bootstrap_extensions(connection: &mut PgConnection) -> Result<()> {
         .await
         .map_err(db)?;
     for extension in EXTENSIONS {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA public",
             quote_ident(extension)
-        ))
+        )))
         .execute(&mut *tx)
         .await
         .map_err(db)?;

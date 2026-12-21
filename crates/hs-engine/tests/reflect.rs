@@ -155,10 +155,10 @@ fn request(query: &str) -> ReflectRequest {
 
 async fn clean(store: &PgStore, ctx: &RequestContext) {
     let s = Schema::from_context(ctx).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1287,7 +1287,10 @@ async fn deferred_page_content_uses_the_initial_visibility_snapshot() {
                         panic!("requested page should be read")
                     };
                     if pages.is_empty() {
-                        sqlx::query(query).execute(store.pool()).await.unwrap();
+                        sqlx::query(sqlx::AssertSqlSafe(query.clone()))
+                            .execute(store.pool())
+                            .await
+                            .unwrap();
                     }
                     pages.push((page.id, page.content));
                     Ok(pages)
@@ -1594,10 +1597,10 @@ async fn batched_reflect_reads_preserve_visibility_and_deduplicate_sources() {
         .remove(0)
         .chunk_id
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET chunk_id=$1 WHERE bank_id=$2 AND id=$3",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(private_chunk)
     .bind("bank")
     .bind(root)
@@ -1943,10 +1946,10 @@ async fn packed_sources_preserve_null_text_and_complete_large_batches() {
         );
         replace_source_fixture_text(&store, &s, &doc, &compressible).await;
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET original_text=NULL WHERE bank_id='bank' AND id='dense-5'",
         s.qualify("documents")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1983,19 +1986,19 @@ async fn packed_sources_preserve_null_text_and_complete_large_batches() {
 }
 
 async fn replace_source_fixture_text(store: &PgStore, s: &Schema<'_>, doc: &str, text: &str) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET original_text=$1 WHERE bank_id='bank' AND id=$2",
         s.qualify("documents")
-    ))
+    )))
     .bind(text)
     .bind(doc)
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET chunk_text=$1 WHERE bank_id='bank' AND document_id=$2",
         s.qualify("chunks")
-    ))
+    )))
     .bind(text)
     .bind(doc)
     .execute(store.pool())
@@ -2043,7 +2046,7 @@ async fn full_source_oracle(
                     full.documents.insert(doc.clone(), row.get("original_text"));
                 }
                 if let Some(chunk) = &chunk {
-                    let text:Option<String>=sqlx::query_scalar(&format!("SELECT chunk_text FROM {} WHERE bank_id='bank' AND chunk_id=$1 AND document_id=$2",s.qualify("chunks"))).bind(chunk).bind(doc).fetch_optional(store.pool()).await.unwrap();
+                    let text:Option<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT chunk_text FROM {} WHERE bank_id='bank' AND chunk_id=$1 AND document_id=$2",s.qualify("chunks")))).bind(chunk).bind(doc).fetch_optional(store.pool()).await.unwrap();
                     if let Some(text) = text {
                         full.chunks.insert(chunk.clone(), text);
                     }

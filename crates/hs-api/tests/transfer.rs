@@ -153,14 +153,14 @@ async fn assert_facts(f: &common::Fixture, bank: &str) {
             .all(|unit| unit.embedding.as_ref().unwrap().as_slice() == [1.0, 0.0, 0.0])
     );
     let unit_table = schema.qualify("memory_units");
-    let (observations, proof): (i64, i64) = sqlx::query_as(&format!(
+    let (observations, proof): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*),SUM(cardinality(source_memory_ids)) FROM {unit_table} WHERE bank_id=$1 AND fact_type='observation'"
-    )).bind(bank).fetch_one(f.store.pool()).await.unwrap();
+    ))).bind(bank).fetch_one(f.store.pool()).await.unwrap();
     assert_eq!((observations, proof), (1, 2));
-    let causal = sqlx::query_scalar::<_, i64>(&format!(
+    let causal = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} l JOIN {unit_table} m ON m.id=l.from_unit_id WHERE l.bank_id=$1 AND l.link_type='caused_by' AND m.document_id='from_python'",
         schema.qualify("memory_links")
-    ))
+    )))
     .bind(bank)
     .fetch_one(f.store.pool())
     .await
@@ -180,10 +180,10 @@ async fn assert_selected_export(f: &common::Fixture, bank: &str, other_document:
         .retained_units(&schema, bank, other_document)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(bank_id,text,fact_type,source_memory_ids) VALUES($1,'cross-document observation','observation',$2)",
         schema.qualify("memory_units")
-    )).bind(bank).bind(vec![selected[0].id,other[0].id]).execute(f.store.pool()).await.unwrap();
+    ))).bind(bank).bind(vec![selected[0].id,other[0].id]).execute(f.store.pool()).await.unwrap();
     let mut selection = hs_store::transfer::ExportSelection {
         document_ids: Some(vec!["from_python".into()]),
         scope: None,
@@ -272,9 +272,9 @@ async fn seed_carried_data(f: &common::Fixture, s: &Schema<'_>, bank: &str) {
         let pending: Vec<_> = records.iter().zip(TRANSFER_ATTACHMENTS).map(|(record,(_,bytes))|(record,bytes)).collect();
         hs_store::PgStore::ensure_native_attachments_in(tx,s,&pending).await?;
         let entities=s.qualify("entities");
-        sqlx::query(&format!("INSERT INTO {} (bank_id,entity_id) SELECT $1,id FROM {entities} WHERE bank_id=$1 ON CONFLICT DO NOTHING",s.qualify("entity_maintenance_queue")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (bank_id,entity_id) SELECT $1,id FROM {entities} WHERE bank_id=$1 ON CONFLICT DO NOTHING",s.qualify("entity_maintenance_queue"))))
             .bind(bank).execute(&mut **tx).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {} (bank_id,document_id,text,entity_ids) SELECT $1,'from_python','archived '||i,ARRAY(SELECT id FROM {entities} WHERE bank_id=$1 ORDER BY id) FROM generate_series(1,2) i",s.qualify("invalidated_memory_units")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (bank_id,document_id,text,entity_ids) SELECT $1,'from_python','archived '||i,ARRAY(SELECT id FROM {entities} WHERE bank_id=$1 ORDER BY id) FROM generate_series(1,2) i",s.qualify("invalidated_memory_units"))))
             .bind(bank).execute(&mut **tx).await.unwrap();
         Ok(())
     }).await.unwrap();
@@ -303,10 +303,10 @@ async fn assert_carried_data(f: &common::Fixture, s: &Schema<'_>, bank: &str) {
         );
     }
     let entities = s.qualify("entities");
-    let queue: Vec<String>=sqlx::query_scalar(&format!("SELECT e.canonical_name FROM {} q JOIN {entities} e ON e.bank_id=q.bank_id AND e.id=q.entity_id WHERE q.bank_id=$1 ORDER BY e.canonical_name",s.qualify("entity_maintenance_queue")))
+    let queue: Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT e.canonical_name FROM {} q JOIN {entities} e ON e.bank_id=q.bank_id AND e.id=q.entity_id WHERE q.bank_id=$1 ORDER BY e.canonical_name",s.qualify("entity_maintenance_queue"))))
         .bind(bank).fetch_all(f.store.pool()).await.unwrap();
     assert_eq!(queue, ["Alice", "tea"]);
-    let archived:Vec<(String,Vec<String>)>=sqlx::query_as(&format!("SELECT a.text,ARRAY(SELECT e.canonical_name FROM {entities} e WHERE e.bank_id=a.bank_id AND e.id=ANY(a.entity_ids) ORDER BY e.canonical_name) FROM {} a WHERE a.bank_id=$1 ORDER BY a.text",s.qualify("invalidated_memory_units")))
+    let archived:Vec<(String,Vec<String>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT a.text,ARRAY(SELECT e.canonical_name FROM {entities} e WHERE e.bank_id=a.bank_id AND e.id=ANY(a.entity_ids) ORDER BY e.canonical_name) FROM {} a WHERE a.bank_id=$1 ORDER BY a.text",s.qualify("invalidated_memory_units"))))
         .bind(bank).fetch_all(f.store.pool()).await.unwrap();
     assert_eq!(
         archived,
@@ -431,10 +431,10 @@ async fn python_document_roundtrip_conflicts_and_bank_operations() {
     assert_eq!(second["mental_models_updated"], json!([]));
     assert_eq!(second["operation_ids"], json!([]));
     let model_created: jiff::Timestamp = "2025-02-03T04:05:06.123456Z".parse().unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET created_at=$3::text::timestamptz WHERE bank_id=$1 AND id=$2",
         schema.qualify("mental_models")
-    ))
+    )))
     .bind(source)
     .bind("tea-model")
     .bind(model_created.to_string())
@@ -624,17 +624,17 @@ impl hs_models::embed::Embedder for ControlledEmbedder {
                 .begin()
                 .await
                 .map_err(anyhow::Error::from)?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id='transfer-race' AND fact_type='observation'",
                 schema.qualify("memory_units")
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id='transfer-race' AND id='from_python'",
                 schema.qualify("documents")
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?;
@@ -643,10 +643,10 @@ impl hs_models::embed::Embedder for ControlledEmbedder {
         let model = self.delete_model.lock().unwrap().take();
         if let Some(model) = model {
             let schema = Schema::new(&model.schema)?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1 AND id=$2",
                 schema.qualify("mental_models")
-            ))
+            )))
             .bind(&model.bank)
             .bind(&model.id)
             .execute(model.store.pool())
@@ -720,7 +720,7 @@ async fn skipped_model_is_embedded_if_identity_disappears_before_commit() {
             .await
             .unwrap();
     }
-    sqlx::query(&format!("INSERT INTO {models}(bank_id,id,name,source_query,content,subtype,created_at) VALUES('model-source','first','First','query','archive first','pinned','2025-01-01'),('model-source','second','Second','query','archive second','pinned','2025-01-02'),('model-target','first','Existing','query','existing','pinned',now())")).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {models}(bank_id,id,name,source_query,content,subtype,created_at) VALUES('model-source','first','First','query','archive first','pinned','2025-01-01'),('model-source','second','Second','query','archive second','pinned','2025-01-02'),('model-target','first','Existing','query','existing','pinned',now())"))).execute(f.store.pool()).await.unwrap();
     let submitted = post(
         &f,
         &format!("{BASE}/model-source/document-transfer/export?include_knowledge_base=true"),
@@ -800,10 +800,10 @@ async fn carried_rows_preserve_defaults_and_first_conflicting_row() {
         })
         .await
         .unwrap();
-    let actual: Vec<(String, i32)> = sqlx::query_as(&format!(
+    let actual: Vec<(String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name,priority FROM {} WHERE bank_id=$1 ORDER BY name",
         schema.qualify("directives")
-    ))
+    )))
     .bind(bank)
     .fetch_all(f.store.pool())
     .await
@@ -829,9 +829,9 @@ async fn native_archive_rolls_back_with_queue_failure() {
     let schema = Schema::new(&f.schema).unwrap();
     let func = schema.qualify("reject_transfer_queue");
     let operations = schema.qualify("async_operations");
-    sqlx::query(&format!("CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture rejection'; END;$$"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture rejection'; END;$$")))
         .execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("CREATE TRIGGER reject_transfer BEFORE INSERT ON {operations} FOR EACH ROW EXECUTE FUNCTION {func}()"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER reject_transfer BEFORE INSERT ON {operations} FOR EACH ROW EXECUTE FUNCTION {func}()")))
         .execute(f.store.pool()).await.unwrap();
     let bank = "rollback-native-transfer";
     let (status, _) = submit_zip(
@@ -841,18 +841,18 @@ async fn native_archive_rolls_back_with_queue_failure() {
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    let files: i64 = sqlx::query_scalar(&format!(
+    let files: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {}",
         schema.qualify("file_storage")
-    ))
+    )))
     .fetch_one(f.store.pool())
     .await
     .unwrap();
     assert_eq!(files, 0);
-    let banks: i64 = sqlx::query_scalar(&format!(
+    let banks: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE bank_id=$1",
         schema.qualify("banks")
-    ))
+    )))
     .bind(bank)
     .fetch_one(f.store.pool())
     .await

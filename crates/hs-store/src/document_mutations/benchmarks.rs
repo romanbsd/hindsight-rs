@@ -96,7 +96,7 @@ async fn previous_preview(
 }
 
 async fn previous_history(store: &PgStore, schema: &Schema<'_>, document: &str) -> (i64, Value) {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH matched AS (SELECT operation_id,created_at,result_metadata FROM {}
          WHERE bank_id='bank' AND result_metadata->'document_events' @> $1::jsonb),
          paged AS (SELECT operation_id,created_at,result_metadata FROM matched
@@ -107,7 +107,7 @@ async fn previous_history(store: &PgStore, schema: &Schema<'_>, document: &str) 
          FROM paged CROSS JOIN LATERAL jsonb_array_elements(result_metadata->'document_events') e
          WHERE e->>'document_id'=$2),'[]'::jsonb)",
         schema.qualify("async_operations")
-    ))
+    )))
     .bind(json!([{"document_id":document}]))
     .bind(document)
     .fetch_one(store.pool())
@@ -120,49 +120,49 @@ async fn seed_document_benchmark(store: &PgStore, schema: &Schema<'_>) {
     let units = schema.qualify("memory_units");
     let chunks = schema.qualify("chunks");
     let ops = schema.qualify("async_operations");
-    sqlx::query(&format!("INSERT INTO {docs}(id,bank_id,tags,retain_params)
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(id,bank_id,tags,retain_params)
         SELECT CASE WHEN i%2=0 THEN 'delete-' ELSE 'keep-' END||i,'bank',
             ARRAY['fixture']::varchar[],jsonb_build_object('metadata',jsonb_build_object('group',(i%3)::text))
-        FROM generate_series(1,4000)i"))
+        FROM generate_series(1,4000)i")))
         .execute(store.pool()).await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
         SELECT 'bank_'||id||'_0',id,'bank',0,'fixture chunk' FROM {docs} WHERE bank_id='bank'"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type)
         SELECT md5('fact-'||i||'-'||j)::uuid,'bank',CASE WHEN j%4<>0 THEN d.id END,
             CASE WHEN j%2=0 THEN 'bank_'||d.id||'_0' END,'fact '||i||'-'||j,'world'
         FROM generate_series(1,4000)i CROSS JOIN generate_series(1,8)j
         CROSS JOIN LATERAL (SELECT CASE WHEN i%2=0 THEN 'delete-' ELSE 'keep-' END||i AS id)d"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
         SELECT 'bank','observation '||i,'observation',
           ARRAY[md5('fact-'||i||'-1')::uuid,md5('fact-'||(i%4000+1)||'-1')::uuid,
                 md5('fact-'||((i+199)%4000+1)||'-2')::uuid]
         FROM generate_series(1,4000)i"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
     let event = serde_json::to_value(DocumentEvent::new("fixture", "retain")).unwrap();
-    sqlx::query(&format!("INSERT INTO {ops}(bank_id,operation_type,status,result_metadata,created_at)
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {ops}(bank_id,operation_type,status,result_metadata,created_at)
         SELECT 'bank','retain','completed',
             jsonb_build_object('document_events',jsonb_build_array(jsonb_set($1::jsonb,'{{document_id}}',
                 to_jsonb(CASE WHEN i%1000=0 THEN 'target' ELSE 'document-'||i END))),
                 'progress',i),
             now()+make_interval(secs=>i)
-        FROM generate_series(1,100000)i"))
+        FROM generate_series(1,100000)i")))
         .bind(event).execute(store.pool()).await.unwrap();
     for table in [&ops, &docs, &units, &chunks] {
-        sqlx::query(&format!("ANALYZE {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -242,10 +242,10 @@ async fn benchmark_doc14_history_and_delete_preview() {
         )
         .await;
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -322,10 +322,10 @@ async fn seed_progress_benchmark(
     let docs = schema.qualify("documents");
     let chunks = schema.qualify("chunks");
     let units = schema.qualify("memory_units");
-    sqlx::query(&format!("INSERT INTO {docs}(id,bank_id) SELECT CASE WHEN i=0 THEN 'keep' ELSE 'delete-'||i END,$1 FROM generate_series(0,500)i")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {chunks}(chunk_id,bank_id,document_id,chunk_index,chunk_text) SELECT $1||'_'||id,$1,id,0,'fixture' FROM {docs} WHERE bank_id=$1")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) SELECT md5($1||':'||i||':'||j)::uuid,$1,CASE WHEN j%4<>0 THEN d.id END,CASE WHEN j%2=0 THEN $1||'_'||d.id END,'fact','world' FROM generate_series(0,500)i CROSS JOIN generate_series(1,4)j CROSS JOIN LATERAL (SELECT CASE WHEN i=0 THEN 'keep' ELSE 'delete-'||i END AS id)d")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'observation','observation',ARRAY[md5($1||':'||i||':1')::uuid,md5($1||':'||(i%500+1)||':2')::uuid,md5($1||':0:1')::uuid] FROM generate_series(1,500)i")).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(id,bank_id) SELECT CASE WHEN i=0 THEN 'keep' ELSE 'delete-'||i END,$1 FROM generate_series(0,500)i"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(chunk_id,bank_id,document_id,chunk_index,chunk_text) SELECT $1||'_'||id,$1,id,0,'fixture' FROM {docs} WHERE bank_id=$1"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) SELECT md5($1||':'||i||':'||j)::uuid,$1,CASE WHEN j%4<>0 THEN d.id END,CASE WHEN j%2=0 THEN $1||'_'||d.id END,'fact','world' FROM generate_series(0,500)i CROSS JOIN generate_series(1,4)j CROSS JOIN LATERAL (SELECT CASE WHEN i=0 THEN 'keep' ELSE 'delete-'||i END AS id)d"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'observation','observation',ARRAY[md5($1||':'||i||':1')::uuid,md5($1||':'||(i%500+1)||':2')::uuid,md5($1||':0:1')::uuid] FROM generate_series(1,500)i"))).bind(bank).execute(store.pool()).await.unwrap();
     let operation = Uuid::new_v4();
     store
         .insert_operation(
@@ -481,10 +481,10 @@ async fn benchmark_doc14_delete_progress_transactions() {
         median(&mut old),
         median(&mut new)
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -604,18 +604,18 @@ async fn legacy_read_delete_batch(
 ) -> Result<DocumentDeleteBatch> {
     let docs = s.qualify("documents");
     let units = s.qualify("memory_units");
-    let documents: i64 = sqlx::query_scalar(&format!(
+    let documents: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {docs} WHERE bank_id=$1 AND id=ANY($2)"
-    ))
+    )))
     .bind(bank)
     .bind(ids)
     .fetch_one(&mut *conn)
     .await
     .map_err(db)?;
     let affected = affected_document_units_sql(s, "m.id,m.fact_type");
-    let rows: Vec<(MemoryId, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(MemoryId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH selected AS (SELECT unnest($2::text[]) AS id) {affected}"
-    ))
+    )))
     .bind(bank)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -628,7 +628,7 @@ async fn legacy_read_delete_batch(
         .filter(|(_, kind)| kind == "world" || kind == "experience")
         .map(|(id, _)| id)
         .collect();
-    let observations:Vec<(MemoryId,Vec<MemoryId>)>=sqlx::query_as(&format!("SELECT id,coalesce(source_memory_ids,ARRAY[]::uuid[]) FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2")).bind(bank).bind(&sources).fetch_all(conn).await.map_err(db)?;
+    let observations:Vec<(MemoryId,Vec<MemoryId>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT id,coalesce(source_memory_ids,ARRAY[]::uuid[]) FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2"))).bind(bank).bind(&sources).fetch_all(conn).await.map_err(db)?;
     Ok(DocumentDeleteBatch {
         documents: usize::try_from(documents).map_err(anyhow::Error::from)?,
         memory_units,
@@ -772,10 +772,10 @@ async fn benchmark_doc14_pass3_delete_receipt() {
         median(&mut times[0]),
         median(&mut times[1])
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         crate::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();

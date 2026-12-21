@@ -23,7 +23,7 @@ async fn benchmark_mcp_pass3_page_lookup() {
     // The migration installs this index; remove it inside the disposable
     // schema to measure the original and proposed plans side by side.
     let index = schema.qualify("idx_kp_bank_model_lookup");
-    sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
         .execute(state.store.pool())
         .await
         .unwrap();
@@ -37,11 +37,11 @@ async fn benchmark_mcp_pass3_page_lookup() {
         groups: vec![],
     };
     for (start, count) in [(1, 100), (101, 1000), (1001, 10000)] {
-        sqlx::query(&format!("INSERT INTO {models}(id,bank_id,name,source_query,content,tags) SELECT 'model-'||i,'tree','model-'||i,'q','body',CASE WHEN i%2=0 THEN ARRAY['visible']::varchar[] ELSE ARRAY['hidden']::varchar[] END FROM generate_series($1,$2) i"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {models}(id,bank_id,name,source_query,content,tags) SELECT 'model-'||i,'tree','model-'||i,'q','body',CASE WHEN i%2=0 THEN ARRAY['visible']::varchar[] ELSE ARRAY['hidden']::varchar[] END FROM generate_series($1,$2) i")))
             .bind(start).bind(count).execute(state.store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id) SELECT 'page-'||i,'tree','page','page-'||i,'model-'||i FROM generate_series($1,$2) i"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id) SELECT 'page-'||i,'tree','page','page-'||i,'model-'||i FROM generate_series($1,$2) i")))
             .bind(start).bind(count).execute(state.store.pool()).await.unwrap();
-        sqlx::query(&format!("ANALYZE {pages}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {pages}")))
             .execute(state.store.pool())
             .await
             .unwrap();
@@ -94,19 +94,22 @@ async fn benchmark_mcp_pass3_page_lookup() {
             let mut writes = [Vec::new(), Vec::new()];
             for round in 0..3 {
                 for indexed in [round % 2 == 0, round % 2 != 0] {
-                    sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
                         .execute(state.store.pool())
                         .await
                         .unwrap();
                     if indexed {
-                        sqlx::query(&create)
+                        sqlx::query(sqlx::AssertSqlSafe(create.clone()))
                             .execute(state.store.pool())
                             .await
                             .unwrap();
                     }
                     let mut tx = state.store.pool().begin().await.unwrap();
                     let start = Instant::now();
-                    sqlx::query(&insert).execute(&mut *tx).await.unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
                     writes[usize::from(indexed)].push(start.elapsed());
                     tx.rollback().await.unwrap();
                 }
@@ -118,15 +121,15 @@ async fn benchmark_mcp_pass3_page_lookup() {
                 "pass3 9 1000 inserts unindexed -> indexed {:?} -> {:?}",
                 writes[0][1], writes[1][1]
             );
-            sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
                 .execute(state.store.pool())
                 .await
                 .unwrap();
-            sqlx::query(&create)
+            sqlx::query(sqlx::AssertSqlSafe(create.clone()))
                 .execute(state.store.pool())
                 .await
                 .unwrap();
-            sqlx::query(&format!("ANALYZE {pages}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {pages}")))
                 .execute(state.store.pool())
                 .await
                 .unwrap();
@@ -149,7 +152,7 @@ async fn benchmark_mcp_pass3_page_lookup() {
     }
     // Check duplicate mappings retain the previous last-row rule, and invalid legacy
     // folder mappings deliberately request the original full-tree path.
-    sqlx::query(&format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id,sort_order) VALUES ('duplicate','tree','page','duplicate','model-2',100)")).execute(state.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id,sort_order) VALUES ('duplicate','tree','page','duplicate','model-2',100)"))).execute(state.store.pool()).await.unwrap();
     assert_eq!(
         state
             .store
@@ -160,7 +163,7 @@ async fn benchmark_mcp_pass3_page_lookup() {
             .0,
         "duplicate"
     );
-    sqlx::query(&format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id) VALUES ('legacy','tree','folder','legacy','model-2')")).execute(state.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {pages}(id,bank_id,kind,name,mental_model_id) VALUES ('legacy','tree','folder','legacy','model-2')"))).execute(state.store.pool()).await.unwrap();
     assert!(
         state
             .store

@@ -377,7 +377,7 @@ pub(super) fn validate_rows(rows: &TransferRows, blobs: &BTreeMap<String, Bytes>
             .as_str()
             .ok_or_else(|| archive_error("attachment lacks its hash"))?;
         if attachment["byte_size"].as_u64() != u64::try_from(bytes.len()).ok()
-            || hash != format!("{:x}", Sha256::digest(bytes))
+            || hash != hex::encode(Sha256::digest(bytes))
             || attachment["short_id"]
                 .as_str()
                 .is_none_or(|id| id.len() != 12)

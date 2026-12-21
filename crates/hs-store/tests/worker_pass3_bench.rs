@@ -45,16 +45,19 @@ async fn fixture() -> (PgStore, String, Vec<String>) {
     let names: Vec<_> = (0..12).map(|i| format!("{base}_{i}")).collect();
     for name in &names {
         let tenant = Schema::new(name).unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {}", hs_store::quote_ident(name)))
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {}",
+            hs_store::quote_ident(name)
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
         for table in ["async_operations", "audit_log", "llm_requests"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TABLE {} (LIKE {} INCLUDING ALL)",
                 tenant.qualify(table),
                 s.qualify(table)
-            ))
+            )))
             .execute(store.pool())
             .await
             .unwrap();
@@ -66,9 +69,9 @@ async fn fixture() -> (PgStore, String, Vec<String>) {
 async fn bench_slot_probes(store: &PgStore, names: &[String]) {
     for (i, name) in names.iter().enumerate() {
         let table = Schema::new(name).unwrap().qualify("async_operations");
-        sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,task_payload) SELECT 'bank','retain','{{}}' FROM generate_series(1,20)")).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,task_payload) SELECT 'bank','retain','{{}}' FROM generate_series(1,20)"))).execute(store.pool()).await.unwrap();
         if i == names.len() - 1 {
-            sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,task_payload) VALUES('bank','consolidation','{{}}')")).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,task_payload) VALUES('bank','consolidation','{{}}')"))).execute(store.pool()).await.unwrap();
         }
     }
     let mut old = Vec::new();
@@ -136,7 +139,7 @@ async fn bench_slot_probes(store: &PgStore, names: &[String]) {
             let table = Schema::new(names.last().unwrap())
                 .unwrap()
                 .qualify("async_operations");
-            sqlx::query(&format!("UPDATE {table} SET status='pending',worker_id=NULL,claimed_at=NULL WHERE worker_id='bench-probe'")).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='pending',worker_id=NULL,claimed_at=NULL WHERE worker_id='bench-probe'"))).execute(store.pool()).await.unwrap();
         }
     }
     report("12 tenants, only consolidation reservation free", old, new);
@@ -145,7 +148,7 @@ async fn bench_slot_probes(store: &PgStore, names: &[String]) {
 async fn reset_reaper(store: &PgStore, names: &[String]) {
     for name in names {
         let table = Schema::new(name).unwrap().qualify("async_operations");
-        sqlx::query(&format!("UPDATE {table} SET status='processing',worker_id=result_metadata->>'bench_worker',claimed_at=now()-interval '3 days',retry_count=(result_metadata->>'bench_retries')::integer,error_message=NULL,completed_at=NULL WHERE operation_type='bench_recovery'")).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='processing',worker_id=result_metadata->>'bench_worker',claimed_at=now()-interval '3 days',retry_count=(result_metadata->>'bench_retries')::integer,error_message=NULL,completed_at=NULL WHERE operation_type='bench_recovery'"))).execute(store.pool()).await.unwrap();
     }
 }
 
@@ -156,7 +159,7 @@ async fn reaper_state(
     let mut rows = Vec::new();
     for name in names {
         let table = Schema::new(name).unwrap().qualify("async_operations");
-        let entries:Vec<_>=sqlx::query_as(&format!("SELECT operation_id,status,worker_id,retry_count FROM {table} WHERE operation_type='bench_recovery' ORDER BY operation_id")).fetch_all(store.pool()).await.unwrap();
+        let entries:Vec<_>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT operation_id,status,worker_id,retry_count FROM {table} WHERE operation_type='bench_recovery' ORDER BY operation_id"))).fetch_all(store.pool()).await.unwrap();
         rows.extend(entries);
     }
     rows
@@ -165,7 +168,7 @@ async fn reaper_state(
 async fn bench_reaper(store: &PgStore, names: &[String]) {
     for name in names {
         let table = Schema::new(name).unwrap().qualify("async_operations");
-        sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,task_payload,status,worker_id,claimed_at,retry_count,result_metadata) SELECT 'bank','bench_recovery','{{}}','processing','hs-rs:p3-'||(n%2),now()-interval '3 days',CASE WHEN n=4 THEN 3 ELSE 0 END,jsonb_build_object('bench_worker','hs-rs:p3-'||(n%2),'bench_retries',CASE WHEN n=4 THEN 3 ELSE 0 END)||CASE WHEN n=5 THEN '{{\"batch_id\":\"legacy\"}}'::jsonb ELSE '{{}}'::jsonb END FROM generate_series(1,5)n")).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,task_payload,status,worker_id,claimed_at,retry_count,result_metadata) SELECT 'bank','bench_recovery','{{}}','processing','hs-rs:p3-'||(n%2),now()-interval '3 days',CASE WHEN n=4 THEN 3 ELSE 0 END,jsonb_build_object('bench_worker','hs-rs:p3-'||(n%2),'bench_retries',CASE WHEN n=4 THEN 3 ELSE 0 END)||CASE WHEN n=5 THEN '{{\"batch_id\":\"legacy\"}}'::jsonb ELSE '{{}}'::jsonb END FROM generate_series(1,5)n"))).execute(store.pool()).await.unwrap();
     }
     let cutoff = jiff::Timestamp::now()
         .checked_sub(Duration::from_hours(24))
@@ -238,16 +241,16 @@ async fn bench_retention(store: &PgStore, names: &[String]) {
     for (i, name) in names.iter().enumerate() {
         let s = Schema::new(name).unwrap();
         if i % 3 == 0 {
-            sqlx::query(&format!("INSERT INTO {}(bank_id,operation_type,status,updated_at) VALUES('bank','expired','completed',now()-interval '60 days')",s.qualify("async_operations"))).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,operation_type,status,updated_at) VALUES('bank','expired','completed',now()-interval '60 days')",s.qualify("async_operations")))).execute(store.pool()).await.unwrap();
         }
         if i % 3 == 1 {
-            sqlx::query(&format!("INSERT INTO {}(action,transport,started_at) VALUES('fixture','internal',now()-interval '60 days')",s.qualify("audit_log"))).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(action,transport,started_at) VALUES('fixture','internal',now()-interval '60 days')",s.qualify("audit_log")))).execute(store.pool()).await.unwrap();
         }
         if i % 3 == 2 {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {}(status,started_at) VALUES('fixture',now()-interval '60 days')",
                 s.qualify("llm_requests")
-            ))
+            )))
             .execute(store.pool())
             .await
             .unwrap();
@@ -348,8 +351,8 @@ fn decode_prior(row: &sqlx::postgres::PgRow, expose: bool) -> OperationView {
 
 async fn bench_list(store: &PgStore, s: &Schema<'_>) {
     let table = s.qualify("async_operations");
-    sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,status,result_metadata,created_at) SELECT 'bank',CASE WHEN n%5=0 THEN 'webhook_delivery' ELSE 'retain' END,CASE WHEN n%3=0 THEN 'failed' ELSE 'completed' END,jsonb_build_object('last_response_body',repeat(md5(n::text),64),'marker',n),now()-n*interval '1 microsecond' FROM generate_series(1,24000)n")).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("ANALYZE {table}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,status,result_metadata,created_at) SELECT 'bank',CASE WHEN n%5=0 THEN 'webhook_delivery' ELSE 'retain' END,CASE WHEN n%3=0 THEN 'failed' ELSE 'completed' END,jsonb_build_object('last_response_body',repeat(md5(n::text),64),'marker',n),now()-n*interval '1 microsecond' FROM generate_series(1,24000)n"))).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
         .execute(store.pool())
         .await
         .unwrap();
@@ -365,7 +368,7 @@ async fn bench_list(store: &PgStore, s: &Schema<'_>) {
                 for baseline in [round % 2 == 0, round % 2 != 0] {
                     let start = Instant::now();
                     let (items, next) = if baseline {
-                        let rows = sqlx::query(&sql)
+                        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                             .bind("bank")
                             .bind(status.map(|_| "failed"))
                             .bind(kind)
@@ -431,7 +434,7 @@ async fn candidate_graph_enqueue(tx: &mut hs_store::PgTx, s: &Schema<'_>, bank: 
         FROM unnest($2::uuid[],$3::text[],$4::jsonb[],$5::text[]) WITH ORDINALITY AS input(id,kind,payload,key,position)
         CROSS JOIN base WHERE NOT EXISTS(SELECT 1 FROM {table} o WHERE o.bank_id=$1 AND o.operation_type=input.kind AND o.status IN ('pending','processing'))
         RETURNING operation_id) SELECT operation_id,pg_notify('hs_work',$7) FROM inserted");
-    !sqlx::query(&sql)
+    !sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
         .bind(bank)
         .bind([id].as_slice())
         .bind([kind].as_slice())
@@ -452,19 +455,19 @@ async fn bench_graph_job(store: &PgStore, s: &Schema<'_>) {
         let mut new = Vec::new();
         for round in 0..24 {
             for baseline in [round % 2 == 0, round % 2 != 0] {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE operation_type='graph_maintenance'"
-                ))
+                )))
                 .execute(store.pool())
                 .await
                 .unwrap();
                 if active {
-                    sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,task_payload,serialization_key) VALUES('bank','graph_maintenance','{{}}','graph_maintenance')")).execute(store.pool()).await.unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,task_payload,serialization_key) VALUES('bank','graph_maintenance','{{}}','graph_maintenance')"))).execute(store.pool()).await.unwrap();
                 }
                 let start = Instant::now();
                 let inserted=store.with_bank_commit(s,"bank",async |tx|{
                     if baseline{
-                        let exists:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_type='graph_maintenance' AND status IN ('pending','processing'))")).bind("bank").fetch_one(&mut **tx).await.unwrap();
+                        let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_type='graph_maintenance' AND status IN ('pending','processing'))"))).bind("bank").fetch_one(&mut **tx).await.unwrap();
                         if exists{return Ok(false);}
                         let id=Uuid::new_v4();let operation=NewOperation{id,operation_type:"graph_maintenance".into(),serialization_key:Some("graph_maintenance".into()),payload:json!({"type":"graph_maintenance","bank_id":"bank","operation_id":id})};
                         PgStore::insert_operations_in(tx,s,"bank",&[operation]).await.unwrap();
@@ -479,9 +482,9 @@ async fn bench_graph_job(store: &PgStore, s: &Schema<'_>) {
                     }
                 }
                 assert_eq!(inserted, !active);
-                let count: i64 = sqlx::query_scalar(&format!(
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT count(*) FROM {table} WHERE operation_type='graph_maintenance'"
-                ))
+                )))
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
@@ -511,10 +514,10 @@ async fn benchmark_doc10_third_pass() {
     bench_list(&store, &schema).await;
     bench_graph_job(&store, &schema).await;
     for name in names.iter().chain(std::iter::once(&base)) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

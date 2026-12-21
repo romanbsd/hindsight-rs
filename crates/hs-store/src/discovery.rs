@@ -144,7 +144,7 @@ async fn cron_rows(
     let quoted = quote_ident(schema);
     let available =
         crate::mental_models::no_refresh_in_flight(&format!("{quoted}.async_operations"));
-    sqlx::query(&format!("SELECT $1::text AS schema_name,m.bank_id,m.id AS mental_model_id,m.trigger->>'refresh_cron' AS refresh_cron,m.last_refreshed_at,m.trigger->>'full_refresh_cron' AS full_refresh_cron,m.last_full_refreshed_at FROM {quoted}.mental_models m WHERE (coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND {available}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT $1::text AS schema_name,m.bank_id,m.id AS mental_model_id,m.trigger->>'refresh_cron' AS refresh_cron,m.last_refreshed_at,m.trigger->>'full_refresh_cron' AS full_refresh_cron,m.last_full_refreshed_at FROM {quoted}.mental_models m WHERE (coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND {available}")))
         .persistent(false).bind(schema).fetch_all(conn).await
 }
 fn skippable_discovery_error(error: &sqlx::Error) -> bool {
@@ -168,7 +168,7 @@ async fn discover_consolidation(conn: &mut PgConnection, schema: &str) -> Result
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    let result = sqlx::query_as(&format!(
+    let result = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT $1::text AS schema_name,b.bank_id
          FROM {quoted}.banks b
          WHERE COALESCE(b.config -> 'enable_auto_consolidation','true'::jsonb) <> 'false'::jsonb
@@ -186,7 +186,7 @@ async fn discover_consolidation(conn: &mut PgConnection, schema: &str) -> Result
                 > (SELECT count(*) FROM {quoted}.memory_units f
                    WHERE f.bank_id=b.bank_id AND f.consolidation_failed_at IS NOT NULL AND f.fact_type IN ('experience','world'))
            )"
-    )).persistent(false).bind(schema).fetch_all(&mut *tx).await;
+    ))).persistent(false).bind(schema).fetch_all(&mut *tx).await;
     match result {
         Ok(banks) => {
             tx.commit().await.map_err(db)?;

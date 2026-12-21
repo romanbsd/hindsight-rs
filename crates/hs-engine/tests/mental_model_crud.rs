@@ -92,10 +92,10 @@ fn request(name: &str, tag: &str) -> CreateMentalModel {
 }
 async fn clean(store: &PgStore, ctx: &RequestContext) {
     let schema = Schema::from_context(ctx).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -178,10 +178,10 @@ async fn reflect_page_freshness_uses_the_stored_scope_and_evidence() {
         json!({"based_on":{"world":[{"id":id},{"id":format!("{{{id}}}")},{"id":id.simple().to_string()},{"id":format!("URN:UUID:{other}")},{"id":"bad"},{"id":42}],"experience":[{"id":other}],"mental-models":[{"id":Uuid::new_v4()}],"observation":"malformed"}}),
     );
     store.upsert_mental_model(&s, &model).await.unwrap();
-    let actual: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let actual: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT hs_citation_ids FROM {} WHERE bank_id=$1 AND id=$2",
         s.qualify("mental_models")
-    ))
+    )))
     .bind("bank")
     .bind(&model.id)
     .fetch_one(store.pool())
@@ -850,7 +850,7 @@ async fn export_stream_preserves_long_history_order_and_page_boundaries() {
         (&second.model, "second"),
         (&hidden.model, "hidden"),
     ] {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(&model.id)
             .bind(label)
             .execute(store.pool())
@@ -965,10 +965,10 @@ async fn refresh_cutoff_still_respects_open_client_transactions() {
     assert!(after.newest.is_some());
     assert!(after.watermark.is_some());
     // A direct legacy-client metadata write invalidates the same revision guard.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET trigger=trigger || $2::jsonb WHERE bank_id='cutoff' AND id=$1",
         s.qualify("mental_models")
-    ))
+    )))
     .bind(&model.id)
     .bind(sqlx::types::Json(json!({"keep_trace":true})))
     .execute(store.pool())
@@ -1038,16 +1038,16 @@ async fn benchmark_doc09_page_payloads() {
             PgStore::upsert_page_in(tx,&s,&node).await?;
         }
         let history=s.qualify("mental_model_history");
-        sqlx::query(&format!("INSERT INTO {history}(bank_id,mental_model_id,content,changed_at) SELECT 'payloads',id,jsonb_build_object('previous_content',concat(id,' / ',n,' / ',$2)),TIMESTAMPTZ '2024-01-01' + n*interval '1 second' FROM unnest($1::text[]) id CROSS JOIN generate_series(1,8) n"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {history}(bank_id,mental_model_id,content,changed_at) SELECT 'payloads',id,jsonb_build_object('previous_content',concat(id,' / ',n,' / ',$2)),TIMESTAMPTZ '2024-01-01' + n*interval '1 second' FROM unnest($1::text[]) id CROSS JOIN generate_series(1,8) n")))
             .bind(&ids).bind(&content[..content.floor_char_boundary(18_000)]).execute(&mut **tx).await.unwrap();
         Ok(())
     }).await.unwrap();
 
     let table = s.qualify("mental_models");
     let mut conn = store.pool().acquire().await.unwrap();
-    let revisions = sqlx::query_as::<_, (String, Uuid)>(&format!(
+    let revisions = sqlx::query_as::<_, (String, Uuid)>(sqlx::AssertSqlSafe(format!(
         "SELECT id,hs_revision FROM {table} WHERE bank_id='payloads'"
-    ))
+    )))
     .fetch_all(&mut *conn)
     .await
     .unwrap()
@@ -1065,9 +1065,9 @@ async fn benchmark_doc09_page_payloads() {
         let full = start.elapsed();
         let start = Instant::now();
         for id in ids.iter().cycle().take(256) {
-            let revision: Uuid = sqlx::query_scalar(&format!(
+            let revision: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT hs_revision FROM {table} WHERE bank_id=$1 AND id=$2 FOR UPDATE"
-            ))
+            )))
             .bind("payloads")
             .bind(id)
             .fetch_one(&mut *conn)
@@ -1370,10 +1370,10 @@ async fn cron_batches_regular_and_full_refreshes_with_legacy_deduplication() {
     store
         .with_bank_commit(&s, "cron-batch", async |tx| {
             PgStore::upsert_mental_model_in(tx, &s, &template, false).await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {} SET serialization_key=NULL WHERE operation_id=$1",
                 s.qualify("async_operations")
-            ))
+            )))
             .bind(created.operation_id)
             .execute(&mut **tx)
             .await
@@ -1435,7 +1435,7 @@ async fn cron_batches_regular_and_full_refreshes_with_legacy_deduplication() {
             .unwrap(),
         0
     );
-    let full: i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id='cron-batch' AND operation_type='refresh_mental_model' AND task_payload->>'_mode'='full'",s.qualify("async_operations"))).fetch_one(store.pool()).await.unwrap();
+    let full: i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {} WHERE bank_id='cron-batch' AND operation_type='refresh_mental_model' AND task_payload->>'_mode'='full'",s.qualify("async_operations")))).fetch_one(store.pool()).await.unwrap();
     assert_eq!(full, 2);
     let global = store.mental_models_with_cron().await.unwrap();
     let discovered = global
@@ -1447,10 +1447,10 @@ async fn cron_batches_regular_and_full_refreshes_with_legacy_deduplication() {
     // Global cron discovery skips a tenant whose table is locked by DDL.
     let mut conn = store.pool().acquire().await.unwrap();
     let mut tx = conn.begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
         s.qualify("mental_models")
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -1723,10 +1723,10 @@ async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_reques
     );
     // A model can change before the worker obtains its claim. Persisted
     // authorization must be checked against the freshly loaded plan.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET tags=ARRAY['private:b']::varchar[] WHERE bank_id='scoped' AND id=$1",
         s.qualify("mental_models")
-    ))
+    )))
     .bind(&created.model.id)
     .execute(store.pool())
     .await
@@ -1784,10 +1784,10 @@ async fn queued_refresh_rechecks_persisted_read_scope() {
     assert_eq!(job.operation_id, created.operation_id);
     let worker = RequestContext::internal(s.as_str());
     // Remove the persisted grounding restriction while the task is pending.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET trigger=trigger-'scope_tag_groups' WHERE bank_id='scoped' AND id=$1",
         s.qualify("mental_models")
-    ))
+    )))
     .bind(&created.model.id)
     .execute(store.pool())
     .await
@@ -1799,10 +1799,10 @@ async fn queued_refresh_rechecks_persisted_read_scope() {
         Err(Error::Forbidden(_))
     ));
     // A read-only restriction must also reject a now invisible model.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET tags=ARRAY['private:b']::varchar[] WHERE bank_id='scoped' AND id=$1",
         s.qualify("mental_models")
-    ))
+    )))
     .bind(&created.model.id)
     .execute(store.pool())
     .await

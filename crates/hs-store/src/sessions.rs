@@ -284,7 +284,7 @@ impl PgStore {
     ) -> Result<Option<Value>> {
         let sessions = s.qualify("sessions");
         let moments = s.qualify("session_moments");
-        let found=sqlx::query(&format!("SELECT s.acked_thought,coalesce((s.settings->>'thoughts')::boolean,false) AND (s.pending_since IS NOT NULL OR coalesce(s.checking_since>now()-interval '300 seconds',false)) AS checking,n.notes,n.undelivered FROM {sessions} s CROSS JOIN LATERAL(SELECT coalesce(jsonb_agg(jsonb_build_object('seq',thought->'seq','number',thought->'number','text',thought->'text','source',thought->'source') ORDER BY thought_seq),'[]'::jsonb) AS notes,coalesce(bool_or(thought->>'delivered_at' IS NULL),false) AS undelivered FROM {moments} m WHERE m.bank_id=s.bank_id AND m.session_id=s.session_id AND m.thought_seq>greatest(s.acked_thought,$3)) n WHERE s.bank_id=$1 AND s.session_id=$2"))
+        let found=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT s.acked_thought,coalesce((s.settings->>'thoughts')::boolean,false) AND (s.pending_since IS NOT NULL OR coalesce(s.checking_since>now()-interval '300 seconds',false)) AS checking,n.notes,n.undelivered FROM {sessions} s CROSS JOIN LATERAL(SELECT coalesce(jsonb_agg(jsonb_build_object('seq',thought->'seq','number',thought->'number','text',thought->'text','source',thought->'source') ORDER BY thought_seq),'[]'::jsonb) AS notes,coalesce(bool_or(thought->>'delivered_at' IS NULL),false) AS undelivered FROM {moments} m WHERE m.bank_id=s.bank_id AND m.session_id=s.session_id AND m.thought_seq>greatest(s.acked_thought,$3)) n WHERE s.bank_id=$1 AND s.session_id=$2")))
             .bind(bank).bind(id).bind(ack.unwrap_or(0)).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
         let Some(row) = found else {
             return Ok(Some(json!({"thoughts":[],"checking":false})));
@@ -311,7 +311,7 @@ impl PgStore {
         now: Timestamp,
     ) -> Result<Vec<Value>> {
         let table = s.qualify("session_moments");
-        sqlx::query_scalar(&format!("WITH visible AS MATERIALIZED(SELECT thought_seq,thought FROM {table} WHERE bank_id=$1 AND session_id=$2 AND thought_seq>$3), delivered AS (UPDATE {table} t SET thought=jsonb_set(t.thought,'{{delivered_at}}',to_jsonb($4::timestamptz)) FROM visible v WHERE t.bank_id=$1 AND t.session_id=$2 AND t.thought_seq=v.thought_seq AND t.thought->>'delivered_at' IS NULL) SELECT jsonb_build_object('seq',thought->'seq','number',thought->'number','text',thought->'text','source',thought->'source') FROM visible ORDER BY thought_seq"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH visible AS MATERIALIZED(SELECT thought_seq,thought FROM {table} WHERE bank_id=$1 AND session_id=$2 AND thought_seq>$3), delivered AS (UPDATE {table} t SET thought=jsonb_set(t.thought,'{{delivered_at}}',to_jsonb($4::timestamptz)) FROM visible v WHERE t.bank_id=$1 AND t.session_id=$2 AND t.thought_seq=v.thought_seq AND t.thought->>'delivered_at' IS NULL) SELECT jsonb_build_object('seq',thought->'seq','number',thought->'number','text',thought->'text','source',thought->'source') FROM visible ORDER BY thought_seq")))
             .bind(bank).bind(id).bind(after).bind(to_pg_time(now)?).fetch_all(&mut **tx).await.map_err(db)
     }
     /// Raise the acknowledgement without modifying other session fields.
@@ -325,7 +325,7 @@ impl PgStore {
         id: &str,
         ack: i32,
     ) -> Result<()> {
-        sqlx::query(&format!("UPDATE {} SET acked_thought=greatest(acked_thought,$3) WHERE bank_id=$1 AND session_id=$2 AND acked_thought<$3",s.qualify("sessions")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET acked_thought=greatest(acked_thought,$3) WHERE bank_id=$1 AND session_id=$2 AND acked_thought<$3",s.qualify("sessions"))))
             .bind(bank).bind(id).bind(ack).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -346,7 +346,7 @@ impl PgStore {
         let (bank_row, created) = self
             .ensure_bank_in(tx, s, bank, &BankDefaults::default())
             .await?;
-        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,document_id,settings) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",s.qualify("sessions")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,session_id,document_id,settings) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",s.qualify("sessions"))))
           .bind(bank).bind(id).bind(document).bind(sqlx::types::Json(settings)).execute(&mut **tx).await.map_err(db)?;
         Ok(created.then_some(bank_row.internal_id))
     }
@@ -362,10 +362,10 @@ impl PgStore {
         lock: bool,
     ) -> Result<Option<SessionRow>> {
         let tail = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_HEADER_COLUMNS},{SESSION_DETAIL_COLUMNS},clock_timestamp() AS db_now FROM {} WHERE bank_id=$1 AND session_id=$2{tail}",
             s.qualify("sessions")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(conn)
@@ -397,7 +397,7 @@ impl PgStore {
         row: &SessionRow,
         touch: bool,
     ) -> Result<()> {
-        sqlx::query(&format!("UPDATE {} SET settings=$3,metadata=$4,watch_state=$5,request_file=$6,outcomes=$7,verdicts=$8,message_count=$9,last_seq=$10,saved_seq=$11,turns_since_save=$12,last_turn_end=$13,acked_thought=$14,last_thought_number=$15,thought_count=$16,checking_since=$17,pending_since=$18,last_event_at=$19,save_plan=$20,updated_at=CASE WHEN $21 THEN now() ELSE updated_at END WHERE bank_id=$1 AND session_id=$2",s.qualify("sessions")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET settings=$3,metadata=$4,watch_state=$5,request_file=$6,outcomes=$7,verdicts=$8,message_count=$9,last_seq=$10,saved_seq=$11,turns_since_save=$12,last_turn_end=$13,acked_thought=$14,last_thought_number=$15,thought_count=$16,checking_since=$17,pending_since=$18,last_event_at=$19,save_plan=$20,updated_at=CASE WHEN $21 THEN now() ELSE updated_at END WHERE bank_id=$1 AND session_id=$2",s.qualify("sessions"))))
             .bind(bank).bind(&row.header.session_id).bind(sqlx::types::Json(&row.header.settings)).bind(sqlx::types::Json(&row.header.metadata)).bind(&row.watch_state).bind(&row.request_file).bind(sqlx::types::Json(&row.header.outcomes)).bind(sqlx::types::Json(&row.header.verdicts))
             .bind(row.header.message_count).bind(row.header.last_seq).bind(row.header.saved_seq).bind(row.turns_since_save).bind(&row.last_turn_end).bind(row.header.acked_thought).bind(row.last_thought_number).bind(row.header.thought_count)
             .bind(row.header.checking_since.map(to_pg_time).transpose()?).bind(row.header.pending_since.map(to_pg_time).transpose()?).bind(row.header.last_event_at.map(to_pg_time).transpose()?).bind(&row.save_plan).bind(touch)
@@ -418,10 +418,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        Ok(sqlx::query_scalar(&format!(
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT message_id FROM {} WHERE bank_id=$1 AND session_id=$2 AND message_id=ANY($3)",
             s.qualify("session_turns")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .bind(ids)
@@ -442,10 +442,10 @@ impl PgStore {
         id: &str,
         seq: i64,
     ) -> Result<Option<String>> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT message_id FROM {} WHERE bank_id=$1 AND session_id=$2 AND seq=$3",
             s.qualify("session_turns")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .bind(seq)
@@ -478,7 +478,7 @@ impl PgStore {
             }
             rows.push(json!({"seq":turn.seq,"role":turn.role.as_str(),"created_at":turn.at,"text":indexed.then_some(&turn.content),"data":data,"message_id":turn.id,"indexed":indexed.then(||index_text(&turn.content))}));
         }
-        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,seq,role,created_at,text,data,message_id,search_vector) SELECT $1,$2,r.seq,r.role,r.created_at,r.text,r.data,r.message_id,to_tsvector('simple',r.indexed) FROM jsonb_to_recordset($3) r(seq bigint, role text,created_at timestamptz,text text,data jsonb,message_id text,indexed text)",s.qualify("session_turns")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,session_id,seq,role,created_at,text,data,message_id,search_vector) SELECT $1,$2,r.seq,r.role,r.created_at,r.text,r.data,r.message_id,to_tsvector('simple',r.indexed) FROM jsonb_to_recordset($3) r(seq bigint, role text,created_at timestamptz,text text,data jsonb,message_id text,indexed text)",s.qualify("session_turns"))))
             .bind(bank).bind(id).bind(json!(rows)).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -495,7 +495,7 @@ impl PgStore {
         to: Option<i64>,
         limit: i64,
     ) -> Result<Vec<SessionTurn>> {
-        let rows=sqlx::query(&format!("SELECT {TURN_COLUMNS} FROM {} WHERE bank_id=$1 AND session_id=$2 AND role<>'dropped' AND seq >= $3 AND ($4::bigint IS NULL OR seq <= $4) ORDER BY seq LIMIT $5",s.qualify("session_turns")))
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {TURN_COLUMNS} FROM {} WHERE bank_id=$1 AND session_id=$2 AND role<>'dropped' AND seq >= $3 AND ($4::bigint IS NULL OR seq <= $4) ORDER BY seq LIMIT $5",s.qualify("session_turns"))))
           .bind(bank).bind(id).bind(from).bind(to).bind(limit).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         rows.iter().map(SessionTurn::from_row).collect()
     }
@@ -511,16 +511,16 @@ impl PgStore {
         to: i64,
     ) -> Result<()> {
         let table = s.qualify("session_turns");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE bank_id=$1 AND session_id=$2 AND seq<=$3-200"
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .bind(to)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-        sqlx::query(&format!("UPDATE {table} SET role='dropped',text=NULL,data='{{}}',search_vector=NULL WHERE bank_id=$1 AND session_id=$2 AND seq<=$3 AND role<>'dropped'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET role='dropped',text=NULL,data='{{}}',search_vector=NULL WHERE bank_id=$1 AND session_id=$2 AND seq<=$3 AND role<>'dropped'")))
             .bind(bank).bind(id).bind(to).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -535,7 +535,7 @@ impl PgStore {
         id: &str,
         goal: &str,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
-        let rows=sqlx::query(&format!("SELECT coalesce(watch_state->'set_aside','[]') AS aside,coalesce(watch_state->'found_wrong','[]') AS wrong,coalesce((verdicts->>'used')::int,0) AS used FROM {} WHERE bank_id=$1 AND session_id<>$2 AND regexp_replace(watch_state->>'goal','[0-9]+','#','g')=regexp_replace($3,'[0-9]+','#','g') ORDER BY updated_at DESC LIMIT 5",s.qualify("sessions"))).bind(bank).bind(id).bind(goal).fetch_all(&mut **tx).await.map_err(db)?;
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT coalesce(watch_state->'set_aside','[]') AS aside,coalesce(watch_state->'found_wrong','[]') AS wrong,coalesce((verdicts->>'used')::int,0) AS used FROM {} WHERE bank_id=$1 AND session_id<>$2 AND regexp_replace(watch_state->>'goal','[0-9]+','#','g')=regexp_replace($3,'[0-9]+','#','g') ORDER BY updated_at DESC LIMIT 5",s.qualify("sessions")))).bind(bank).bind(id).bind(goal).fetch_all(&mut **tx).await.map_err(db)?;
         let mut aside = Vec::new();
         let mut wrong = Vec::new();
         for r in rows {
@@ -557,7 +557,7 @@ impl PgStore {
         id: &str,
         after: i32,
     ) -> Result<Vec<Value>> {
-        sqlx::query_scalar(&format!("SELECT thought FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq>$3 ORDER BY thought_seq",s.qualify("session_moments")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT thought FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq>$3 ORDER BY thought_seq",s.qualify("session_moments"))))
             .bind(bank).bind(id).bind(after).fetch_all(conn).await.map_err(db)
     }
     /// Read the latest 200 completed moments in chronological order.
@@ -570,7 +570,7 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Vec<Value>> {
-        sqlx::query_scalar(&format!("SELECT record FROM (SELECT seq,record FROM {} WHERE bank_id=$1 AND session_id=$2 ORDER BY seq DESC LIMIT 200) m ORDER BY seq",s.qualify("session_moments")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT record FROM (SELECT seq,record FROM {} WHERE bank_id=$1 AND session_id=$2 ORDER BY seq DESC LIMIT 200) m ORDER BY seq",s.qualify("session_moments"))))
             .bind(bank).bind(id).fetch_all(conn).await.map_err(db)
     }
     /// Read feedback for the thoughts named in newly received messages.
@@ -587,7 +587,7 @@ impl PgStore {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_scalar(&format!("SELECT jsonb_build_object('seq',thought_seq,'number',thought_number,'feedback',thought->'feedback') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_number=ANY($3)",s.qualify("session_moments")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('seq',thought_seq,'number',thought_number,'feedback',thought->'feedback') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_number=ANY($3)",s.qualify("session_moments"))))
             .bind(bank).bind(id).bind(numbers).fetch_all(&mut **tx).await.map_err(db)
     }
     /// Update the feedback fields of all evaluated thoughts in one statement.
@@ -604,7 +604,7 @@ impl PgStore {
         if notes.is_empty() {
             return Ok(());
         }
-        sqlx::query(&format!("UPDATE {} m SET thought=jsonb_set(m.thought,'{{feedback}}',n.feedback) FROM jsonb_to_recordset($3) n(seq int,feedback jsonb) WHERE m.bank_id=$1 AND m.session_id=$2 AND m.thought_seq=n.seq",s.qualify("session_moments")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} m SET thought=jsonb_set(m.thought,'{{feedback}}',n.feedback) FROM jsonb_to_recordset($3) n(seq int,feedback jsonb) WHERE m.bank_id=$1 AND m.session_id=$2 AND m.thought_seq=n.seq",s.qualify("session_moments"))))
             .bind(bank).bind(id).bind(json!(notes)).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -619,18 +619,18 @@ impl PgStore {
     ) -> Result<i32> {
         // The bank advisory lock serializes native writers; the bank row also
         // serializes allocation with a Python session worker.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT bank_id FROM {} WHERE bank_id=$1 FOR UPDATE",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(MAX(last_thought_number),0)+1 FROM {} WHERE bank_id=$1",
             s.qualify("sessions")
-        ))
+        )))
         .bind(bank)
         .fetch_one(&mut **tx)
         .await
@@ -652,7 +652,7 @@ impl PgStore {
         let table = s.qualify("session_moments");
         let (seq, number, note) =
             thought.map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
-        sqlx::query(&format!("INSERT INTO {table}(bank_id,session_id,seq,at,thought_seq,thought_number,record,thought) SELECT $1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7 FROM {table} WHERE bank_id=$1 AND session_id=$2"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,session_id,seq,at,thought_seq,thought_number,record,thought) SELECT $1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7 FROM {table} WHERE bank_id=$1 AND session_id=$2")))
             .bind(bank).bind(id).bind(to_pg_time(at)?).bind(seq).bind(number).bind(record).bind(note).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -670,7 +670,7 @@ impl PgStore {
         let mut conn = self.acquire().await?;
         let table = s.qualify("sessions");
         let turns = s.qualify("session_turns");
-        let row=sqlx::query(&format!("SELECT {SESSION_HEADER_COLUMNS},coalesce(s.watch_state->>'goal','') AS goal,coalesce(s.watch_state->'files','[]') AS files,turns_since_save,last_turn_end,(SELECT t.message_id FROM {turns} t WHERE t.bank_id=$1 AND t.session_id=$2 AND t.seq=s.last_seq) AS last_id FROM {table} s WHERE bank_id=$1 AND session_id=$2")).bind(bank).bind(id).fetch_optional(&mut *conn).await.map_err(db)?;
+        let row=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SESSION_HEADER_COLUMNS},coalesce(s.watch_state->>'goal','') AS goal,coalesce(s.watch_state->'files','[]') AS files,turns_since_save,last_turn_end,(SELECT t.message_id FROM {turns} t WHERE t.bank_id=$1 AND t.session_id=$2 AND t.seq=s.last_seq) AS last_id FROM {table} s WHERE bank_id=$1 AND session_id=$2"))).bind(bank).bind(id).fetch_optional(&mut *conn).await.map_err(db)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -694,10 +694,10 @@ impl PgStore {
     /// # Errors
     /// Returns database errors or invalid stored data.
     pub async fn session_exists(&self, s: &Schema<'_>, bank: &str, id: &str) -> Result<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND session_id=$2)",
             s.qualify("sessions")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_one(&mut *self.acquire().await?)
@@ -709,10 +709,10 @@ impl PgStore {
     /// # Errors
     /// Returns database errors or invalid stored data.
     pub async fn session_has_observations(&self, s: &Schema<'_>, bank: &str) -> Result<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND fact_type='observation')",
             s.qualify("memory_units")
-        ))
+        )))
         .bind(bank)
         .fetch_one(&mut *self.acquire().await?)
         .await
@@ -732,7 +732,7 @@ impl PgStore {
             return Ok(Vec::new());
         }
         let table = s.qualify("memory_units");
-        sqlx::query_scalar(&format!("WITH wanted AS (SELECT unnest($2::uuid[]) AS id UNION SELECT unnest(source_memory_ids) FROM {table} WHERE bank_id=$1 AND id=ANY($2)) SELECT jsonb_build_object('id',m.id,'text',m.text,'chunk_id',m.chunk_id,'document_id',m.document_id,'mentioned_at',m.mentioned_at,'source_memory_ids',m.source_memory_ids) FROM wanted JOIN {table} m ON m.bank_id=$1 AND m.id=wanted.id"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH wanted AS (SELECT unnest($2::uuid[]) AS id UNION SELECT unnest(source_memory_ids) FROM {table} WHERE bank_id=$1 AND id=ANY($2)) SELECT jsonb_build_object('id',m.id,'text',m.text,'chunk_id',m.chunk_id,'document_id',m.document_id,'mentioned_at',m.mentioned_at,'source_memory_ids',m.source_memory_ids) FROM wanted JOIN {table} m ON m.bank_id=$1 AND m.id=wanted.id")))
             .bind(bank).bind(ids).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// Read note wording, chronology and feedback without the reasoning trace.
@@ -745,7 +745,7 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Vec<Value>> {
-        sqlx::query_scalar(&format!("SELECT jsonb_build_object('number',thought_number,'text',thought->'text','memory_ids',thought->'memory_ids','feedback',thought->'feedback','created_at',thought->'created_at') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq IS NOT NULL ORDER BY thought_seq",s.qualify("session_moments"))).bind(bank).bind(id).fetch_all(&mut *self.acquire().await?).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('number',thought_number,'text',thought->'text','memory_ids',thought->'memory_ids','feedback',thought->'feedback','created_at',thought->'created_at') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq IS NOT NULL ORDER BY thought_seq",s.qualify("session_moments")))).bind(bank).bind(id).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// Load earlier set-aside thought wording by bank-wide number.
     ///
@@ -760,7 +760,7 @@ impl PgStore {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_scalar(&format!("SELECT jsonb_build_object('text',thought->'text') FROM {} WHERE bank_id=$1 AND thought_number=ANY($2) ORDER BY thought_number",s.qualify("session_moments"))).bind(bank).bind(numbers).fetch_all(&mut *self.acquire().await?).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('text',thought->'text') FROM {} WHERE bank_id=$1 AND thought_number=ANY($2) ORDER BY thought_number",s.qualify("session_moments")))).bind(bank).bind(numbers).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// List session summaries and count the bank-wide matching sessions and verdicts.
     ///
@@ -791,7 +791,7 @@ impl PgStore {
         let filter = format!(
             "s.bank_id=$1 AND ($2::text IS NULL OR lower(s.session_id) LIKE $2 ESCAPE '\\' OR EXISTS (SELECT 1 FROM {moments} m WHERE m.bank_id=$1 AND m.session_id=s.session_id AND m.thought_number=$3)) AND ($4::timestamptz IS NULL OR s.updated_at >= $4) AND ($5::timestamptz IS NULL OR s.updated_at < $5)"
         );
-        let agg=sqlx::query(&format!("SELECT count(*) AS n,coalesce(sum(thought_count),0) AS thoughts,coalesce(sum((verdicts->>'used')::bigint),0)::bigint AS used,coalesce(sum((verdicts->>'known')::bigint),0)::bigint AS known,coalesce(sum((verdicts->>'all_clear')::bigint),0)::bigint AS all_clear,coalesce(sum((verdicts->>'outdated')::bigint),0)::bigint AS outdated FROM {table} s WHERE {filter}"))
+        let agg=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) AS n,coalesce(sum(thought_count),0) AS thoughts,coalesce(sum((verdicts->>'used')::bigint),0)::bigint AS used,coalesce(sum((verdicts->>'known')::bigint),0)::bigint AS known,coalesce(sum((verdicts->>'all_clear')::bigint),0)::bigint AS all_clear,coalesce(sum((verdicts->>'outdated')::bigint),0)::bigint AS outdated FROM {table} s WHERE {filter}")))
             .bind(bank).bind(&like).bind(number).bind(start).bind(end).fetch_one(&mut *self.acquire().await?).await.map_err(db)?;
         let mut totals = BTreeMap::new();
         for verdict in ["used", "known", "all_clear", "outdated"] {
@@ -800,7 +800,7 @@ impl PgStore {
                 totals.insert(verdict, n);
             }
         }
-        let rows=sqlx::query(&format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7")).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7"))).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         let now = Timestamp::now();
         let items = rows
             .into_iter()
@@ -887,10 +887,10 @@ impl PgStore {
     /// Returns database errors or invalid stored data.
     pub async fn delete_session(&self, s: &Schema<'_>, bank: &str, id: &str) -> Result<bool> {
         self.with_bank_commit(s, bank, async |tx| {
-            let n = sqlx::query(&format!(
+            let n = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1 AND session_id=$2",
                 s.qualify("sessions")
-            ))
+            )))
             .bind(bank)
             .bind(id)
             .execute(&mut **tx)
@@ -898,10 +898,10 @@ impl PgStore {
             .map_err(db)?
             .rows_affected();
             for table in ["session_turns", "session_moments"] {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {} WHERE bank_id=$1 AND session_id=$2",
                     s.qualify(table)
-                ))
+                )))
                 .bind(bank)
                 .bind(id)
                 .execute(&mut **tx)
@@ -922,7 +922,7 @@ impl PgStore {
         bank: &str,
         id: uuid::Uuid,
     ) -> Result<bool> {
-        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='retain')",s.qualify("async_operations"))).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='retain')",s.qualify("async_operations")))).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)
     }
     /// Queue a waiting sync or wake an existing deferred task.
     ///
@@ -937,13 +937,13 @@ impl PgStore {
         wake: bool,
     ) -> Result<()> {
         let table = s.qualify("async_operations");
-        let pending:Option<uuid::Uuid>=sqlx::query_scalar(&format!("SELECT operation_id FROM {table} WHERE bank_id=$1 AND operation_type='session_sync' AND status='pending' AND task_payload->>'session_id'=$2 LIMIT 1 FOR UPDATE"))
+        let pending:Option<uuid::Uuid>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT operation_id FROM {table} WHERE bank_id=$1 AND operation_type='session_sync' AND status='pending' AND task_payload->>'session_id'=$2 LIMIT 1 FOR UPDATE")))
             .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
         if let Some(pending) = pending {
             if wake {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE {table} SET next_retry_at=NULL WHERE bank_id=$1 AND operation_id=$2"
-                ))
+                )))
                 .bind(bank)
                 .bind(pending)
                 .execute(&mut **tx)
@@ -983,7 +983,7 @@ impl PgStore {
                 "DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE at<$1 ORDER BY at LIMIT $2 FOR UPDATE SKIP LOCKED)"
             )
         };
-        Ok(sqlx::query(&sql)
+        Ok(sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(cutoff)
             .bind(limit)
             .execute(&mut *self.acquire().await?)

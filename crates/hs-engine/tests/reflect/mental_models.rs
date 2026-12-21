@@ -126,7 +126,7 @@ async fn queued_full_refresh_checkpoint_and_scoped_delta() {
     .await;
     let s = Schema::from_context(&ctx).unwrap();
     let hook = Uuid::new_v4();
-    sqlx::query(&format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['mental_model.refreshed'])",s.qualify("webhooks"))).bind(hook).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['mental_model.refreshed'])",s.qualify("webhooks")))).bind(hook).execute(store.pool()).await.unwrap();
     let first = retain(&engine, &ctx, "first", "Rust compiles packages.", &["team"]).await;
     let scope = TagFilter::default();
     let created = engine
@@ -238,10 +238,10 @@ async fn assert_malformed_metadata_rejected(
     // A malformed persisted metadata envelope must never cause a refresh to
     // execute instead of validating its durable checkpoint.
     for invalid in [json!([]), json!(null), json!({"mental_model_refresh":null})] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET result_metadata=$2 WHERE operation_id=$1",
             s.qualify("async_operations")
-        ))
+        )))
         .bind(job.operation_id)
         .bind(sqlx::types::Json(invalid))
         .execute(store.pool())
@@ -253,10 +253,10 @@ async fn assert_malformed_metadata_rejected(
                 .is_err()
         );
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET result_metadata='{{}}'::jsonb WHERE operation_id=$1",
         s.qualify("async_operations")
-    ))
+    )))
     .bind(job.operation_id)
     .execute(store.pool())
     .await
@@ -744,10 +744,10 @@ async fn queued_noop_preserves_legacy_grounding_and_automatic_deferral() {
         .await
         .unwrap();
     let original = json!({"based_on":{"world":[{"id":"legacy","text":"evidence"}],"other":[null,{"custom":true}],"bad":"discard"},"trace":{"old":true},"structured_output":{"kept":true}});
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET reflect_response=$1 WHERE bank_id='bank' AND id='compiler'",
         s.qualify("mental_models")
-    ))
+    )))
     .bind(sqlx::types::Json(&original))
     .execute(store.pool())
     .await
@@ -832,7 +832,7 @@ async fn assert_queued_delta_uses_deferred_grounding(
 ) {
     let s = Schema::from_context(ctx).unwrap();
     // Release this model's automatic deadline and exercise the ready branch.
-    sqlx::query(&format!("UPDATE {} SET trigger=jsonb_set(trigger,'{{min_refresh_interval_seconds}}','0'::jsonb) WHERE bank_id='bank' AND id='compiler'", s.qualify("mental_models"))).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET trigger=jsonb_set(trigger,'{{min_refresh_interval_seconds}}','0'::jsonb) WHERE bank_id='bank' AND id='compiler'", s.qualify("mental_models")))).execute(store.pool()).await.unwrap();
     let plan = store
         .get_queued_model_plan(&s, "bank", "compiler")
         .await

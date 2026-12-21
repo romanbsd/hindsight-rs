@@ -202,7 +202,7 @@ impl PgStore {
         operation: &hs_core::types::AsyncOperation,
     ) -> Result<ClaimedRefresh> {
         let mut conn = self.acquire().await?;
-        let row=sqlx::query(&format!("SELECT CASE WHEN jsonb_typeof(result_metadata)='object' THEN result_metadata->'mental_model_refresh' ELSE result_metadata END AS checkpoint,task_payload FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='refresh_mental_model' AND status='processing' AND worker_id IS NOT DISTINCT FROM $3 AND claimed_at IS NOT DISTINCT FROM $4",s.qualify("async_operations")))
+        let row=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT CASE WHEN jsonb_typeof(result_metadata)='object' THEN result_metadata->'mental_model_refresh' ELSE result_metadata END AS checkpoint,task_payload FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='refresh_mental_model' AND status='processing' AND worker_id IS NOT DISTINCT FROM $3 AND claimed_at IS NOT DISTINCT FROM $4",s.qualify("async_operations"))))
             .bind(&operation.bank_id).bind(operation.operation_id).bind(&operation.worker_id).bind(operation.claimed_at.map(to_pg_time).transpose()?).fetch_optional(&mut *conn).await.map_err(db)?.ok_or(Error::Cancelled)?;
         if let Some(checkpoint) = crate::types::optional_json(&row, "checkpoint")? {
             return Ok(ClaimedRefresh::Completed(checkpoint));
@@ -299,7 +299,7 @@ impl PgStore {
         let table = s.qualify("async_operations");
         // Tracing metadata identifies the first accepted request, but is not part of its authorization.
         let eligible = "bank_id=$1 AND operation_type='refresh_mental_model' AND task_payload->>'mental_model_id'=$2 AND status IN ('pending','processing') AND (status='pending' OR $3) AND jsonb_build_object('_tenant_id',task_payload->'_tenant_id','_api_key_id',task_payload->'_api_key_id','_tag_scope',coalesce(task_payload->'_tag_scope','[]'::jsonb),'_write_tag_scope',task_payload->'_write_tag_scope')=($4::jsonb - ARRAY['_traceparent','_trace_bank_identity'])";
-        let row=sqlx::query(&format!("WITH candidates AS (SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key='mental_model:' || $2 UNION ALL SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key IS NULL) SELECT operation_id,status,task_payload,next_retry_at IS NOT NULL AS parked FROM {table} WHERE {eligible} AND operation_id IN (SELECT operation_id FROM candidates) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE"))
+        let row=sqlx::query(sqlx::AssertSqlSafe(format!("WITH candidates AS (SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key='mental_model:' || $2 UNION ALL SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key IS NULL) SELECT operation_id,status,task_payload,next_retry_at IS NOT NULL AS parked FROM {table} WHERE {eligible} AND operation_id IN (SELECT operation_id FROM candidates) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE")))
             .bind(bank).bind(id).bind(!caller_requested).bind(Json(&authorization)).fetch_optional(&mut **tx).await.map_err(db)?;
         if let Some(row) = row {
             let operation: OperationId = row.try_get("operation_id").map_err(db)?;
@@ -320,7 +320,7 @@ impl PgStore {
                 }
                 let parked: bool = row.try_get("parked").map_err(db)?;
                 if old != payload || caller_requested && parked {
-                    sqlx::query(&format!("UPDATE {table} SET task_payload=$3,next_retry_at=CASE WHEN $4 THEN NULL ELSE next_retry_at END,updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status='pending'"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET task_payload=$3,next_retry_at=CASE WHEN $4 THEN NULL ELSE next_retry_at END,updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status='pending'")))
                         .bind(bank).bind(operation).bind(Json(payload)).bind(caller_requested).execute(&mut **tx).await.map_err(db)?;
                 }
             }
@@ -400,7 +400,7 @@ impl PgStore {
             if enable_observations && Self::has_consolidation_backlog_in(tx, s, bank, &TagFilter::default()).await? {
                 return Ok(0);
             }
-            let candidates:Vec<String>=sqlx::query_scalar(&format!("SELECT m.id FROM {} m WHERE m.bank_id=$1 AND (m.trigger->>'refresh_after_consolidation'='true' OR coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {} ORDER BY m.id",s.qualify("mental_models"),no_refresh_in_flight(&s.qualify("async_operations"))))
+            let candidates:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT m.id FROM {} m WHERE m.bank_id=$1 AND (m.trigger->>'refresh_after_consolidation'='true' OR coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {} ORDER BY m.id",s.qualify("mental_models"),no_refresh_in_flight(&s.qualify("async_operations")))))
                 .bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             let ids=candidates.iter().map(String::as_str).collect::<Vec<_>>();
             let retracted=retracted_model_ids(tx,s,bank,&ids).await?;
@@ -424,7 +424,7 @@ impl PgStore {
         let models = s.qualify("mental_models");
         let operations = s.qualify("async_operations");
         let available = no_refresh_in_flight(&operations);
-        let rows = sqlx::query(&format!("SELECT {FRESHNESS_FIELDS},m.last_full_refreshed_at FROM {models} m WHERE m.bank_id=$1 AND m.id=ANY($2) AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {available} ORDER BY m.id"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {FRESHNESS_FIELDS},m.last_full_refreshed_at FROM {models} m WHERE m.bank_id=$1 AND m.id=ANY($2) AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {available} ORDER BY m.id")))
             .bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?;
         rows.iter()
             .map(|row| {
@@ -507,7 +507,7 @@ impl PgStore {
                 .iter()
                 .map(|(_, at)| to_pg_time(*at))
                 .collect::<Result<Vec<_>>>()?;
-            sqlx::query(&format!("UPDATE {} o SET next_retry_at=p.at,updated_at=clock_timestamp() FROM unnest($2::uuid[],$3::timestamptz[]) p(id,at) WHERE o.bank_id=$1 AND o.operation_id=p.id",s.qualify("async_operations"))).bind(bank).bind(ids).bind(times).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} o SET next_retry_at=p.at,updated_at=clock_timestamp() FROM unnest($2::uuid[],$3::timestamptz[]) p(id,at) WHERE o.bank_id=$1 AND o.operation_id=p.id",s.qualify("async_operations")))).bind(bank).bind(ids).bind(times).execute(&mut **tx).await.map_err(db)?;
         }
         Ok(operations.len())
     }
@@ -543,7 +543,7 @@ impl PgStore {
             let cutoff=from_pg_time(cutoff)?;
             let cited=&model.citation_ids;
             let missing_ids=missing_citations(tx,s,bank,cited).await?;
-            let pending=if missing_ids.is_empty(){0}else{sqlx::query_scalar(&format!("SELECT count(*) FROM {} m WHERE m.bank_id=$1{}",s.qualify("memory_units"),crate::consolidation::PENDING_CONSOLIDATION)).bind(bank).fetch_one(&mut **tx).await.map_err(db)?};
+            let pending=if missing_ids.is_empty(){0}else{sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {} m WHERE m.bank_id=$1{}",s.qualify("memory_units"),crate::consolidation::PENDING_CONSOLIDATION))).bind(bank).fetch_one(&mut **tx).await.map_err(db)?};
             let all_grounding_gone=!cited.is_empty() && missing_ids.len()==cited.len() && (!observations_enabled || pending==0);
             let since=if all_grounding_gone{None}else{since};
             let newest=newest_memory(tx,s,bank,scope,fact_types,since,Some(cutoff)).await?;
@@ -636,18 +636,18 @@ impl PgStore {
             if !Self::validate_model_bank_in(tx,s,commit.baseline).await?{return Err(Error::Replan)}
             let operations=s.qualify("async_operations");
             if let Some(operation)=commit.operation{
-                let live:Option<OperationId>=sqlx::query_scalar(&format!("SELECT operation_id FROM {operations} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='refresh_mental_model' AND status='processing' AND task_payload->>'mental_model_id'=$3 AND worker_id IS NOT DISTINCT FROM $4 AND claimed_at IS NOT DISTINCT FROM $5 FOR UPDATE"))
+                let live:Option<OperationId>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT operation_id FROM {operations} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='refresh_mental_model' AND status='processing' AND task_payload->>'mental_model_id'=$3 AND worker_id IS NOT DISTINCT FROM $4 AND claimed_at IS NOT DISTINCT FROM $5 FOR UPDATE")))
                     .bind(operation.operation_id).bind(bank).bind(id).bind(&operation.worker_id).bind(operation.claimed_at.map(to_pg_time).transpose()?).fetch_optional(&mut **tx).await.map_err(db)?;
                 if live.is_none(){return Err(Error::Cancelled)}
             }
             if !Self::validate_model_revision_in(tx,s,commit.baseline).await?{return Err(Error::Replan)}
             let updated=Self::mutate_mental_model_in(tx,s,commit.baseline,commit.mutation,commit.history_enabled,commit.return_model).await?;
             if let Some(failure)=failure && commit.history_enabled{
-                    sqlx::query(&format!("INSERT INTO {} (mental_model_id,bank_id,content) VALUES ($1,$2,$3)",s.qualify("mental_model_history")))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (mental_model_id,bank_id,content) VALUES ($1,$2,$3)",s.qualify("mental_model_history"))))
                         .bind(id).bind(bank).bind(Json(json!({"kind":"refresh_failed","failure_reason":failure,"outcome":outcome.get("outcome"),"error_message":outcome.get("error_message")}))).execute(&mut **tx).await.map_err(db)?;
             }
             if let Some(operation)=commit.operation{
-                sqlx::query(&format!("UPDATE {operations} SET result_metadata=jsonb_set(result_metadata,ARRAY[$3::text],$4::jsonb),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {operations} SET result_metadata=jsonb_set(result_metadata,ARRAY[$3::text],$4::jsonb),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2")))
                     .bind(bank).bind(operation.operation_id).bind(key).bind(Json(outcome)).execute(&mut **tx).await.map_err(db)?;
             }
             // D-087: queuing the logical event and document write together makes
@@ -733,7 +733,7 @@ async fn automatic_candidates(
     s: &Schema<'_>,
     bank: &str,
 ) -> Result<Vec<FreshnessRow>> {
-    sqlx::query(&format!("SELECT {FRESHNESS_FIELDS} FROM {} m WHERE m.bank_id=$1 AND m.trigger->>'refresh_after_consolidation'='true' AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {} ORDER BY m.id",s.qualify("mental_models"),no_refresh_in_flight(&s.qualify("async_operations"))))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {FRESHNESS_FIELDS} FROM {} m WHERE m.bank_id=$1 AND m.trigger->>'refresh_after_consolidation'='true' AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {} ORDER BY m.id",s.qualify("mental_models"),no_refresh_in_flight(&s.qualify("async_operations")))))
         .bind(bank).fetch_all(conn).await.map_err(db)?.iter().map(decode_freshness).collect()
 }
 
@@ -759,7 +759,7 @@ async fn retracted_model_ids(
 ) -> Result<HashSet<String>> {
     let mut citations = Vec::new();
     for chunk in models.chunks(8192) {
-        citations.extend(sqlx::query_as::<_,(String,Vec<MemoryId>)>(&format!("SELECT id,hs_citation_ids FROM {} WHERE bank_id=$1 AND id=ANY($2) AND cardinality(hs_citation_ids)>0",s.qualify("mental_models")))
+        citations.extend(sqlx::query_as::<_,(String,Vec<MemoryId>)>(sqlx::AssertSqlSafe(format!("SELECT id,hs_citation_ids FROM {} WHERE bank_id=$1 AND id=ANY($2) AND cardinality(hs_citation_ids)>0",s.qualify("mental_models"))))
             .bind(bank).bind(chunk).fetch_all(&mut *conn).await.map_err(db)?);
     }
     let ids: HashSet<_> = citations
@@ -791,7 +791,7 @@ async fn retracted_model_ids_setwise(
     let table = s.qualify("mental_models");
     let facts = s.qualify("memory_units");
     for chunk in models.chunks(8192) {
-        let matches: Vec<String> = sqlx::query_scalar(&format!("WITH cited AS MATERIALIZED (SELECT id AS model_id,unnest(hs_citation_ids) AS memory_id FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND cardinality(hs_citation_ids)>0), distinct_ids AS (SELECT DISTINCT memory_id FROM cited), missing AS (SELECT d.memory_id FROM distinct_ids d WHERE NOT EXISTS (SELECT 1 FROM {facts} f WHERE f.bank_id=$1 AND f.id=d.memory_id)) SELECT DISTINCT c.model_id FROM cited c JOIN missing m USING(memory_id)"))
+        let matches: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH cited AS MATERIALIZED (SELECT id AS model_id,unnest(hs_citation_ids) AS memory_id FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND cardinality(hs_citation_ids)>0), distinct_ids AS (SELECT DISTINCT memory_id FROM cited), missing AS (SELECT d.memory_id FROM distinct_ids d WHERE NOT EXISTS (SELECT 1 FROM {facts} f WHERE f.bank_id=$1 AND f.id=d.memory_id)) SELECT DISTINCT c.model_id FROM cited c JOIN missing m USING(memory_id)")))
             .bind(bank).bind(chunk).fetch_all(&mut *conn).await.map_err(db)?;
         retracted.extend(matches);
     }
@@ -1019,7 +1019,7 @@ async fn newest_memory(
 }
 
 fn push_newest<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
     bank: &'a str,
     scope: &'a TagFilter,
@@ -1065,10 +1065,10 @@ async fn missing_citations(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let ids: Vec<MemoryId> = sqlx::query_scalar(&format!(
+    let ids: Vec<MemoryId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT cited.id FROM unnest($2::uuid[]) AS cited(id) WHERE NOT EXISTS (SELECT 1 FROM {} m WHERE m.bank_id=$1 AND m.id=cited.id)",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(bank)
     .bind(ids)
     .fetch_all(conn)
@@ -1132,7 +1132,7 @@ mod scope_benchmarks {
         let table = schema.qualify("mental_models");
         let facts = schema.qualify("memory_units");
         let mut tx = conn.begin().await.unwrap();
-        sqlx::raw_sql(&format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {facts}(bank_id text,id uuid,PRIMARY KEY(bank_id,id)); INSERT INTO {facts} SELECT 'bank',md5(i::text)::uuid FROM generate_series(1,20000) i; CREATE TABLE {table}(bank_id text,id text,hs_citation_ids uuid[],PRIMARY KEY(bank_id,id)); INSERT INTO {table} SELECT 'bank',i::text,array_agg(md5(j::text)::uuid) FROM generate_series(1,1500) i CROSS JOIN LATERAL (SELECT (i*37+k)%20000+1 j FROM generate_series(1,40) k UNION ALL SELECT 20001 WHERE i%60=0 UNION ALL SELECT 20002 WHERE i%73=0) items GROUP BY i; ANALYZE {table}; ANALYZE {facts}" )).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {facts}(bank_id text,id uuid,PRIMARY KEY(bank_id,id)); INSERT INTO {facts} SELECT 'bank',md5(i::text)::uuid FROM generate_series(1,20000) i; CREATE TABLE {table}(bank_id text,id text,hs_citation_ids uuid[],PRIMARY KEY(bank_id,id)); INSERT INTO {table} SELECT 'bank',i::text,array_agg(md5(j::text)::uuid) FROM generate_series(1,1500) i CROSS JOIN LATERAL (SELECT (i*37+k)%20000+1 j FROM generate_series(1,40) k UNION ALL SELECT 20001 WHERE i%60=0 UNION ALL SELECT 20002 WHERE i%73=0) items GROUP BY i; ANALYZE {table}; ANALYZE {facts}" ))).execute(&mut *tx).await.unwrap();
         let ids = (1..=1500).map(|i| i.to_string()).collect::<Vec<_>>();
         let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
         for slice in [&ids[..75], &ids[..]] {
@@ -1168,7 +1168,7 @@ mod scope_benchmarks {
         let s = Schema::new(&name).unwrap();
         let table = s.qualify("memory_units");
         let mut tx = conn.begin().await.unwrap();
-        sqlx::raw_sql(&format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {table}(bank_id text,fact_type text,updated_at timestamptz,tags varchar[]); INSERT INTO {table} SELECT 'bank','world',TIMESTAMPTZ '2026-01-01',ARRAY['a','b','c','d','e','f']::varchar[] FROM generate_series(1,500); CREATE INDEX ON {table}(bank_id,updated_at DESC); ANALYZE {table}" )).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {table}(bank_id text,fact_type text,updated_at timestamptz,tags varchar[]); INSERT INTO {table} SELECT 'bank','world',TIMESTAMPTZ '2026-01-01',ARRAY['a','b','c','d','e','f']::varchar[] FROM generate_series(1,500); CREATE INDEX ON {table}(bank_id,updated_at DESC); ANALYZE {table}" ))).execute(&mut *tx).await.unwrap();
         let models = (0..360)
             .map(|i| FreshnessRow {
                 id: i.to_string(),

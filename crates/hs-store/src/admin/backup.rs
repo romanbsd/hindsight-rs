@@ -165,10 +165,12 @@ impl PgStore {
                         send(&sender, Message::Chunk(bytes)).await?;
                     }
                 }
-                let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {relation}"))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db)?;
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {relation}"
+                )))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
                 manifest.tables.insert(
                     table,
                     BackupTable {
@@ -212,7 +214,7 @@ impl PgStore {
             .join(",");
         // All owned persistent tables participate, so a foreign-key reference
         // from another schema refuses restoration instead of being erased.
-        sqlx::query(&format!("TRUNCATE {relations}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("TRUNCATE {relations}")))
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -223,7 +225,7 @@ impl PgStore {
             .await
             .map_err(db)?;
         if present {
-            sqlx::query(&format!("TRUNCATE {cache}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("TRUNCATE {cache}")))
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
@@ -513,9 +515,9 @@ async fn sync_sequences(conn: &mut PgConnection, s: &Schema<'_>, tables: &[Strin
         } else {
             "min"
         };
-        let edge: Option<i64> = sqlx::query_scalar(&format!(
+        let edge: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT {agg}({col})::bigint FROM {table} WHERE {col} BETWEEN $1 AND $2"
-        ))
+        )))
         .bind(seq.sequence_min)
         .bind(seq.sequence_max)
         .fetch_one(&mut *conn)
@@ -527,10 +529,12 @@ async fn sync_sequences(conn: &mut PgConnection, s: &Schema<'_>, tables: &[Strin
             quote_ident(&seq.sequence_name)
         );
         let restart = edge.unwrap_or(seq.sequence_start);
-        sqlx::query(&format!("ALTER SEQUENCE {sequence} RESTART WITH {restart}"))
-            .execute(&mut *conn)
-            .await
-            .map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER SEQUENCE {sequence} RESTART WITH {restart}"
+        )))
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
         if edge.is_some() {
             sqlx::query("SELECT nextval($1::regclass)")
                 .bind(&sequence)

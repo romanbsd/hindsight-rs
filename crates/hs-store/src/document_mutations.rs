@@ -337,7 +337,7 @@ async fn patch_metadata_units(
     let units = s.qualify("memory_units");
     let affected = affected_document_units_sql(s, "m.id");
     let prefix = format!("WITH selected AS (SELECT $2::text AS id), affected AS ({affected})");
-    let groups:Vec<(Vec<String>,Option<Value>)>=sqlx::query_as(&format!("{prefix} SELECT DISTINCT m.tags,m.observation_scopes FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id"))
+    let groups:Vec<(Vec<String>,Option<Value>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("{prefix} SELECT DISTINCT m.tags,m.observation_scopes FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id")))
         .bind(bank).bind(document).fetch_all(&mut *conn).await.map_err(db)?;
     for (tags, stored) in groups {
         let scopes = parse_write_scopes(stored.as_ref())?;
@@ -352,7 +352,7 @@ async fn patch_metadata_units(
             return Ok(false);
         }
     }
-    sqlx::query(&format!("{prefix} UPDATE {units} m SET metadata=$3,updated_at=clock_timestamp() FROM affected a WHERE m.bank_id=$1 AND m.id=a.id AND m.metadata IS DISTINCT FROM $3"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("{prefix} UPDATE {units} m SET metadata=$3,updated_at=clock_timestamp() FROM affected a WHERE m.bank_id=$1 AND m.id=a.id AND m.metadata IS DISTINCT FROM $3")))
         .bind(bank).bind(document).bind(json!(metadata)).execute(conn).await.map_err(db)?;
     Ok(true)
 }
@@ -380,7 +380,7 @@ async fn patch_grouped_units(
     let units = s.qualify("memory_units");
     let affected = affected_document_units_sql(s, "m.id");
     let prefix = format!("WITH selected AS (SELECT $2::text AS id), affected AS ({affected})");
-    let rows:Vec<(Vec<String>,Option<Value>)>=sqlx::query_as(&format!("{prefix} SELECT DISTINCT m.tags,m.observation_scopes FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id LIMIT 1025"))
+    let rows:Vec<(Vec<String>,Option<Value>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("{prefix} SELECT DISTINCT m.tags,m.observation_scopes FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id LIMIT 1025")))
         .bind(bank).bind(document).fetch_all(&mut **tx).await.map_err(db)?;
     if rows.len() > 1024 {
         return Ok(None);
@@ -411,19 +411,21 @@ async fn patch_grouped_units(
         " FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id JOIN jsonb_to_recordset($3::jsonb) g(old_tags varchar[],old_scopes jsonb,tags varchar[],scopes jsonb,requeue bool) ON m.tags=g.old_tags AND m.observation_scopes IS NOT DISTINCT FROM g.old_scopes"
     );
     let moved = "(g.requeue OR ($4 AND m.context IS DISTINCT FROM $5::text))";
-    let requeue = sqlx::query_scalar(&format!("{prefix} SELECT m.id{from} WHERE {moved}"))
-        .bind(bank)
-        .bind(document)
-        .bind(sqlx::types::Json(&groups))
-        .bind(set_context)
-        .bind(context)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(db)?;
+    let requeue = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{prefix} SELECT m.id{from} WHERE {moved}"
+    )))
+    .bind(bank)
+    .bind(document)
+    .bind(sqlx::types::Json(&groups))
+    .bind(set_context)
+    .bind(context)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
     let stale = crate::retain::invalidate_retain_observations(tx, s, bank, &requeue).await?;
     let sv =
         crate::units::search_vector("$7", "u.fact_type", "u.text", "n.context", "u.text_signals");
-    sqlx::query(&format!("{prefix}, target AS (SELECT m.id,g.tags,g.scopes,coalesce($6::jsonb,m.metadata) AS metadata,CASE WHEN $4 THEN $5::text ELSE m.context END AS context,{moved} AS requeue{from}) UPDATE {units} u SET tags=n.tags,observation_scopes=n.scopes,metadata=n.metadata,context=n.context,search_vector=CASE WHEN u.context IS DISTINCT FROM n.context THEN {sv} ELSE u.search_vector END,updated_at=clock_timestamp(),consolidated_at=CASE WHEN n.requeue THEN NULL ELSE consolidated_at END,consolidation_failed_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_failed_at END,consolidation_outage_failures=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_failures END,consolidation_outage_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_at END FROM target n WHERE u.bank_id=$1 AND u.id=n.id AND (n.requeue OR u.tags IS DISTINCT FROM n.tags OR u.observation_scopes IS DISTINCT FROM n.scopes OR u.metadata IS DISTINCT FROM n.metadata OR u.context IS DISTINCT FROM n.context)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("{prefix}, target AS (SELECT m.id,g.tags,g.scopes,coalesce($6::jsonb,m.metadata) AS metadata,CASE WHEN $4 THEN $5::text ELSE m.context END AS context,{moved} AS requeue{from}) UPDATE {units} u SET tags=n.tags,observation_scopes=n.scopes,metadata=n.metadata,context=n.context,search_vector=CASE WHEN u.context IS DISTINCT FROM n.context THEN {sv} ELSE u.search_vector END,updated_at=clock_timestamp(),consolidated_at=CASE WHEN n.requeue THEN NULL ELSE consolidated_at END,consolidation_failed_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_failed_at END,consolidation_outage_failures=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_failures END,consolidation_outage_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_at END FROM target n WHERE u.bank_id=$1 AND u.id=n.id AND (n.requeue OR u.tags IS DISTINCT FROM n.tags OR u.observation_scopes IS DISTINCT FROM n.scopes OR u.metadata IS DISTINCT FROM n.metadata OR u.context IS DISTINCT FROM n.context)")))
         .bind(bank).bind(document).bind(sqlx::types::Json(&groups)).bind(set_context).bind(context).bind(metadata).bind(&store.text_search_language).execute(&mut **tx).await.map_err(db)?;
     Ok(Some((requeue, stale)))
 }
@@ -437,7 +439,7 @@ fn deletion_filter(selector: &DocumentSelector) -> TagFilter {
 }
 
 fn push_selected_documents<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
     bank: &'a str,
     selector: &'a DocumentSelector,
@@ -532,11 +534,13 @@ async fn initialize_delete_selection(
     let runs = s.qualify("document_delete_runs");
     // The operation row is locked. Only the first durable resolution inserts
     // a run row; subsequent batches read their remaining targets directly.
-    sqlx::query(&format!("INSERT INTO {runs}(operation_id) VALUES($1)"))
-        .bind(operation)
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {runs}(operation_id) VALUES($1)"
+    )))
+    .bind(operation)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
     let filter = deletion_filter(selector);
     let mut sql = QueryBuilder::new(format!(
         "INSERT INTO {}(operation_id,document_id) SELECT ",
@@ -552,9 +556,9 @@ async fn initialize_delete_selection(
         .map_err(db)?
         .rows_affected();
     let selected = i64::try_from(selected).map_err(anyhow::Error::from)?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {runs} SET documents_selected=$2 WHERE operation_id=$1"
-    ))
+    )))
     .bind(operation)
     .bind(selected)
     .execute(&mut **tx)
@@ -568,7 +572,7 @@ async fn pending_delete_targets(
     operation: OperationId,
     limit: i64,
 ) -> Result<Option<Vec<String>>> {
-    sqlx::query_scalar(&format!("SELECT ARRAY(SELECT document_id FROM {} t WHERE t.operation_id=r.operation_id ORDER BY document_id LIMIT $2) FROM {} r WHERE r.operation_id=$1",s.qualify("document_delete_targets"),s.qualify("document_delete_runs")))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT ARRAY(SELECT document_id FROM {} t WHERE t.operation_id=r.operation_id ORDER BY document_id LIMIT $2) FROM {} r WHERE r.operation_id=$1",s.qualify("document_delete_targets"),s.qualify("document_delete_runs"))))
         .bind(operation).bind(limit).fetch_optional(conn).await.map_err(db)
 }
 async fn read_delete_progress(
@@ -576,7 +580,7 @@ async fn read_delete_progress(
     s: &Schema<'_>,
     operation: OperationId,
 ) -> Result<DocumentDeleteProgress> {
-    let run:DeleteRun=sqlx::query_as(&format!("SELECT documents_selected,documents,memory_units,observations,sources_requeued,finalized,EXISTS(SELECT 1 FROM {} t WHERE t.operation_id=r.operation_id) AS pending FROM {} r WHERE r.operation_id=$1",s.qualify("document_delete_targets"),s.qualify("document_delete_runs")))
+    let run:DeleteRun=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT documents_selected,documents,memory_units,observations,sources_requeued,finalized,EXISTS(SELECT 1 FROM {} t WHERE t.operation_id=r.operation_id) AS pending FROM {} r WHERE r.operation_id=$1",s.qualify("document_delete_targets"),s.qualify("document_delete_runs"))))
         .bind(operation).fetch_one(conn).await.map_err(db)?;
     run.try_into()
 }
@@ -597,7 +601,7 @@ async fn checkpoint_delete_batch(
     // requeued co-source that is itself deleted subtracts one from the tally.
     // The target and receipt updates use the same locked statement; its reads
     // see the pre-delete target snapshot so exclude the just-retired IDs.
-    let run:DeleteRun=sqlx::query_as(&format!("WITH flags AS (
+    let run:DeleteRun=sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH flags AS (
         SELECT id,bit_or(flag)::smallint AS flags FROM (
             SELECT unnest($2::uuid[]) AS id,1 AS flag UNION ALL
             SELECT unnest($3::uuid[]) AS id,2 AS flag UNION ALL
@@ -624,7 +628,7 @@ async fn checkpoint_delete_batch(
             'observations',r.observations,'sources_requeued',r.sources_requeued),updated_at=clock_timestamp()
         FROM updated r WHERE o.operation_id=$1 AND o.bank_id=$8 RETURNING true
     ) SELECT r.*, EXISTS(SELECT 1 FROM {targets} t WHERE t.operation_id=$1 AND NOT t.document_id=ANY($7)) AS pending
-      FROM updated r CROSS JOIN reported"))
+      FROM updated r CROSS JOIN reported")))
         .bind(operation).bind(&batch.source_ids).bind(&batch.observation_ids).bind(&batch.co_sources)
         .bind(i64::try_from(batch.documents).map_err(anyhow::Error::from)?)
         .bind(i64::try_from(batch.memory_units).map_err(anyhow::Error::from)?).bind(ids).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
@@ -640,7 +644,7 @@ async fn write_delete_operation_progress(
 ) -> Result<()> {
     let mut value = serde_json::to_value(counts).map_err(anyhow::Error::from)?;
     value["documents_selected"] = json!(selected);
-    sqlx::query(&format!("UPDATE {} SET result_metadata=coalesce(result_metadata,'{{}}') || $3,updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=coalesce(result_metadata,'{{}}') || $3,updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))))
         .bind(bank).bind(operation).bind(value).execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
@@ -815,18 +819,18 @@ impl PgStore {
                     )
                     .await?;
                 }
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {} WHERE operation_id=$1",
                     s.qualify("document_delete_evidence")
-                ))
+                )))
                 .bind(operation)
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?;
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE {} SET finalized=true WHERE operation_id=$1",
                     s.qualify("document_delete_runs")
-                ))
+                )))
                 .bind(operation)
                 .execute(&mut **tx)
                 .await
@@ -869,7 +873,7 @@ impl PgStore {
         let result=self.with_bank_commit(s,bank,async |tx| {
             if !Self::document_write_visible_in(tx,s,bank,document,ctx).await? { return Ok(None); }
             let docs=s.qualify("documents");let units=s.qualify("memory_units");
-            let Some((old_tags,params))=sqlx::query_as::<_,(Vec<String>,Option<Value>)>(&format!("SELECT tags,retain_params FROM {docs} WHERE bank_id=$1 AND id=$2"))
+            let Some((old_tags,params))=sqlx::query_as::<_,(Vec<String>,Option<Value>)>(sqlx::AssertSqlSafe(format!("SELECT tags,retain_params FROM {docs} WHERE bank_id=$1 AND id=$2")))
                 .bind(bank).bind(document).fetch_optional(&mut **tx).await.map_err(db)? else { return Ok(None); };
             let new_tags=patch.tags(&old_tags);check_write_tags(ctx,&new_tags)?;
             if !TagFilter::matches_groups(&ctx.tag_scope,Some(&new_tags)) { return Err(Error::Forbidden("Document tags are outside the caller's read scope".into())); }
@@ -887,18 +891,18 @@ impl PgStore {
                 (Vec::new(),Vec::new())
             } else if set_based_metadata && let Some(result)=patch_grouped_units(self,tx,s,bank,document,patch,&change,ctx).await? {result} else {
             let affected=affected_document_units_sql(s,"m.id");
-            let rows:Vec<RetagSource>=sqlx::query_as(&format!("WITH selected AS (SELECT $2::text AS id), affected AS ({affected}) SELECT m.id,m.tags,m.observation_scopes,m.metadata,m.context FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id ORDER BY m.id"))
+            let rows:Vec<RetagSource>=sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH selected AS (SELECT $2::text AS id), affected AS ({affected}) SELECT m.id,m.tags,m.observation_scopes,m.metadata,m.context FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id ORDER BY m.id")))
                 .bind(bank).bind(document).fetch_all(&mut **tx).await.map_err(db)?;
             let (changes,requeue)=plan_unit_changes(rows,patch,&change,ctx)?;
             let stale=crate::retain::invalidate_retain_observations(tx,s,bank,&requeue).await?;
             let sv=crate::units::search_vector("$3","u.fact_type","u.text","n.context","u.text_signals");
             for batch in changes.chunks(512) {
-                sqlx::query(&format!("UPDATE {units} u SET tags=n.tags,observation_scopes=n.scopes,metadata=n.metadata,context=n.context,search_vector=CASE WHEN u.context IS DISTINCT FROM n.context THEN {sv} ELSE u.search_vector END,updated_at=clock_timestamp(),consolidated_at=CASE WHEN n.requeue THEN NULL ELSE consolidated_at END,consolidation_failed_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_failed_at END,consolidation_outage_failures=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_failures END,consolidation_outage_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_at END FROM jsonb_to_recordset($2::jsonb)n(id uuid,tags varchar[],scopes jsonb,metadata jsonb,context text,requeue bool) WHERE u.bank_id=$1 AND u.id=n.id"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {units} u SET tags=n.tags,observation_scopes=n.scopes,metadata=n.metadata,context=n.context,search_vector=CASE WHEN u.context IS DISTINCT FROM n.context THEN {sv} ELSE u.search_vector END,updated_at=clock_timestamp(),consolidated_at=CASE WHEN n.requeue THEN NULL ELSE consolidated_at END,consolidation_failed_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_failed_at END,consolidation_outage_failures=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_failures END,consolidation_outage_at=CASE WHEN n.requeue THEN NULL ELSE consolidation_outage_at END FROM jsonb_to_recordset($2::jsonb)n(id uuid,tags varchar[],scopes jsonb,metadata jsonb,context text,requeue bool) WHERE u.bank_id=$1 AND u.id=n.id")))
                     .bind(bank).bind(serde_json::to_value(batch).map_err(anyhow::Error::from)?).bind(&self.text_search_language).execute(&mut **tx).await.map_err(db)?;
             }
             (requeue,stale)
             };
-            sqlx::query(&format!("UPDATE {docs} SET tags=$3,retain_params=$4,updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2")).bind(bank).bind(document).bind(new_tags).bind(params).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {docs} SET tags=$3,retain_params=$4,updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2"))).bind(bank).bind(document).bind(new_tags).bind(params).execute(&mut **tx).await.map_err(db)?;
             if !requeue.is_empty() && config.enable_auto_consolidation {
                 let op=Self::enqueue_consolidation_in(tx,s,bank,&crate::ConsolidationTask::default()).await?;
                 let mut event=crate::DocumentEvent::new(document,"retag");event.observations_removed=crate::ObservationIdSample::of(stale);
@@ -928,9 +932,9 @@ async fn read_delete_batch(
 ) -> Result<(DocumentDeleteBatch, Vec<MemoryId>)> {
     let units = s.qualify("memory_units");
     let affected = affected_document_units_sql(s, "m.id,m.fact_type");
-    let rows: Vec<(MemoryId, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(MemoryId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH selected AS (SELECT unnest($2::text[]) AS id) {affected}"
-    ))
+    )))
     .bind(bank)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -944,7 +948,7 @@ async fn read_delete_batch(
         .map(|(id, _)| id)
         .collect();
     let source_set: HashSet<_> = sources.iter().copied().collect();
-    let observations: Vec<(MemoryId, Vec<MemoryId>)> = sqlx::query_as(&format!("SELECT id,source_memory_ids FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2"))
+    let observations: Vec<(MemoryId, Vec<MemoryId>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT id,source_memory_ids FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2")))
         .bind(bank).bind(&affected_ids).fetch_all(conn).await.map_err(db)?;
     let stale = observations.iter().map(|(id, _)| *id).collect();
     let mut observation_ids = Vec::new();
@@ -989,13 +993,13 @@ mod metadata_benchmarks {
         let docs = s.qualify("documents");
         let chunks = s.qualify("chunks");
         let units = s.qualify("memory_units");
-        sqlx::query(&format!("INSERT INTO {docs}(id,bank_id,tags,retain_params) SELECT id,'bank',ARRAY['project:common'],jsonb_build_object('metadata',jsonb_build_object('payload',repeat('x',1024))) FROM unnest(ARRAY['old','new']) id"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(id,bank_id,tags,retain_params) SELECT id,'bank',ARRAY['project:common'],jsonb_build_object('metadata',jsonb_build_object('payload',repeat('x',1024))) FROM unnest(ARRAY['old','new']) id")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {chunks}(chunk_id,bank_id,document_id,chunk_index,chunk_text) SELECT 'chunk-'||id,'bank',id,0,'content' FROM {docs}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(chunk_id,bank_id,document_id,chunk_index,chunk_text) SELECT 'chunk-'||id,'bank',id,0,'content' FROM {docs}")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes,metadata,context,consolidated_at) SELECT 'bank',CASE WHEN i%3<>0 THEN d.id END,CASE WHEN i%2=0 OR i%3=0 THEN 'chunk-'||d.id END,'fact','world',ARRAY['project:common','project:'||(i%16)::text],jsonb_build_array(jsonb_build_array('project:common')),jsonb_build_object('payload',repeat('x',1024)),'context',clock_timestamp() FROM {docs} d CROSS JOIN generate_series(1,4000)i"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes,metadata,context,consolidated_at) SELECT 'bank',CASE WHEN i%3<>0 THEN d.id END,CASE WHEN i%2=0 OR i%3=0 THEN 'chunk-'||d.id END,'fact','world',ARRAY['project:common','project:'||(i%16)::text],jsonb_build_array(jsonb_build_array('project:common')),jsonb_build_object('payload',repeat('x',1024)),'context',clock_timestamp() FROM {docs} d CROSS JOIN generate_series(1,4000)i")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("ANALYZE {units}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {units}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -1003,7 +1007,7 @@ mod metadata_benchmarks {
     async fn signature(store: &PgStore, s: &Schema<'_>, document: &str) -> (Value, i64) {
         let affected = affected_document_units_sql(s, "m.id");
         let units = s.qualify("memory_units");
-        sqlx::query_as(&format!("WITH selected AS(SELECT $2::text AS id),affected AS({affected}),groups AS (SELECT tags,observation_scopes,metadata,context,consolidated_at IS NOT NULL AS consolidated,count(*) AS n FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id GROUP BY tags,observation_scopes,metadata,context,consolidated_at IS NOT NULL) SELECT jsonb_agg(to_jsonb(groups) ORDER BY tags),(SELECT count(*) FROM affected) FROM groups"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH selected AS(SELECT $2::text AS id),affected AS({affected}),groups AS (SELECT tags,observation_scopes,metadata,context,consolidated_at IS NOT NULL AS consolidated,count(*) AS n FROM affected a JOIN {units} m ON m.bank_id=$1 AND m.id=a.id GROUP BY tags,observation_scopes,metadata,context,consolidated_at IS NOT NULL) SELECT jsonb_agg(to_jsonb(groups) ORDER BY tags),(SELECT count(*) FROM affected) FROM groups")))
             .bind("bank").bind(document).fetch_one(store.pool()).await.unwrap()
     }
     fn median(samples: &mut [Duration]) -> Duration {
@@ -1083,10 +1087,10 @@ mod metadata_benchmarks {
             median(&mut old_noop),
             median(&mut new_noop)
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(s.as_str())
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

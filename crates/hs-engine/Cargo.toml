@@ -20,7 +20,7 @@ hs-models = { version = "0.1.0", path = "../hs-models", default-features = false
 hs-store.workspace = true
 sqlx.workspace = true
 anyhow.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 calamine = { version = "0.40", default-features = false }
 mdream = { version = "2.3", default-features = false, features = ["markdown"] }
 lopdf = { version = "0.48", default-features = false }
@@ -36,22 +36,22 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = "2.15"
 jiff.workspace = true
 moka.workspace = true
-jsonschema = { version = "0.64.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 ndarray = "0.17"
 regex = "1"
-fancy-regex = "0.20.2"
+fancy-regex = "0.21.0"
 rig-core.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
-sha1 = "0.10"
+sha1 = "0.11"
 croner.workspace = true
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
-hmac = "0.12"
+hmac = "0.13"
 hex = "0.4"
 ipnet = "2"
 url.workspace = true
@@ -59,7 +59,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-blake2 = "0.10.6"
+blake2 = "0.11.0"
 moka = { workspace = true, features = ["sync"] }
 wiremock.workspace = true
 

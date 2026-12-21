@@ -436,7 +436,10 @@ async fn hydrate_selected_sources(
     if !ids.is_empty() {
         let statement = format!("SELECT id,context,document_id,occurred_start,occurred_end,mentioned_at,proof_count,metadata
             FROM {} WHERE bank_id=$1 AND id=ANY($2)", s.qualify("memory_units"));
-        let mut rows = sqlx::query(&statement).bind(bank).bind(&ids).fetch(conn);
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+            .bind(bank)
+            .bind(&ids)
+            .fetch(conn);
         while let Some(row) = rows.try_next().await.map_err(db)? {
             let id = row.try_get("id").map_err(db)?;
             if let Some(text) = hydrated.source_texts.remove(&id)
@@ -452,7 +455,7 @@ async fn hydrate_selected_sources(
 
 async fn hydrate_rows<T>(
     conn: &mut PgConnection,
-    mut sql: QueryBuilder<'_, Postgres>,
+    mut sql: QueryBuilder<Postgres>,
     decode: fn(&PgRow) -> Result<T>,
 ) -> Result<HydratedRows<T>> {
     let mut rows = sql.build().fetch(conn);
@@ -506,7 +509,7 @@ fn hydration_sql<'a>(
     targets: &[HydrationTarget],
     include: &'a HydrateOptions,
     mode: HydrationMode,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     hydration_query(s, bank, targets, include, mode, false)
 }
 
@@ -517,7 +520,7 @@ fn hydration_query<'a>(
     include: &'a HydrateOptions,
     mode: HydrationMode,
     select_payloads: bool,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     if !select_payloads
         && !include.source_facts
         && include.chunks.is_none()
@@ -546,7 +549,7 @@ fn hydration_prefix<'a>(
     include: &'a HydrateOptions,
     mode: HydrationMode,
     select_sources: bool,
-) -> QueryBuilder<'a, Postgres> {
+) -> QueryBuilder<Postgres> {
     let mut sql = hydration_roles(s, bank, targets, include, mode, false);
     push_hydration_columns(&mut sql, mode, select_sources);
     sql
@@ -559,7 +562,7 @@ fn hydration_roles<'a>(
     include: &'a HydrateOptions,
     mode: HydrationMode,
     shared_relations: bool,
-) -> QueryBuilder<'a, Postgres> {
+) -> QueryBuilder<Postgres> {
     let expand_chunks = mode != HydrationMode::Legacy && include.chunks.is_some();
     let expand_sources = include.source_facts || expand_chunks;
     let mut sql = QueryBuilder::new("WITH requested AS (SELECT id,result,chunk FROM unnest(");
@@ -609,7 +612,7 @@ fn hydration_roles<'a>(
 }
 
 fn push_hydration_columns(
-    sql: &mut QueryBuilder<'_, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     mode: HydrationMode,
     select_sources: bool,
 ) {
@@ -646,7 +649,7 @@ fn push_hydration_columns(
     }
 }
 
-fn finish_hydration<'a>(sql: &mut QueryBuilder<'a, Postgres>, s: &Schema<'_>, bank: &'a str) {
+fn finish_hydration(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>, bank: &str) {
     sql.push(" FROM needed r JOIN ")
         .push(s.qualify("memory_units"))
         .push(" m ON m.id=r.id AND m.bank_id=")
@@ -697,10 +700,10 @@ pub(crate) fn decode_recall_fact(row: &PgRow, text: String) -> Result<RecallHydr
     })
 }
 
-fn push_recall_relations<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+fn push_recall_relations(
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
-    include: &'a HydrateOptions,
+    include: &HydrateOptions,
     mode: HydrationMode,
 ) -> Result<()> {
     if include.entities {
@@ -736,10 +739,10 @@ fn push_recall_relations<'a>(
     Ok(())
 }
 
-fn push_chunk_relation<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+fn push_chunk_relation(
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
-    include: &'a HydrateOptions,
+    include: &HydrateOptions,
     mode: HydrationMode,
 ) -> Result<()> {
     if let Some(tags) = &include.chunks
@@ -765,7 +768,7 @@ fn shared_relation_sql<'a>(
     include: &'a HydrateOptions,
     mode: HydrationMode,
     select_sources: bool,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let mut sql = hydration_roles(s, bank, targets, include, mode, true);
     sql.push(
         ", result_members AS MATERIALIZED (
@@ -800,7 +803,7 @@ fn shared_relation_sql<'a>(
     Ok(sql)
 }
 
-fn push_shared_entities<'a>(sql: &mut QueryBuilder<'a, Postgres>, s: &Schema<'_>, bank: &'a str) {
+fn push_shared_entities(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>, bank: &str) {
     let entities = s.qualify("entities");
     let postings = s.qualify("unit_entities");
     sql.push(format_args!(", member_entities AS MATERIALIZED (
@@ -811,11 +814,7 @@ fn push_shared_entities<'a>(sql: &mut QueryBuilder<'a, Postgres>, s: &Schema<'_>
         .push_bind(bank).push(" GROUP BY p.root_id)");
 }
 
-fn push_shared_attachments<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
-    s: &Schema<'_>,
-    bank: &'a str,
-) {
+fn push_shared_attachments(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>, bank: &str) {
     let units = s.qualify("memory_units");
     let attachments = s.qualify("attachments");
     sql.push(format_args!(", member_attachments AS MATERIALIZED (
@@ -830,7 +829,7 @@ fn push_shared_attachments<'a>(
             FROM root_attachment_rows a JOIN {units} m ON m.id=a.root_id GROUP BY a.root_id)"));
 }
 
-fn push_fact_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) -> Result<()> {
+fn push_fact_attachments(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>) -> Result<()> {
     // D-080: inherited attachments with the same short ID are ordered by
     // document and hash before response-level identifier deduplication.
     sql.push(format_args!(
@@ -843,7 +842,7 @@ fn push_fact_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) -
 }
 
 fn push_chunk_projection(
-    sql: &mut QueryBuilder<'_, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
     alias: &str,
     attachments: bool,
@@ -857,7 +856,7 @@ fn push_chunk_projection(
     push_chunk_join(sql, s);
 }
 
-fn push_chunk_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>, include: bool) {
+fn push_chunk_attachments(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>, include: bool) {
     if !include {
         sql.push("'[]'::jsonb");
         return;
@@ -872,7 +871,7 @@ fn push_chunk_attachments(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>, 
     sql.push("),'[]')");
 }
 
-fn push_chunk_join(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) {
+fn push_chunk_join(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>) {
     let chunks = s.qualify("chunks");
     let docs = s.qualify("documents");
     sql.push(format_args!(
@@ -881,7 +880,7 @@ fn push_chunk_join(sql: &mut QueryBuilder<'_, Postgres>, s: &Schema<'_>) {
 }
 
 fn push_chunk_batch_filter<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     bank: &'a str,
     ids: &'a [&'a str],
     tags: &'a TagFilter,
@@ -1000,10 +999,10 @@ mod tests {
             );
         }
         compare_rank_stream(&store, &schema, &targets, count).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1086,7 +1085,7 @@ mod tests {
         targets: &[HydrationTarget],
         count: i32,
     ) {
-        sqlx::query(&format!("UPDATE {} SET text=repeat(text || ' mixed evidence 中文 ',300) WHERE fact_type='world'",schema.qualify("memory_units"))).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET text=repeat(text || ' mixed evidence 中文 ',300) WHERE fact_type='world'",schema.qualify("memory_units")))).execute(store.pool()).await.unwrap();
         let ids: Vec<_> = targets.iter().map(|r| r.id).collect();
         let run = |streamed, hints| {
             let ids = &ids;
@@ -1099,7 +1098,7 @@ mod tests {
                 } else {
                     let sql = super::super::recall_rank_sql(schema, hints);
                     let mut conn = store.acquire().await.unwrap();
-                    sqlx::query(&sql)
+                    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                         .bind("bank")
                         .bind(ids)
                         .fetch_all(&mut *conn)
@@ -1228,10 +1227,10 @@ mod tests {
         }
         compare_source_followup(&store, &schema, &targets, count).await;
         compare_root_hydration(&store, &schema, count).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1334,10 +1333,10 @@ mod tests {
     }
 
     async fn compare_root_hydration(store: &PgStore, schema: &Schema<'_>, count: i32) {
-        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {} WHERE fact_type='world' ORDER BY id",
             schema.qualify("memory_units")
-        ))
+        )))
         .fetch_all(store.pool())
         .await
         .unwrap();
@@ -1405,7 +1404,7 @@ mod tests {
         bank: &'a str,
         targets: &[HydrationTarget],
         include: &'a HydrateOptions,
-    ) -> Result<QueryBuilder<'a, Postgres>> {
+    ) -> Result<QueryBuilder<Postgres>> {
         let mut sql = QueryBuilder::new(
             "WITH roots AS (SELECT req.*,m.source_memory_ids,m.fact_type FROM unnest(",
         );
@@ -1475,12 +1474,12 @@ mod tests {
         count: i32,
     ) -> Vec<HydrationTarget> {
         let units = schema.qualify("memory_units");
-        let ids: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(id,bank_id,text,fact_type,metadata)
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,text,fact_type,metadata)
             SELECT md5('source'||n)::uuid,'bank',repeat('source evidence ',20)||n,'world',jsonb_build_object('payload',repeat(md5(n::text),256))
-            FROM generate_series(1,$1) n RETURNING id"))
+            FROM generate_series(1,$1) n RETURNING id")))
             .bind(count).fetch_all(store.pool()).await.unwrap();
-        let roots: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
-            SELECT 'bank','observation '||n,'observation',$1::uuid[] FROM generate_series(1,8) n RETURNING id"))
+        let roots: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
+            SELECT 'bank','observation '||n,'observation',$1::uuid[] FROM generate_series(1,8) n RETURNING id")))
             .bind(&ids).fetch_all(store.pool()).await.unwrap();
         roots
             .into_iter()
@@ -1573,10 +1572,10 @@ mod tests {
             }
         }
         compare_shared_relations(&store, &schema, &targets, count).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1606,10 +1605,10 @@ mod tests {
         let targets = seed_attachment_fixture(&store, &schema, count).await;
         compare_http_chunk_attachments(&store, &schema, count).await;
         compare_http_memory_attachments(&store, &schema, &targets, count).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1618,28 +1617,30 @@ mod tests {
     async fn seed_http_memory_scope(store: &PgStore, s: &Schema<'_>) -> (Uuid, Uuid, Uuid, String) {
         let units = s.qualify("memory_units");
         let archive = s.qualify("invalidated_memory_units");
-        sqlx::query(&format!("UPDATE {units} SET tags=ARRAY['visible'];"))
-            .execute(store.pool())
-            .await
-            .unwrap();
-        let hidden: Uuid = sqlx::query_scalar(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {units} SET tags=ARRAY['visible'];"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let hidden: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE {units} SET tags=ARRAY['hidden'] WHERE document_id='doc2' RETURNING id"
-        ))
+        )))
         .fetch_one(store.pool())
         .await
         .unwrap();
-        let observation: Uuid = sqlx::query_scalar(&format!(
+        let observation: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {units} WHERE text='observation 1'"
-        ))
+        )))
         .fetch_one(store.pool())
         .await
         .unwrap();
         let archived = Uuid::new_v4();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {archive}(id,bank_id,document_id,text,tags,attachment_ids) VALUES
             ($1,'bank','doc1','archive',ARRAY['visible'],ARRAY[md5('att1:99')]),
             ($2,'bank','doc1','hidden archive',ARRAY['visible'],ARRAY[md5('att1:1')])"
-        ))
+        )))
         .bind(archived)
         .bind(hidden)
         .execute(store.pool())
@@ -1772,7 +1773,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let actual = if variant == 0 {
                     let rows: Vec<(String, sqlx::types::Json<crate::StoredAttachment>)> =
-                        sqlx::query_as(&scan)
+                        sqlx::query_as(sqlx::AssertSqlSafe(scan.clone()))
                             .bind("bank")
                             .bind(&ids)
                             .fetch_all(store.pool())
@@ -1809,20 +1810,20 @@ mod tests {
         let units = schema.qualify("memory_units");
         let entities = schema.qualify("entities");
         let postings = schema.qualify("unit_entities");
-        let source_ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let source_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {units} WHERE fact_type='world' ORDER BY text"
-        ))
+        )))
         .fetch_all(store.pool())
         .await
         .unwrap();
         assert_eq!(source_ids.len(), usize::try_from(count).unwrap());
-        sqlx::query(&format!("INSERT INTO {entities}(id,bank_id,canonical_name) SELECT md5('shared-entity'||n)::uuid,'bank','entity '||n FROM generate_series(1,16) n"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {entities}(id,bank_id,canonical_name) SELECT md5('shared-entity'||n)::uuid,'bank','entity '||n FROM generate_series(1,16) n")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {postings}(unit_id,entity_id) SELECT src.id,md5('shared-entity'||(mod(src.ord+n,16)+1))::uuid
-            FROM unnest($1::uuid[]) WITH ORDINALITY src(id,ord) CROSS JOIN generate_series(1,3) n"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {postings}(unit_id,entity_id) SELECT src.id,md5('shared-entity'||(mod(src.ord+n,16)+1))::uuid
+            FROM unnest($1::uuid[]) WITH ORDINALITY src(id,ord) CROSS JOIN generate_series(1,3) n")))
             .bind(&source_ids).execute(store.pool()).await.unwrap();
-        let shared: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
-            SELECT 'bank','shared observation '||n,'observation',$1::uuid[] FROM generate_series(1,$2) n RETURNING id"))
+        let shared: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
+            SELECT 'bank','shared observation '||n,'observation',$1::uuid[] FROM generate_series(1,$2) n RETURNING id")))
             .bind(&source_ids[..source_ids.len().min(40)]).bind(count / 2).fetch_all(store.pool()).await.unwrap();
         let mut targets = targets.to_vec();
         targets.extend(shared.into_iter().map(|id| HydrationTarget {
@@ -2016,7 +2017,7 @@ mod tests {
         bank: &'a str,
         targets: &[HydrationTarget],
         include: &'a HydrateOptions,
-    ) -> Result<QueryBuilder<'a, Postgres>> {
+    ) -> Result<QueryBuilder<Postgres>> {
         let mut sql = hydration_prefix(s, bank, targets, include, HydrationMode::Response, false);
         let units = s.qualify("memory_units");
         let attachments = s.qualify("attachments");
@@ -2056,45 +2057,45 @@ mod tests {
         let chunks = s.qualify("chunks");
         let units = s.qualify("memory_units");
         let attachments = s.qualify("attachments");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {docs}(id,bank_id) SELECT 'doc'||n,'bank' FROM generate_series(1,$1) n"
-        ))
+        )))
         .bind(count)
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
             SELECT 'bank','doc'||n,md5('att'||n||':'||a),left(md5('att'||n||':'||a),12),'image/png',24,'file'
-            FROM generate_series(1,$1) n CROSS JOIN generate_series(1,100) a"))
+            FROM generate_series(1,$1) n CROSS JOIN generate_series(1,100) a")))
             .bind(count).execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
-            SELECT 'bank','doc1',md5('unusual'||id),id,'image/png',24,'file' FROM unnest(ARRAY['x','⟦hs-att:x','a','a⟧b','']) t(id)"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
+            SELECT 'bank','doc1',md5('unusual'||id),id,'image/png',24,'file' FROM unnest(ARRAY['x','⟦hs-att:x','a','a⟧b','']) t(id)")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
-            VALUES ('bank','doc2','duplicate-hash','x','image/png',24,'file2')"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {attachments}(bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key)
+            VALUES ('bank','doc2','duplicate-hash','x','image/png',24,'file2')")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
             SELECT 'chunk'||n,'doc'||n,'bank',0,repeat('information about the attachment。 ',400)
                 || '⟦hs-att:'||left(md5('att'||n||':1'),12)||'⟧ ⟦hs-att:'||left(md5('att'||n||':2'),12)||'⟧'
                 || CASE WHEN n=1 THEN ' ⟦hs-att:⟦hs-att:x⟧ ⟦hs-att:a⟧b⟧ ⟦hs-att:⟧' ELSE '' END
-            FROM generate_series(1,$1) n"))
+            FROM generate_series(1,$1) n")))
             .bind(count).execute(store.pool()).await.unwrap();
-        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,attachment_ids)
             SELECT md5('fact'||n)::uuid,'bank','doc'||n,'chunk'||n,'fact '||n,
                 ARRAY[left(md5('att'||n||':1'),12),md5('att'||n||':1'),md5('att'||n||':2')]
                 || CASE WHEN n<=2 THEN ARRAY['x'] ELSE ARRAY[]::text[] END
             FROM generate_series(1,$1) n RETURNING id"
-        ))
+        )))
         .bind(count)
         .fetch_all(store.pool())
         .await
         .unwrap();
-        let observations: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
+        let observations: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids)
             SELECT 'bank','observation '||n,'observation',ARRAY[md5('fact'||n)::uuid,md5('fact'||(n+1))::uuid]
-            FROM generate_series(1,$1-1,2) n RETURNING id"))
+            FROM generate_series(1,$1-1,2) n RETURNING id")))
             .bind(count).fetch_all(store.pool()).await.unwrap();
-        sqlx::query(&format!("ANALYZE {attachments}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {attachments}")))
             .execute(store.pool())
             .await
             .unwrap();

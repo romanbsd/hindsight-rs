@@ -55,10 +55,10 @@ pub(crate) async fn remove_native_operation_files_in(
         PgStore::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
     }
     if !keys.is_empty() {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE storage_key=ANY($1)",
             s.qualify("file_storage")
-        ))
+        )))
         .bind(keys)
         .execute(&mut **tx)
         .await
@@ -269,14 +269,14 @@ impl PgStore {
             .iter()
             .map(|child| child.payload["contents"].as_array().map_or(0, Vec::len))
             .sum();
-        let inserted = sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'batch_retain',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'items_count',$4::bigint)) ON CONFLICT(operation_id) DO NOTHING"))
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'batch_retain',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'items_count',$4::bigint)) ON CONFLICT(operation_id) DO NOTHING")))
             .bind(parent)
             .bind(bank)
             .bind(i64::try_from(children.len()).map_err(anyhow::Error::from)?)
             .bind(i64::try_from(items_count).map_err(anyhow::Error::from)?)
             .execute(&mut **tx).await.map_err(db)?.rows_affected();
         if inserted == 0 {
-            let replay: Option<Option<Value>> = sqlx::query_scalar(&format!("SELECT result_metadata->'items_count' FROM {table} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL"))
+            let replay: Option<Option<Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT result_metadata->'items_count' FROM {table} WHERE operation_id=$1 AND bank_id=$2 AND operation_type='batch_retain' AND task_payload IS NULL")))
                 .bind(parent).bind(bank).fetch_optional(&mut **tx).await.map_err(db)?;
             return replay
                 .map(|count| count.and_then(|count| count.as_u64()))
@@ -318,10 +318,10 @@ impl PgStore {
             .collect();
         let count = i64::try_from(children.len()).map_err(anyhow::Error::from)?;
 
-        sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'knowledge_ingest',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'num_sub_batches',$3::bigint,'document_ids',to_jsonb($4::text[])))"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'knowledge_ingest',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'num_sub_batches',$3::bigint,'document_ids',to_jsonb($4::text[])))")))
             .bind(parent).bind(bank).bind(count).bind(&ids).execute(&mut **tx).await.map_err(db)?;
         insert_operations(tx, s, bank, children, Some(parent), false).await?;
-        sqlx::query(&format!("UPDATE {table} SET result_metadata=result_metadata || jsonb_build_object('sub_batch_index',(result_metadata->>'sub_batch_index')::bigint+1,'total_sub_batches',$3::bigint,'document_ids',coalesce((SELECT jsonb_agg(source->>'document_id') FROM jsonb_array_elements(task_payload->'sources') source),'[]'::jsonb)) WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text)"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET result_metadata=result_metadata || jsonb_build_object('sub_batch_index',(result_metadata->>'sub_batch_index')::bigint+1,'total_sub_batches',$3::bigint,'document_ids',coalesce((SELECT jsonb_agg(source->>'document_id') FROM jsonb_array_elements(task_payload->'sources') source),'[]'::jsonb)) WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text)")))
             .bind(bank).bind(parent.to_string()).bind(count).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -386,7 +386,10 @@ impl PgStore {
                 updated_at=clock_timestamp() FROM ready WHERE a.operation_id=ready.operation_id RETURNING a.*
              ) SELECT * FROM claimed ORDER BY created_at,operation_id"
         );
-        let query = sqlx::query(&sql).bind(worker).bind(types).bind(limit);
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(worker)
+            .bind(types)
+            .bind(limit);
         let query = if priority.is_empty() {
             query
         } else {
@@ -480,7 +483,7 @@ impl PgStore {
         let expected = claimed_at.map(to_pg_time).transpose()?;
         self.with_bank_commit(s,bank,async |tx| {
             let table=s.qualify("async_operations");
-            let parent:Option<Option<String>>=sqlx::query_scalar(&format!("UPDATE {table} SET status=$4,result_metadata=result_metadata || $5::jsonb,error_message=$6,
+            let parent:Option<Option<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status=$4,result_metadata=result_metadata || $5::jsonb,error_message=$6,
                 next_retry_at=$7,retry_count=retry_count+CASE WHEN $8 THEN 1 ELSE 0 END,
                 claimed_at=CASE WHEN $4='pending' THEN NULL ELSE claimed_at END,
                 worker_id=CASE WHEN $4='pending' THEN NULL ELSE worker_id END,
@@ -489,7 +492,7 @@ impl PgStore {
                 WHERE bank_id=$1 AND operation_id=$2 AND worker_id=$3 AND status='processing'
                 AND ($9::timestamptz IS NULL OR claimed_at=$9)
                 AND NOT ($4='completed' AND operation_type IN ('retain','batch_retain','file_convert_retain') AND coalesce(result_metadata->'retain_ann_pending','{{}}'::jsonb) <> '{{}}'::jsonb)
-                RETURNING result_metadata->>'parent_operation_id'"))
+                RETURNING result_metadata->>'parent_operation_id'")))
                 .bind(bank).bind(id).bind(worker).bind(status).bind(Json(metadata)).bind(message).bind(retry_at).bind(consume).bind(expected).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(parent)=parent else { return Ok(false) };
             if status != "pending" { update_parent(tx,s,bank,parent.as_deref()).await?; }
@@ -507,7 +510,7 @@ impl PgStore {
         claim: &WorkerClaim,
     ) -> Result<bool> {
         let mut conn = self.acquire().await?;
-        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2 AND status='processing' AND worker_id=$3 AND claimed_at=$4)",s.qualify("async_operations")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2 AND status='processing' AND worker_id=$3 AND claimed_at=$4)",s.qualify("async_operations"))))
             .bind(bank).bind(claim.operation_id).bind(&claim.worker_id).bind(to_pg_time(claim.claimed_at)?).fetch_one(&mut *conn).await.map_err(db)
     }
 
@@ -606,11 +609,11 @@ impl PgStore {
     ) -> Result<bool> {
         self.with_bank_commit(s,bank,async |tx| {
             let table=s.qualify("async_operations");
-            let row=sqlx::query(&format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing') RETURNING operation_type,result_metadata->>'parent_operation_id' AS parent_id,result_metadata @> '{{\"is_parent\":true}}'::jsonb AS is_parent"))
+            let row=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing') RETURNING operation_type,result_metadata->>'parent_operation_id' AS parent_id,result_metadata @> '{{\"is_parent\":true}}'::jsonb AS is_parent")))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(row)=row else { return Ok(false) };
             if row.try_get::<String,_>("operation_type").map_err(db)? == "batch_retain" || row.try_get::<bool,_>("is_parent").map_err(db)? {
-                sqlx::query(&format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND status IN ('pending','processing')"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND status IN ('pending','processing')")))
                     .bind(bank).bind(id.to_string()).execute(&mut **tx).await.map_err(db)?;
             }
             update_parent(tx,s,bank,row.try_get::<Option<String>,_>("parent_id").map_err(db)?.as_deref()).await?;
@@ -632,20 +635,20 @@ impl PgStore {
             let table = s.qualify("async_operations");
             let reset = "SET status='pending',worker_id=NULL,claimed_at=NULL,next_retry_at=NULL,retry_count=0,error_message=NULL,completed_at=NULL,updated_at=clock_timestamp()";
             let retryable = "task_payload IS NOT NULL AND (status IN ('failed','cancelled') OR (status='pending' AND next_retry_at>now()))";
-            let row: Option<Option<String>> = sqlx::query_scalar(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND {retryable} RETURNING result_metadata->>'parent_operation_id'"))
+            let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND {retryable} RETURNING result_metadata->>'parent_operation_id'")))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             if let Some(parent) = row {
                 if let Some(parent) = parent.and_then(|parent| uuid::Uuid::parse_str(&parent).ok()) {
-                    sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL AND status IN ('failed','cancelled')"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL AND status IN ('failed','cancelled')")))
                         .bind(bank).bind(parent).execute(&mut **tx).await.map_err(db)?;
                 }
             } else {
-                let parent: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL)"))
+                let parent: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND task_payload IS NULL)")))
                     .bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
                 if !parent { return Ok(false); }
-                sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND {retryable}"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} {reset} WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) AND {retryable}")))
                     .bind(bank).bind(id.to_string()).execute(&mut **tx).await.map_err(db)?;
-                let revived = sqlx::query(&format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND EXISTS(SELECT 1 FROM {table} child WHERE child.bank_id=$1 AND child.result_metadata @> jsonb_build_object('parent_operation_id',$3::text) AND child.status<>'completed' AND child.task_payload IS NOT NULL)"))
+                let revived = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} {reset} WHERE bank_id=$1 AND operation_id=$2 AND EXISTS(SELECT 1 FROM {table} child WHERE child.bank_id=$1 AND child.result_metadata @> jsonb_build_object('parent_operation_id',$3::text) AND child.status<>'completed' AND child.task_payload IS NOT NULL)")))
                     .bind(bank).bind(id).bind(id.to_string()).execute(&mut **tx).await.map_err(db)?.rows_affected();
                 if revived == 0 { return Ok(false); }
             }
@@ -679,14 +682,14 @@ impl PgStore {
     ) -> Result<(DeleteOperationOutcome, Option<String>)> {
         self.with_bank_commit(s,bank,async |tx| {
             let table=s.qualify("async_operations");
-            let deleted:Option<RetiredOperationFiles>=sqlx::query_as(&format!("DELETE FROM {table} o WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.status IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM {table} p WHERE p.bank_id=o.bank_id AND p.operation_id::text=o.result_metadata->>'parent_operation_id' AND p.status IN ('pending','processing')) RETURNING {RETIRED_OPERATION_FILES}"))
+            let deleted:Option<RetiredOperationFiles>=sqlx::query_as(sqlx::AssertSqlSafe(format!("DELETE FROM {table} o WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.status IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM {table} p WHERE p.bank_id=o.bank_id AND p.operation_id::text=o.result_metadata->>'parent_operation_id' AND p.status IN ('pending','processing')) RETURNING {RETIRED_OPERATION_FILES}")))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             if let Some(row)=deleted {
                 remove_native_operation_files_in(tx,s,std::slice::from_ref(&row)).await?;
                 let key=if self.native_file_storage { None } else { row.export_key };
                 return Ok((DeleteOperationOutcome::Deleted,key));
             }
-            let exists:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2)" )).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+            let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_id=$2)" ))).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
             Ok((if exists { DeleteOperationOutcome::Protected } else { DeleteOperationOutcome::Missing },None))
         }).await
     }
@@ -735,7 +738,7 @@ impl PgStore {
         projection: &str,
     ) -> Result<Vec<PgRow>> {
         let mut conn = self.acquire().await?;
-        let rows=sqlx::query(&format!("SELECT {projection} FROM {} WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) ORDER BY created_at,operation_id LIMIT $3 OFFSET $4",s.qualify("async_operations")))
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {projection} FROM {} WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text) ORDER BY created_at,operation_id LIMIT $3 OFFSET $4",s.qualify("async_operations"))))
             .bind(bank).bind(id.to_string()).bind(page.limit+1).bind(page.offset).fetch_all(&mut *conn).await.map_err(db)?;
         Ok(rows)
     }
@@ -822,7 +825,10 @@ impl PgStore {
             WHERE c.bank_id=$1 AND c.result_metadata @> jsonb_build_object('parent_operation_id',$2::uuid::text)
             ORDER BY root DESC,created_at,operation_id");
         let mut conn = self.acquire().await?;
-        let mut rows = sqlx::query(&sql).bind(bank).bind(id).fetch(&mut *conn);
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(bank)
+            .bind(id)
+            .fetch(&mut *conn);
         let Some(row) = rows.try_next().await.map_err(db)? else {
             return Ok(None);
         };
@@ -854,10 +860,10 @@ impl PgStore {
         bank: &str,
         id: OperationId,
     ) -> Result<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND operation_id=$2)",
             s.qualify("async_operations")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_one(&mut *self.acquire().await?)
@@ -881,7 +887,7 @@ impl PgStore {
             {CHILD_ITEMS_COUNT} AS items_count
             FROM {} c WHERE bank_id=$1 AND result_metadata @> jsonb_build_object('parent_operation_id',$2::text)
             ORDER BY created_at,operation_id", s.qualify("async_operations"));
-        let mut rows = sqlx::query(&sql)
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(bank)
             .bind(id.to_string())
             .fetch(&mut *conn);
@@ -900,10 +906,10 @@ impl PgStore {
         projection: &str,
     ) -> Result<Option<PgRow>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {projection} FROM {} WHERE bank_id=$1 AND operation_id=$2",
             s.qualify("async_operations")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -982,13 +988,13 @@ impl PgStore {
         let table = s.qualify("async_operations");
         let predicate = "bank_id=$1 AND ($2::text IS NULL OR status=$2) AND ($3::text IS NULL OR operation_type=$3) AND (NOT $4 OR (operation_type<>'batch_retain' AND NOT result_metadata @> '{\"is_parent\":true}'::jsonb))";
         let fields = http_list_fields();
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT c.total,p.*,p.operation_id IS NOT NULL AS present FROM
             (SELECT count(*) AS total FROM {table} WHERE {predicate}) c
             LEFT JOIN (SELECT {fields} FROM {table} WHERE {predicate}
                 ORDER BY created_at DESC,operation_id DESC LIMIT $5 OFFSET $6) p ON true
             ORDER BY p.created_at DESC,p.operation_id DESC"
-        ))
+        )))
         .bind(bank)
         .bind(status)
         .bind(kind)
@@ -1038,10 +1044,10 @@ impl PgStore {
     /// Propagates PostgreSQL errors.
     pub async fn recover_own_tasks(&self, s: &Schema<'_>, worker: &str) -> Result<u64> {
         let mut conn = self.acquire().await?;
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET status='pending',worker_id=NULL,claimed_at=NULL,updated_at=clock_timestamp()
              WHERE worker_id=$1 AND status='processing'", s.qualify("async_operations"),
-        )).bind(worker).execute(&mut *conn).await.map_err(db)?.rows_affected())
+        ))).bind(worker).execute(&mut *conn).await.map_err(db)?.rows_affected())
     }
 }
 
@@ -1055,7 +1061,7 @@ pub(crate) async fn update_parent(
         return Ok(());
     };
     let table = s.qualify("async_operations");
-    let parent_kind:Option<String>=sqlx::query_scalar(&format!("SELECT operation_type FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND status IN ('pending','processing') FOR UPDATE"))
+    let parent_kind:Option<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT operation_type FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND status IN ('pending','processing') FOR UPDATE")))
         .bind(bank).bind(parent).fetch_optional(&mut *conn).await.map_err(db)?;
     let Some(parent_kind) = parent_kind else {
         return Ok(());
@@ -1064,7 +1070,7 @@ pub(crate) async fn update_parent(
     let parent_key = Json(serde_json::json!({"parent_operation_id":parent}));
     // An active child short-circuits the materialized aggregate. The final
     // update only reads sibling rows once and transfers three error messages.
-    let (total, failures, cancelled, messages, units, extraction_errors): (i64, i64, i64, Vec<String>, i64, i64) = sqlx::query_as(&format!(
+    let (total, failures, cancelled, messages, units, extraction_errors): (i64, i64, i64, Vec<String>, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH active AS MATERIALIZED (
             SELECT EXISTS(SELECT 1 FROM {table} WHERE {child_filter} AND status IN ('pending','processing')) AS found
          ), children AS MATERIALIZED (
@@ -1077,7 +1083,7 @@ pub(crate) async fn update_parent(
             coalesce(sum(CASE WHEN jsonb_typeof(result_metadata->'unit_ids_count')='number' THEN (result_metadata->>'unit_ids_count')::bigint ELSE 0 END),0)::bigint,
             coalesce(sum(CASE WHEN jsonb_typeof(result_metadata->'extraction_errors_count')='number' THEN (result_metadata->>'extraction_errors_count')::bigint ELSE 0 END),0)::bigint
          FROM children"
-    )).bind(bank).bind(parent_key).fetch_one(&mut *conn).await.map_err(db)?;
+    ))).bind(bank).bind(parent_key).fetch_one(&mut *conn).await.map_err(db)?;
     if total == 0 {
         return Ok(());
     }
@@ -1104,7 +1110,7 @@ pub(crate) async fn update_parent(
     } else {
         serde_json::json!({})
     };
-    sqlx::query(&format!("UPDATE {table} SET status=$3,error_message=$4,result_metadata=result_metadata || $5::jsonb,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status=$3,error_message=$4,result_metadata=result_metadata || $5::jsonb,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing')")))
         .bind(bank).bind(parent).bind(status).bind(error).bind(Json(metadata)).execute(conn).await.map_err(db)?;
     Ok(())
 }
@@ -1157,7 +1163,7 @@ async fn insert_operations(
          FROM unnest($2::uuid[],$3::text[],$4::jsonb[],$5::text[]) WITH ORDINALITY AS input(id,kind,payload,key,position)
          CROSS JOIN base {projection}"
     );
-    let query = sqlx::query(&sql)
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
         .bind(bank)
         .bind(ids)
         .bind(types)
@@ -1272,13 +1278,13 @@ mod http_pass_benchmark {
             .unwrap();
         let table = schema.qualify("async_operations");
         let parent = uuid::Uuid::new_v4();
-        sqlx::query(&format!("INSERT INTO {table}(bank_id,operation_type,status,created_at,task_payload,result_metadata)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,status,created_at,task_payload,result_metadata)
             SELECT 'bank','retain',CASE WHEN i%3=0 THEN 'pending' ELSE 'completed' END,
               now()+i*interval '1 second',jsonb_build_object('contents',jsonb_build_array(repeat(md5(i::text),64))),
               jsonb_build_object('parent_operation_id',CASE WHEN i<=2500 THEN $1::text ELSE 'other' END,'sub_batch_index',i,'details',repeat(md5(i::text),64))
-            FROM generate_series(1,20000)i"))
+            FROM generate_series(1,20000)i")))
             .bind(parent.to_string()).execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("ANALYZE {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -1297,14 +1303,14 @@ mod http_pass_benchmark {
             )
             .await
             .unwrap();
-        sqlx::query(&format!("UPDATE {table} SET claimed_at=created_at WHERE result_metadata @> jsonb_build_object('parent_operation_id',$1::text) AND status='completed'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET claimed_at=created_at WHERE result_metadata @> jsonb_build_object('parent_operation_id',$1::text) AND status='completed'")))
             .bind(parent.to_string()).execute(store.pool()).await.unwrap();
         bench_parent_detail(&store, &schema, parent).await;
         bench_hooks(&store, &schema).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1325,13 +1331,13 @@ mod http_pass_benchmark {
                         .execute(&mut *tx)
                         .await
                         .unwrap();
-                    let count = sqlx::query_scalar(&format!(
+                    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                         "SELECT count(*) FROM {table} WHERE bank_id='bank' AND status='completed'"
-                    ))
+                    )))
                     .fetch_one(&mut *tx)
                     .await
                     .unwrap();
-                    let rows=sqlx::query(&format!("SELECT {fields} FROM {table} WHERE bank_id='bank' AND status='completed' ORDER BY created_at DESC,operation_id DESC LIMIT 100 OFFSET 0")).fetch_all(&mut *tx).await.unwrap();
+                    let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {fields} FROM {table} WHERE bank_id='bank' AND status='completed' ORDER BY created_at DESC,operation_id DESC LIMIT 100 OFFSET 0"))).fetch_all(&mut *tx).await.unwrap();
                     tx.commit().await.unwrap();
                     (
                         count,
@@ -1500,7 +1506,7 @@ mod http_pass_benchmark {
 
     async fn bench_hooks(store: &PgStore, schema: &Schema<'_>) {
         let hooks = schema.qualify("webhooks");
-        sqlx::query(&format!("INSERT INTO {hooks}(bank_id,url,created_at) SELECT 'bank','https://example.com',now()+i*interval '1 second' FROM generate_series(1,4000)i"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {hooks}(bank_id,url,created_at) SELECT 'bank','https://example.com',now()+i*interval '1 second' FROM generate_series(1,4000)i")))
             .execute(store.pool()).await.unwrap();
         let mut baseline = Vec::new();
         let mut candidate = Vec::new();
@@ -1511,15 +1517,15 @@ mod http_pass_benchmark {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            let count: i64 = sqlx::query_scalar(&format!(
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {hooks} WHERE bank_id='bank'"
-            ))
+            )))
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-            let old_rows = sqlx::query(&format!(
+            let old_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {hooks} WHERE bank_id='bank' ORDER BY created_at,id LIMIT 100"
-            ))
+            )))
             .fetch_all(&mut *tx)
             .await
             .unwrap();

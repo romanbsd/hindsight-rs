@@ -87,10 +87,10 @@ async fn lexical_stub_retain_and_recall_ranks_english_and_cjk() {
             .unwrap();
         assert_eq!(recall.results[0].text, expected);
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(&name)
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();

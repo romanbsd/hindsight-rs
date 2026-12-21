@@ -579,10 +579,11 @@ impl PgStore {
         arguments
             .add(entity_ids)
             .map_err(|error| db(sqlx::Error::Encode(error)))?;
-        let problem: Option<String> = sqlx::query_scalar_with(&insert_facts_sql(s), arguments)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db)?;
+        let problem: Option<String> =
+            sqlx::query_scalar_with(sqlx::AssertSqlSafe(insert_facts_sql(s)), arguments)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db)?;
         if let Some(problem) = problem {
             return Err(Error::BadRequest(problem));
         }
@@ -612,7 +613,7 @@ impl PgStore {
         let entities = s.qualify("entities");
         let table = s.qualify("memory_links");
         let columns = LinkColumns::new(links);
-        let valid: bool = sqlx::query_scalar(&format!(
+        let valid: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "WITH candidates AS (
                SELECT l.*, b.bank_id, e.id AS matched_entity
                FROM {LINK_ROWS}
@@ -629,7 +630,7 @@ impl PgStore {
                ON CONFLICT DO NOTHING
              )
              SELECT valid FROM validation",
-        ))
+        )))
         .bind(columns.from_ids)
         .bind(columns.to_ids)
         .bind(columns.kinds)
@@ -723,7 +724,7 @@ impl PgStore {
             archive_units(tx, s, bank, &ids, edit.reason.as_deref()).await?;
             let table = s.qualify("memory_units");
             let sv = search_vector("$8", "fact_type", "$3", "$4", "$5");
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {table} SET text=$3, context=$4, text_signals=$5, embedding=$6, tags=$7,
                  search_vector={sv}, edited_at=clock_timestamp(), updated_at=clock_timestamp(),
                  consolidated_at=CASE WHEN $9 THEN NULL ELSE consolidated_at END,
@@ -731,7 +732,7 @@ impl PgStore {
                  consolidation_outage_failures=CASE WHEN $9 THEN NULL ELSE consolidation_outage_failures END,
                  consolidation_outage_at=CASE WHEN $9 THEN NULL ELSE consolidation_outage_at END
                  WHERE bank_id=$1 AND id=$2 RETURNING *, search_vector::text AS search_vector_text",
-            ))
+            )))
             .bind(bank)
             .bind(id)
             .bind(&edit.text)
@@ -772,16 +773,16 @@ impl PgStore {
                 // D-066: a fact deletion invalidates concurrent document retain plans.
                 Self::queue_graph_victims_in(tx, s, bank, ids).await?;
                 crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
                     s.qualify("observation_history")
-                ))
+                )))
                 .bind(bank)
                 .bind(ids)
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?;
-                let deleted = sqlx::query_scalar(&format!(
+                let deleted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "WITH deleted AS (
                    DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2) RETURNING id,document_id
                  ), moved AS (
@@ -791,7 +792,7 @@ impl PgStore {
                  SELECT id FROM deleted",
                     s.qualify("memory_units"),
                     s.qualify("documents")
-                ))
+                )))
                 .bind(bank)
                 .bind(ids)
                 .fetch_all(&mut **tx)
@@ -834,12 +835,12 @@ impl PgStore {
         let units = s.qualify("memory_units");
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::vectors::set_ann_tuning(&mut tx, k, self.ann_scan_tuples).await?;
-        let neighbors = sqlx::query_as(&format!(
+        let neighbors = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id, (1 - (embedding OPERATOR(public.<=>) $1))::real FROM {units}
              WHERE bank_id=$2 AND fact_type=$3 AND embedding IS NOT NULL AND NOT(id=ANY($4))
              AND (embedding OPERATOR(public.<=>) $1) <= 1 - $5::float8
              ORDER BY embedding OPERATOR(public.<=>) $1 LIMIT $6",
-        ))
+        )))
         .persistent(false)
         .bind(Vector::from(embedding.to_vec()))
         .bind(bank)
@@ -872,11 +873,11 @@ impl PgStore {
         }
         let units = s.qualify("memory_units");
         let mut conn = self.acquire().await?;
-        let rows: Vec<(Uuid, time::OffsetDateTime)> = sqlx::query_as(&format!(
+        let rows: Vec<(Uuid, time::OffsetDateTime)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id, event_date FROM {units} WHERE bank_id=$1
              AND event_date BETWEEN $2 - make_interval(hours => $3) AND $2 + make_interval(hours => $3)
              ORDER BY abs(extract(epoch FROM event_date - $2)), id LIMIT $4",
-        )).bind(bank).bind(to_pg_time(at)?).bind(window_hours).bind(k)
+        ))).bind(bank).bind(to_pg_time(at)?).bind(window_hours).bind(k)
             .fetch_all(&mut *conn).await.map_err(db)?;
         rows.into_iter()
             .map(|(id, at)| Ok((id, crate::from_pg_time(at)?)))
@@ -949,11 +950,11 @@ pub(crate) async fn get_units_in(
     ids: &[MemoryId],
 ) -> Result<Vec<MemoryUnit>> {
     let units = s.qualify("memory_units");
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT m.*, m.search_vector::text AS search_vector_text FROM {units} m
          JOIN unnest($2::uuid[]) WITH ORDINALITY requested(id, position) ON requested.id = m.id
          WHERE m.bank_id = $1 ORDER BY requested.position",
-    ))
+    )))
     .bind(bank)
     .bind(ids)
     .fetch_all(conn)
@@ -1005,7 +1006,7 @@ pub(crate) async fn archive_units(
     let snapshot = format!("m.{}", fields.join(", m."));
     let refresh = format!("EXCLUDED.{}", fields.join(", EXCLUDED."));
     let causal = "('causes','caused_by','enables','prevents')";
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {archive} (id, {columns}, invalidation_reason, entity_ids, causal_links)
          SELECT m.id, {snapshot}, $3, ARRAY(SELECT entity_id FROM {entity} WHERE unit_id=m.id),
          coalesce((SELECT jsonb_agg(to_jsonb(edge)) FROM (
@@ -1021,7 +1022,7 @@ pub(crate) async fn archive_units(
          FROM {units} m WHERE m.bank_id = $1 AND m.id = ANY($2)
          ON CONFLICT (id) DO UPDATE SET ({columns}, invalidation_reason, entity_ids, causal_links, invalidated_at) =
            ({refresh}, EXCLUDED.invalidation_reason, EXCLUDED.entity_ids, EXCLUDED.causal_links, clock_timestamp())",
-    )).bind(bank).bind(ids).bind(reason).execute(conn).await.map_err(db)?;
+    ))).bind(bank).bind(ids).bind(reason).execute(conn).await.map_err(db)?;
     Ok(())
 }
 
@@ -1112,7 +1113,7 @@ mod tests {
                             store.insert_prepared_fact_batch(tx,&schema,"bank",&batch,&entities).await?;
                         }
                         elapsed = Some(inside.elapsed());
-                        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id='bank' AND id=ANY($1) AND text=$2 AND embedding::text=$3",schema.qualify("memory_units")))
+                        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {} WHERE bank_id='bank' AND id=ANY($1) AND text=$2 AND embedding::text=$3",schema.qualify("memory_units"))))
                             .bind(batch.ids()).bind(&unit.text).bind(format!("[{}]", vec!["0.25";384].join(","))).fetch_one(&mut **tx).await.unwrap();
                         assert_eq!(rows, i64::try_from(count).unwrap());
                         Err(Error::Cancelled)
@@ -1130,10 +1131,10 @@ mod tests {
                 locked[0][3], locked[1][3], total[0][3], total[1][3]
             );
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

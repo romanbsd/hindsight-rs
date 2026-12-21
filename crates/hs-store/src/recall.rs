@@ -549,7 +549,7 @@ impl PgStore {
 
     async fn execute_graph_entity(
         &self,
-        mut sql: QueryBuilder<'_, Postgres>,
+        mut sql: QueryBuilder<Postgres>,
         timeout: Duration,
     ) -> Result<Vec<RecallCandidate>> {
         let mut conn = self.acquire_recall().await?;
@@ -590,7 +590,7 @@ impl PgStore {
 
     async fn execute_graph_edges(
         &self,
-        mut sql: QueryBuilder<'_, Postgres>,
+        mut sql: QueryBuilder<Postgres>,
     ) -> Result<Vec<RecallCandidate>> {
         let mut conn = self.acquire_recall().await?;
         let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
@@ -604,11 +604,11 @@ impl PgStore {
     /// Propagates database errors or rejects oversized vocabularies.
     pub async fn recall_tag_vocabulary(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
         let mut conn = self.acquire().await?;
-        let tags: Vec<String> = sqlx::query_scalar(&format!(
+        let tags: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT tag FROM {} m CROSS JOIN LATERAL unnest(m.tags) t(tag)
             WHERE m.bank_id=$1 AND tag<>'' GROUP BY tag ORDER BY count(*) DESC,tag LIMIT 5001",
             s.qualify("memory_units")
-        ))
+        )))
         .bind(bank)
         .fetch_all(&mut *conn)
         .await
@@ -637,7 +637,10 @@ impl PgStore {
         }
         let sql = recall_rank_sql(s, chunk_hints);
         let mut conn = self.acquire().await?;
-        let mut rows = sqlx::query(&sql).bind(bank).bind(ids).fetch(&mut *conn);
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(bank)
+            .bind(ids)
+            .fetch(&mut *conn);
         let mut units = Vec::with_capacity(ids.len());
         while let Some(row) = rows.try_next().await.map_err(db)? {
             units.push(decode_rank_unit(&row)?);
@@ -658,10 +661,10 @@ impl PgStore {
             return Ok(HashMap::new());
         }
         let mut conn = self.acquire().await?;
-        let rows: Vec<(MemoryId, Vector)> = sqlx::query_as(&format!(
+        let rows: Vec<(MemoryId, Vector)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id,embedding FROM {} WHERE bank_id=$1 AND id=ANY($2) AND embedding IS NOT NULL",
             s.qualify("memory_units")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -724,7 +727,7 @@ fn graph_entity_seed_rows<'a>(
     s: &Schema<'_>,
     bank: &'a str,
     query: &LinkExpansion<'a>,
-) -> QueryBuilder<'a, Postgres> {
+) -> QueryBuilder<Postgres> {
     let units = s.qualify("memory_units");
     let mut sql = QueryBuilder::new(format!(
         "WITH seed_rows AS (SELECT id,source_memory_ids FROM {units} WHERE bank_id="
@@ -736,11 +739,7 @@ fn graph_entity_seed_rows<'a>(
     sql
 }
 
-fn push_connected_sources(
-    sql: &mut QueryBuilder<'_, Postgres>,
-    s: &Schema<'_>,
-    per_entity_limit: i64,
-) {
+fn push_connected_sources(sql: &mut QueryBuilder<Postgres>, s: &Schema<'_>, per_entity_limit: i64) {
     let entity = s.qualify("unit_entities");
     // Cap source postings using the entity/unit index before GIN probes.
     sql.push(
@@ -763,7 +762,7 @@ fn graph_edge_candidates<'a>(
     s: &Schema<'_>,
     bank: &'a str,
     query: &LinkExpansion<'a>,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let units = s.qualify("memory_units");
     let links = s.qualify("memory_links");
     let mut sql = QueryBuilder::new(format!(
@@ -813,7 +812,7 @@ fn combined_recall_sql<'a>(
     query: &CombinedRecall<'a>,
     terms: &[String],
     limits: [i64; 2],
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let table = s.qualify("memory_units");
     // Inline the single-row input into each arm so PostgreSQL can plan the
     // ordered scan with the bank literal and matching partial index predicate.
@@ -904,7 +903,7 @@ fn combined_recall_sql<'a>(
     Ok(sql)
 }
 
-fn push_filters<'a>(sql: &mut QueryBuilder<'a, Postgres>, filter: &'a RecallFilter) -> Result<()> {
+fn push_filters(sql: &mut QueryBuilder<Postgres>, filter: &RecallFilter) -> Result<()> {
     filter.tags.push_sql(sql, "m.tags")?;
     if let Some(after) = filter.updated_after {
         sql.push(" AND m.updated_at > ")
@@ -917,7 +916,7 @@ fn push_filters<'a>(sql: &mut QueryBuilder<'a, Postgres>, filter: &'a RecallFilt
     Ok(())
 }
 
-fn push_type(sql: &mut QueryBuilder<'_, Postgres>, fact: FactType) {
+fn push_type(sql: &mut QueryBuilder<Postgres>, fact: FactType) {
     // Literal predicates imply the matching partial HNSW index predicate.
     sql.push(match fact {
         FactType::World => " AND m.fact_type = 'world'",
@@ -1066,20 +1065,20 @@ mod tests {
             .clamp(1000, 100_000);
         let units = schema.qualify("memory_units");
         let links = schema.qualify("memory_links");
-        let seeds: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(id,bank_id,text,fact_type)
-            SELECT md5('seed'||n)::uuid,'bank','seed '||n,'world' FROM generate_series(1,2) n RETURNING id"))
+        let seeds: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,text,fact_type)
+            SELECT md5('seed'||n)::uuid,'bank','seed '||n,'world' FROM generate_series(1,2) n RETURNING id")))
             .fetch_all(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {units}(id,bank_id,text,fact_type,tags)
-            SELECT md5('edge'||n)::uuid,'bank','edge '||n,'world',CASE WHEN mod(n,3)=0 THEN ARRAY['hidden'] ELSE ARRAY['visible'] END FROM generate_series(1,$1) n"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,text,fact_type,tags)
+            SELECT md5('edge'||n)::uuid,'bank','edge '||n,'world',CASE WHEN mod(n,3)=0 THEN ARRAY['hidden'] ELSE ARRAY['visible'] END FROM generate_series(1,$1) n")))
             .bind(count).execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type,weight)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type,weight)
             SELECT 'bank',md5('seed1')::uuid,md5('edge'||n)::uuid,'semantic',mod(n,101)/100.0 FROM generate_series(1,$1) n
             UNION ALL SELECT 'bank',md5('edge'||n)::uuid,md5('seed2')::uuid,'semantic',mod(n,51)/50.0 FROM generate_series(1,$1) n
             UNION ALL SELECT 'bank',md5('seed1')::uuid,md5('edge'||n)::uuid,'causes',mod(n,31)/30.0 FROM generate_series(1,$1) n
-            UNION ALL SELECT 'bank',md5('seed2')::uuid,md5('edge'||n)::uuid,'enables',mod(n,11)/10.0 FROM generate_series(1,$1) n"))
+            UNION ALL SELECT 'bank',md5('seed2')::uuid,md5('edge'||n)::uuid,'enables',mod(n,11)/10.0 FROM generate_series(1,$1) n")))
             .bind(count).execute(store.pool()).await.unwrap();
         for table in [&units, &links] {
-            sqlx::query(&format!("ANALYZE {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -1138,10 +1137,10 @@ mod tests {
                 );
             }
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1169,10 +1168,10 @@ mod tests {
             .unwrap_or(1000)
             .clamp(1000, 100_000);
         seed_observation_hubs(&store, &schema, count).await;
-        let seeds: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let seeds: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {} WHERE fact_type='observation' ORDER BY text LIMIT 20",
             schema.qualify("memory_units")
-        ))
+        )))
         .fetch_all(store.pool())
         .await
         .unwrap();
@@ -1224,10 +1223,10 @@ mod tests {
             );
         }
         compare_observation_visibility(&store, &schema, &seeds, count).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1237,7 +1236,7 @@ mod tests {
         s: &Schema<'_>,
         bank: &'a str,
         query: &LinkExpansion<'a>,
-    ) -> Result<QueryBuilder<'a, Postgres>> {
+    ) -> Result<QueryBuilder<Postgres>> {
         let units = s.qualify("memory_units");
         let mut sql = graph_entity_seed_rows(s, bank, query);
         push_connected_sources(&mut sql, s, query.per_entity_limit);
@@ -1259,9 +1258,9 @@ mod tests {
         count: i32,
     ) {
         let units = schema.qualify("memory_units");
-        sqlx::query(&format!("UPDATE {units} SET tags=CASE WHEN mod(substring(text from 13)::int, 3)=1 THEN ARRAY['visible'] ELSE ARRAY['hidden'] END WHERE fact_type='observation'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {units} SET tags=CASE WHEN mod(substring(text from 13)::int, 3)=1 THEN ARRAY['visible'] ELSE ARRAY['hidden'] END WHERE fact_type='observation'")))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("ANALYZE {units}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {units}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -1336,7 +1335,7 @@ mod tests {
         bank: &'a str,
         query: &LinkExpansion<'a>,
         window: bool,
-    ) -> Result<QueryBuilder<'a, Postgres>> {
+    ) -> Result<QueryBuilder<Postgres>> {
         let units = s.qualify("memory_units");
         let entity = s.qualify("unit_entities");
         let mut sql = QueryBuilder::new(format!(
@@ -1375,45 +1374,45 @@ mod tests {
         let entities = s.qualify("entities");
         let units = s.qualify("memory_units");
         let postings = s.qualify("unit_entities");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {entities} (id,bank_id,canonical_name)
             SELECT md5('entity'||n)::uuid,'bank','hub '||n FROM generate_series(1,3) n"
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {units} (id,bank_id,text,fact_type)
             SELECT md5('source'||n)::uuid,'bank','source '||n,'world' FROM generate_series(1,$1) n"
-        ))
+        )))
         .bind(count)
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {postings} (unit_id,entity_id)
             SELECT md5('source'||n)::uuid,md5('entity'||e)::uuid
             FROM generate_series(1,$1) n CROSS JOIN generate_series(1,3) e WHERE mod(n,e)=0"
-        ))
+        )))
         .bind(count)
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {units} (id,bank_id,text,fact_type,source_memory_ids)
             SELECT md5('obs'||n)::uuid,'bank','observation '||n,'observation',
                 ARRAY(SELECT md5('source'||i)::uuid FROM generate_series(n,n+4) i) || md5('source'||n)::uuid
             FROM generate_series(1,$1-4,5) n"
-        ))
+        )))
         .bind(count)
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!("ANALYZE {units}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {units}")))
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query(&format!("ANALYZE {postings}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {postings}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -1469,8 +1468,9 @@ mod tests {
         )
         .unwrap();
         let mut statement = builder.build();
-        let explain = format!("EXPLAIN {}", statement.sql());
         let args = statement.take_arguments().unwrap().unwrap();
+        let explain_sql = statement.sql();
+        let explain = format!("EXPLAIN {}", explain_sql.as_str());
         let mut tx = store.pool().begin().await.unwrap();
         // Tiny fixtures otherwise favor a sequential scan. This proves the actual
         // UNION ALL statement is eligible for the bank's partial HNSW index.
@@ -1478,7 +1478,7 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
-        let plan: Vec<String> = sqlx::query_scalar_with(&explain, args)
+        let plan: Vec<String> = sqlx::query_scalar_with(sqlx::AssertSqlSafe(explain), args)
             .persistent(false)
             .fetch_all(&mut *tx)
             .await
@@ -1489,10 +1489,10 @@ mod tests {
                 .any(|line| line.contains("Index Scan using idx_mu_emb_")),
             "{plan:#?}"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

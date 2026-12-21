@@ -366,7 +366,7 @@ mod pass_benchmark {
                 let schema = Schema::new(&name).unwrap();
                 let result = store
                     .with_bank_commit(&schema, "bank", async |tx| {
-                        sqlx::query_scalar::<_, i32>(&sql)
+                        sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(sql.clone()))
                             .fetch_one(&mut **tx)
                             .await
                             .map_err(|error| Error::Other(error.into()))
@@ -377,6 +377,13 @@ mod pass_benchmark {
             })
             .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    async fn execute_sql(store: &PgStore, sql: String) {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(store.pool())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -390,19 +397,14 @@ mod pass_benchmark {
         let store = Arc::new(PgStore::connect(&config).await.unwrap());
         let name = format!("hs_send_{}", uuid::Uuid::new_v4().simple());
         let schema = Schema::new(&name).unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {}", hs_store::quote_ident(&name)))
-            .execute(store.pool())
-            .await
-            .unwrap();
+        execute_sql(
+            &store,
+            format!("CREATE SCHEMA {}", hs_store::quote_ident(&name)),
+        )
+        .await;
         let table = schema.qualify("counter");
-        sqlx::query(&format!("CREATE TABLE {table}(n int NOT NULL);"))
-            .execute(store.pool())
-            .await
-            .unwrap();
-        sqlx::query(&format!("INSERT INTO {table} VALUES (0)"))
-            .execute(store.pool())
-            .await
-            .unwrap();
+        execute_sql(&store, format!("CREATE TABLE {table}(n int NOT NULL);")).await;
+        execute_sql(&store, format!("INSERT INTO {table} VALUES (0)")).await;
         let sql = format!("UPDATE {table} SET n=n+1 RETURNING n");
         let executor = LocalExecutor::new().unwrap();
         let mut old = Vec::new();
@@ -417,10 +419,11 @@ mod pass_benchmark {
                         let result = owned_commit(&store, &schema, "bank", |mut tx| {
                             let sql = &sql;
                             async move {
-                                let n = sqlx::query_scalar::<_, i32>(sql)
-                                    .fetch_one(&mut *tx)
-                                    .await
-                                    .map_err(|error| Error::Other(error.into()))?;
+                                let n =
+                                    sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(sql.clone()))
+                                        .fetch_one(&mut *tx)
+                                        .await
+                                        .map_err(|error| Error::Other(error.into()))?;
                                 Ok((tx, n))
                             }
                         })
@@ -439,7 +442,7 @@ mod pass_benchmark {
         old.sort();
         new.sort();
         assert_eq!(
-            sqlx::query_scalar::<_, i32>(&format!("SELECT n FROM {table}"))
+            sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!("SELECT n FROM {table}")))
                 .fetch_one(store.pool())
                 .await
                 .unwrap(),
@@ -453,27 +456,28 @@ mod pass_benchmark {
         let failed = owned_commit::<(), _, _>(&store, &schema, "bank", |mut tx| {
             let sql = &sql;
             async move {
-                sqlx::query(sql).execute(&mut *tx).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
                 Err(Error::Cancelled)
             }
         })
         .await;
         assert!(matches!(failed, Err(Error::Cancelled)));
         assert_eq!(
-            sqlx::query_scalar::<_, i32>(&format!("SELECT n FROM {table}"))
+            sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!("SELECT n FROM {table}")))
                 .fetch_one(store.pool())
                 .await
                 .unwrap(),
             1600
         );
         executor.stop().await.unwrap();
-        sqlx::query(&format!(
-            "DROP SCHEMA {} CASCADE",
-            hs_store::quote_ident(&name)
-        ))
-        .execute(store.pool())
-        .await
-        .unwrap();
+        execute_sql(
+            &store,
+            format!("DROP SCHEMA {} CASCADE", hs_store::quote_ident(&name)),
+        )
+        .await;
     }
 }
 

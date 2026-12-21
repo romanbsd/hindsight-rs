@@ -333,9 +333,9 @@ async fn compare_writes(store: &PgStore, s: &Schema<'_>, obs_ids: &[MemoryId], s
                 };
                 let elapsed = start.elapsed();
                 let ids: Vec<_> = update_ids.iter().chain(&inserted).copied().collect();
-                let data:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('text',text,'tags',tags,'sources',source_memory_ids,'proof',proof_count,'event',event_date,'search',search_vector::text,'embedding',embedding::text) FROM {table} WHERE id=ANY($1) ORDER BY text"))
+                let data:Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('text',text,'tags',tags,'sources',source_memory_ids,'proof',proof_count,'event',event_date,'search',search_vector::text,'embedding',embedding::text) FROM {table} WHERE id=ANY($1) ORDER BY text")))
                     .bind(&ids).fetch_all(&mut *tx).await.unwrap();
-                let prior:Vec<Value>=sqlx::query_scalar(&format!("SELECT content FROM {history} WHERE observation_id=ANY($1) ORDER BY observation_id,changed_at,id"))
+                let prior:Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT content FROM {history} WHERE observation_id=ANY($1) ORDER BY observation_id,changed_at,id")))
                     .bind(update_ids).fetch_all(&mut *tx).await.unwrap();
                 assert_eq!(data.len(), count * 2);
                 assert_eq!(prior.len(), count);
@@ -375,7 +375,7 @@ async fn compare_scope_and_backlog(store: &PgStore, s: &Schema<'_>) {
             for indexed in [trial % 2 == 0, trial % 2 != 0] {
                 let start = Instant::now();
                 let predicate = if indexed { new } else { old };
-                let ids:Vec<MemoryId>=sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE bank_id='bank' AND fact_type='observation' AND ({predicate}) ORDER BY id"))
+                let ids:Vec<MemoryId>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT id FROM {table} WHERE bank_id='bank' AND fact_type='observation' AND ({predicate}) ORDER BY id")))
                     .persistent(false).bind(&scope).fetch_all(store.pool()).await.unwrap();
                 assert_eq!(&ids, expected.get_or_insert_with(|| ids.clone()));
                 if trial > 0 {
@@ -394,9 +394,9 @@ async fn compare_scope_and_backlog(store: &PgStore, s: &Schema<'_>) {
         );
     }
     // A failure-heavy backlog: the baseline index still contains failed rows.
-    sqlx::query(&format!("UPDATE {table} SET consolidation_failed_at=clock_timestamp() WHERE id IN (SELECT id FROM {table} WHERE fact_type='world' ORDER BY created_at,id LIMIT 2250)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET consolidation_failed_at=clock_timestamp() WHERE id IN (SELECT id FROM {table} WHERE fact_type='world' ORDER BY created_at,id LIMIT 2250)")))
         .execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("ANALYZE {table}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
         .execute(store.pool())
         .await
         .unwrap();
@@ -405,9 +405,9 @@ async fn compare_scope_and_backlog(store: &PgStore, s: &Schema<'_>) {
     let mut expected = None;
     for candidate in [false, true] {
         if candidate {
-            sqlx::query(&format!("CREATE INDEX consolidation_pending_candidate ON {table}(bank_id,created_at,id) WHERE consolidated_at IS NULL AND consolidation_failed_at IS NULL AND fact_type IN ('world','experience')"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE INDEX consolidation_pending_candidate ON {table}(bank_id,created_at,id) WHERE consolidated_at IS NULL AND consolidation_failed_at IS NULL AND fact_type IN ('world','experience')")))
                 .execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("ANALYZE {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -455,10 +455,13 @@ async fn benchmark_consolidation_storage() {
         .unwrap();
     let distinct: HashSet<_> = source_ids.iter().collect();
     assert_eq!(distinct.len(), facts.len());
-    sqlx::query(&format!("ANALYZE {}", s.qualify("memory_units")))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ANALYZE {}",
+        s.qualify("memory_units")
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     compare_repeated_probes(&store, &s, &rows, &source_ids).await;
     compare_durable_refresh_tags(&store, &s).await;
     compare_encoded_writes(&store, &s, &obs_ids, source_ids[0]).await;
@@ -474,10 +477,10 @@ async fn benchmark_consolidation_storage() {
     compare_twins(&store, &s, &rows, &obs_ids).await;
     compare_writes(&store, &s, &obs_ids, source_ids[0]).await;
     compare_scope_and_backlog(&store, &s).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -570,10 +573,10 @@ async fn compare_refresh_tag_case(
                     .unwrap();
             }
             let elapsed = start.elapsed();
-            let state: Value = sqlx::query_scalar(&format!(
+            let state: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT task_payload->'pending_refresh_tags' FROM {} WHERE operation_id=$1",
                 s.qualify("async_operations")
-            ))
+            )))
             .bind(operation)
             .fetch_one(&mut *tx)
             .await
@@ -756,14 +759,14 @@ async fn compare_encoded_writes(
                         .insert_facts_batch(&mut tx, s, "bank", &creates)
                         .await
                         .unwrap();
-                    sqlx::query(&format!("UPDATE {table} SET proof_count=(SELECT count(DISTINCT source)::int FROM unnest(source_memory_ids) source) WHERE bank_id=$1 AND id=ANY($2)"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET proof_count=(SELECT count(DISTINCT source)::int FROM unnest(source_memory_ids) source) WHERE bank_id=$1 AND id=ANY($2)")))
                         .bind("bank").bind(&ids).execute(&mut *tx).await.unwrap();
                     ids
                 };
                 let (elapsed, total) = (locked.elapsed(), start.elapsed());
                 let keys: Vec<_> = obs_ids[..count].iter().chain(&inserted).copied().collect();
-                let data:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('text',text,'tags',tags,'sources',source_memory_ids,'proof',proof_count,'event',event_date,'search',search_vector::text,'embedding',embedding::text) FROM {table} WHERE id=ANY($1) ORDER BY text")).bind(&keys).fetch_all(&mut *tx).await.unwrap();
-                let prior:Vec<Value>=sqlx::query_scalar(&format!("SELECT content FROM {history} WHERE observation_id=ANY($1) ORDER BY observation_id,changed_at,id")).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
+                let data:Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('text',text,'tags',tags,'sources',source_memory_ids,'proof',proof_count,'event',event_date,'search',search_vector::text,'embedding',embedding::text) FROM {table} WHERE id=ANY($1) ORDER BY text"))).bind(&keys).fetch_all(&mut *tx).await.unwrap();
+                let prior:Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT content FROM {history} WHERE observation_id=ANY($1) ORDER BY observation_id,changed_at,id"))).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
                 assert_eq!(
                     &(data.clone(), prior.clone()),
                     expected.get_or_insert((data, prior))
@@ -827,10 +830,10 @@ async fn benchmark_global_consolidation_discovery() {
     eprintln!(
         "global discovery across {count} tenant tables: {global_elapsed:?}; one tenant {scoped_elapsed:?}"
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -901,10 +904,10 @@ async fn benchmark_fourth_pass_storage() {
     }
     compare_locked_rewrites(&store, &s, &obs_ids, source_ids[0]).await;
     compare_combined_job_lock(&store, &s).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1010,7 +1013,7 @@ async fn compare_candidate_prefixes(
         for prefix in [trial % 2 == 0, trial % 2 != 0] {
             let start = Instant::now();
             let result = if prefix {
-                let rows: Vec<(MemoryId, String, i32)> = sqlx::query_as(&format!("SELECT id,left(text,5120),octet_length(text) FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation' AND cardinality(tags)=0"))
+                let rows: Vec<(MemoryId, String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT id,left(text,5120),octet_length(text) FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND fact_type='observation' AND cardinality(tags)=0")))
                     .bind("bank").bind(ids).fetch_all(store.pool()).await.unwrap();
                 let mut counts = HashMap::new();
                 let mut unresolved = Vec::new();
@@ -1139,8 +1142,8 @@ async fn compare_locked_rewrites(
                         .unwrap();
                 }
                 let elapsed = start.elapsed();
-                let values: Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_array(text, tags, source_memory_ids, proof_count) FROM {} WHERE bank_id='bank' AND id=ANY($1) ORDER BY id",s.qualify("memory_units"))).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
-                let history:Vec<Value>=sqlx::query_scalar(&format!("SELECT content FROM {} WHERE bank_id='bank' AND observation_id=ANY($1) ORDER BY observation_id,changed_at,id",s.qualify("observation_history"))).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
+                let values: Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_array(text, tags, source_memory_ids, proof_count) FROM {} WHERE bank_id='bank' AND id=ANY($1) ORDER BY id",s.qualify("memory_units")))).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
+                let history:Vec<Value>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT content FROM {} WHERE bank_id='bank' AND observation_id=ANY($1) ORDER BY observation_id,changed_at,id",s.qualify("observation_history")))).bind(&obs_ids[..count]).fetch_all(&mut *tx).await.unwrap();
                 let result = (values, history);
                 assert_eq!(&result, expected.get_or_insert_with(|| result.clone()));
                 tx.rollback().await.unwrap();
@@ -1205,7 +1208,7 @@ async fn compare_combined_job_lock(store: &PgStore, s: &Schema<'_>) {
                         );
                     } else {
                         // The tag-free combined query is retained only in the comparison.
-                        let (valid,persisted):(bool,Option<bool>)=sqlx::query_as(&format!("WITH bank_row AS MATERIALIZED (SELECT internal_id FROM {} WHERE bank_id=$1 FOR KEY SHARE), job AS MATERIALIZED (SELECT false AS persisted FROM {} o JOIN bank_row b ON b.internal_id=$3 WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type='consolidation' AND o.status='processing' FOR UPDATE OF o) SELECT EXISTS(SELECT 1 FROM bank_row WHERE internal_id=$3), (SELECT persisted FROM job)",s.qualify("banks"),s.qualify("async_operations"))).bind("bank").bind(operation).bind(identity).fetch_one(&mut *tx).await.unwrap();
+                        let (valid,persisted):(bool,Option<bool>)=sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH bank_row AS MATERIALIZED (SELECT internal_id FROM {} WHERE bank_id=$1 FOR KEY SHARE), job AS MATERIALIZED (SELECT false AS persisted FROM {} o JOIN bank_row b ON b.internal_id=$3 WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type='consolidation' AND o.status='processing' FOR UPDATE OF o) SELECT EXISTS(SELECT 1 FROM bank_row WHERE internal_id=$3), (SELECT persisted FROM job)",s.qualify("banks"),s.qualify("async_operations")))).bind("bank").bind(operation).bind(identity).fetch_one(&mut *tx).await.unwrap();
                         assert!(valid);
                         assert_eq!(persisted, Some(false));
                     }
@@ -1220,16 +1223,16 @@ async fn compare_combined_job_lock(store: &PgStore, s: &Schema<'_>) {
                     .await
                     .unwrap();
                 } else {
-                    let actual: Uuid = sqlx::query_scalar(&format!(
+                    let actual: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                         "SELECT internal_id FROM {} WHERE bank_id=$1 FOR KEY SHARE",
                         s.qualify("banks")
-                    ))
+                    )))
                     .bind("bank")
                     .fetch_one(&mut *tx)
                     .await
                     .unwrap();
                     assert_eq!(actual, identity);
-                    let persisted: bool = sqlx::query_scalar(&format!("SELECT CASE WHEN $3::text[] IS NULL THEN false ELSE coalesce(task_payload->'pending_refresh_tags','[]'::jsonb) @> to_jsonb($3::text[]) END FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='consolidation' AND status='processing' FOR UPDATE",s.qualify("async_operations"))).bind("bank").bind(operation).bind(requested).fetch_one(&mut *tx).await.unwrap();
+                    let persisted: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT CASE WHEN $3::text[] IS NULL THEN false ELSE coalesce(task_payload->'pending_refresh_tags','[]'::jsonb) @> to_jsonb($3::text[]) END FROM {} WHERE bank_id=$1 AND operation_id=$2 AND operation_type='consolidation' AND status='processing' FOR UPDATE",s.qualify("async_operations")))).bind("bank").bind(operation).bind(requested).fetch_one(&mut *tx).await.unwrap();
                     assert_eq!(persisted, requested.is_some());
                 }
                 let elapsed = start.elapsed();

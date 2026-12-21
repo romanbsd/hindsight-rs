@@ -213,7 +213,7 @@ async fn retain_browse_documents_and_replay_async() {
     assert_eq!(response["nodes"].as_array().unwrap().len(), 2);
     validate_schema("GraphDataResponse", &response);
     // Exercise a cursor through tied primary and secondary timestamps.
-    sqlx::query(&format!("UPDATE {} SET updated_at='2025-01-01T00:00:00Z',created_at='2025-01-01T00:00:00Z' WHERE bank_id='example'",Schema::new(&name).unwrap().qualify("documents")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET updated_at='2025-01-01T00:00:00Z',created_at='2025-01-01T00:00:00Z' WHERE bank_id='example'",Schema::new(&name).unwrap().qualify("documents"))))
         .execute(store.pool()).await.unwrap();
     let (status, response) = request(
         &router,
@@ -371,12 +371,12 @@ async fn identity_lookup_and_history_preserve_archive_priority_and_source_scope(
     let archive = schema.qualify("invalidated_memory_units");
     let history = schema.qualify("observation_history");
     let pool = app.store.pool();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units}(id,bank_id,text,fact_type,source_memory_ids,mentioned_at,event_date)
         VALUES($1,'lookup-test','active source','world','{{}}','2025-01-01T00:00:00.1Z',NULL),
         ($2,'other','other bank source','world','{{}}',NULL,NULL),
         ($3,'lookup-test','observation','observation',$4,NULL,NULL)"
-    ))
+    )))
     .bind(source)
     .bind(other)
     .bind(observation)
@@ -384,13 +384,13 @@ async fn identity_lookup_and_history_preserve_archive_priority_and_source_scope(
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {archive}(id,bank_id,text,invalidation_reason) VALUES
-        ($1,'lookup-test','archived source','old copy'),($2,'lookup-test','archived fact','invalidated')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {archive}(id,bank_id,text,invalidation_reason) VALUES
+        ($1,'lookup-test','archived source','old copy'),($2,'lookup-test','archived fact','invalidated')")))
         .bind(source).bind(archived).execute(pool).await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {history}(bank_id,observation_id,content,changed_at) VALUES
         ('lookup-test',$1,$2,'2025-01-01T00:00:00Z')"
-    ))
+    )))
     .bind(observation)
     .bind(json!({"new_source_memory_ids":[source],"previous_text":"prior"}))
     .execute(pool)

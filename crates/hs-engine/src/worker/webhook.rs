@@ -1,7 +1,7 @@
 //! Webhook delivery with explicit destination validation, pinned DNS, and signatures.
 use super::{Transition, after};
 use crate::MemoryEngine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use hs_core::{
     Error, RequestContext, Result,
     types::{AsyncOperation, JsonObject},

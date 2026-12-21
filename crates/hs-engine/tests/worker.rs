@@ -1,5 +1,5 @@
 //! Live worker and operation lifecycle contracts (PostgreSQL 18 + loopback).
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use hs_core::{
     Error, RequestContext, Result,
     config::HindsightConfig,
@@ -107,10 +107,10 @@ fn item(id: &str, text: &str) -> RetainItem {
 }
 async fn clean(store: &PgStore, ctx: &RequestContext) {
     let schema = Schema::from_context(ctx).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(schema.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -794,11 +794,11 @@ async fn maintenance_reaps_crashed_worker_and_prunes_expired_operations() {
     let table = schema.qualify("async_operations");
     // The unsupported task belongs to a later slice. It should be recovered to
     // pending but must not be consumed by this worker's dispatcher.
-    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,updated_at,completed_at) VALUES($1,'bank','retain','completed','{{}}',now()-interval '2 days',now()-interval '2 days')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,updated_at,completed_at) VALUES($1,'bank','retain','completed','{{}}',now()-interval '2 days',now()-interval '2 days')")))
         .bind(expired).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,result_metadata,updated_at,completed_at) VALUES($1,'bank','export_documents','completed','{{}}',$2,now()-interval '2 days',now()-interval '2 days')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,result_metadata,updated_at,completed_at) VALUES($1,'bank','export_documents','completed','{{}}',$2,now()-interval '2 days',now()-interval '2 days')")))
         .bind(expired_export).bind(json!({"storage_key": archive})).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,worker_id,claimed_at) VALUES($1,'bank','future_fixture_task','processing','{{}}','hs-rs:crashed-fixture',now()-interval '2 days')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,worker_id,claimed_at) VALUES($1,'bank','future_fixture_task','processing','{{}}','hs-rs:crashed-fixture',now()-interval '2 days')")))
         .bind(stranded).execute(store.pool()).await.unwrap();
     assert!(
         store
@@ -1071,10 +1071,10 @@ async fn recovery_aggregates_failed_children_and_requeues_remaining_work() {
         .unwrap();
     assert_eq!(claims.len(), 3);
     let exhausted = [claims[0].operation_id, claims[1].operation_id];
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET retry_count=3 WHERE operation_id=ANY($1)",
         schema.qualify("async_operations")
-    ))
+    )))
     .bind(&exhausted[..])
     .execute(store.pool())
     .await

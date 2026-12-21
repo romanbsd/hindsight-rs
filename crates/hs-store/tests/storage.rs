@@ -49,10 +49,10 @@ async fn fixture() -> (PgStore, String) {
 }
 
 async fn clean(store: &PgStore, s: &Schema<'_>) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -116,7 +116,7 @@ async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
     let units = s.qualify("memory_units");
     // The first fact reaches the document twice. The second reaches it only
     // through a legacy chunk reference, so both authorization and update must include it.
-    sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes) VALUES ($1,'bank','doc',$3,'direct','world',ARRAY['tea'],'null'::jsonb),($2,'bank',NULL,$3,'legacy','world',ARRAY['private'],NULL)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type,tags,observation_scopes) VALUES ($1,'bank','doc',$3,'direct','world',ARRAY['tea'],'null'::jsonb),($2,'bank',NULL,$3,'legacy','world',ARRAY['private'],NULL)")))
         .bind(ids[0]).bind(ids[1]).bind(&chunk.chunk_id).execute(store.pool()).await.unwrap();
     let patch = DocumentPatch {
         metadata: Some([("reviewed".into(), "yes".into())].into_iter().collect()),
@@ -139,9 +139,9 @@ async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
             .await,
         Err(Error::Forbidden(_))
     ));
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {units} SET tags=ARRAY['tea'],observation_scopes=$2 WHERE id=$1"
-    ))
+    )))
     .bind(ids[1])
     .bind(json!([["forbidden"]]))
     .execute(store.pool())
@@ -153,9 +153,9 @@ async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
             .await,
         Err(Error::Forbidden(_))
     ));
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {units} SET observation_scopes=$2 WHERE id=$1"
-    ))
+    )))
     .bind(ids[1])
     .bind(json!("invalid_mode"))
     .execute(store.pool())
@@ -167,9 +167,9 @@ async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
             .await,
         Err(Error::BadRequest(_))
     ));
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {units} SET observation_scopes=$2 WHERE id=$1"
-    ))
+    )))
     .bind(ids[1])
     .bind(json!("\"combined\""))
     .execute(store.pool())
@@ -237,14 +237,14 @@ async fn seed_delete_resume_fixture(store: &PgStore, s: &Schema<'_>) {
         Uuid::new_v4(),
     ];
     let units = s.qualify("memory_units");
-    sqlx::query(&format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) VALUES ($1,'bank','delete-a',$5,'a','world'),($2,'bank',NULL,$5,'legacy','world'),($3,'bank','delete-b',NULL,'b','world'),($4,'bank','keep',NULL,'keep','world')"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type) VALUES ($1,'bank','delete-a',$5,'a','world'),($2,'bank',NULL,$5,'legacy','world'),($3,'bank','delete-b',NULL,'b','world'),($4,'bank','keep',NULL,'keep','world')")))
         .bind(ids[0]).bind(ids[1]).bind(ids[2]).bind(ids[3]).bind(&first.chunk_id).execute(store.pool()).await.unwrap();
     for sources in [
         vec![ids[0], ids[2], ids[3]],
         vec![ids[1], ids[3]],
         vec![ids[2], ids[3]],
     ] {
-        sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) VALUES ('bank','derived','observation',$1)")).bind(sources).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) VALUES ('bank','derived','observation',$1)"))).bind(sources).execute(store.pool()).await.unwrap();
     }
 }
 async fn delete_claim(store: &PgStore, s: &Schema<'_>, worker: &str) -> hs_core::WorkerClaim {
@@ -376,10 +376,10 @@ async fn bulk_delete_retries_keep_frozen_selection_and_distinct_progress() {
         .await
         .unwrap();
     assert_eq!(repeated.counts, receipt.counts);
-    let consolidation_count: i64 = sqlx::query_scalar(&format!(
+    let consolidation_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE bank_id='bank' AND operation_type='consolidation'",
         s.qualify("async_operations")
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -484,10 +484,10 @@ async fn assert_delete_checkpoint_empty(store: &PgStore, s: &Schema<'_>, operati
         "document_delete_targets",
         "document_delete_evidence",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!(
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {} WHERE operation_id=$1",
             s.qualify(table)
-        ))
+        )))
         .bind(operation)
         .fetch_one(store.pool())
         .await
@@ -567,10 +567,10 @@ async fn bulk_delete_checkpoint_rejects_other_task_claims_and_cascades_partial_p
         .unwrap();
     assert!(step.pending);
     for table in ["document_delete_targets", "document_delete_evidence"] {
-        let rows: i64 = sqlx::query_scalar(&format!(
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {} WHERE operation_id=$1",
             s.qualify(table)
-        ))
+        )))
         .bind(operation)
         .fetch_one(store.pool())
         .await
@@ -592,23 +592,28 @@ async fn bulk_delete_checkpoint_rejects_other_task_claims_and_cascades_partial_p
 async fn verify_worker_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
     let ledger = schema.qualify("_sqlx_migrations");
     // Replay the migration from a version-3 index layout, preserving imported rows.
-    sqlx::query(&format!("DELETE FROM {ledger} WHERE version=4"))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {ledger} WHERE version=4"
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     for index in [
         "idx_async_operations_effective_serialization_key",
         "idx_async_operations_worker_id",
     ] {
-        sqlx::query(&format!("DROP INDEX {}", schema.qualify(index)))
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX {}",
+            schema.qualify(index)
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE INDEX idx_async_operations_worker_id ON {}(worker_id) WHERE worker_id IS NOT NULL",
         schema.qualify("async_operations")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -628,9 +633,9 @@ async fn verify_worker_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
                 && definition.contains("status = 'processing'"))
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(&format!(
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {ledger} WHERE version=4 AND success"
-        ))
+        )))
         .fetch_one(store.pool())
         .await
         .unwrap(),
@@ -649,14 +654,16 @@ async fn verify_page_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
             .await
             .unwrap()
     );
-    sqlx::query(&format!("DROP INDEX {lookup_index}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {lookup_index}")))
         .execute(store.pool())
         .await
         .unwrap();
-    sqlx::query(&format!("DELETE FROM {ledger} WHERE version=7"))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {ledger} WHERE version=7"
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     store.migrate(schema).await.unwrap();
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
@@ -666,9 +673,9 @@ async fn verify_page_index_upgrade(store: &PgStore, schema: &Schema<'_>) {
             .unwrap()
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(&format!(
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {ledger} WHERE version=7 AND success"
-        ))
+        )))
         .fetch_one(store.pool())
         .await
         .unwrap(),
@@ -705,10 +712,12 @@ async fn baseline_adoption_and_tenancy() {
             .unwrap()
             .1
     );
-    let version: String = sqlx::query_scalar(&format!("SELECT version_num FROM {alembic}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let version: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT version_num FROM {alembic}"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(version, "d8f3b1a6c2e9");
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT to_regprocedure($1) IS NULL")
@@ -721,7 +730,7 @@ async fn baseline_adoption_and_tenancy() {
     verify_worker_index_upgrade(&store, &schema).await;
     verify_page_index_upgrade(&store, &schema).await;
 
-    sqlx::query(&format!("DROP TABLE {ledger}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {ledger}")))
         .execute(store.pool())
         .await
         .unwrap();
@@ -735,17 +744,19 @@ async fn baseline_adoption_and_tenancy() {
             .internal_id,
         first.internal_id
     );
-    let adopted: i64 = sqlx::query_scalar(&format!(
+    let adopted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {ledger} WHERE version=1 AND success"
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
     assert_eq!(adopted, 1);
-    sqlx::query(&format!("UPDATE {alembic} SET version_num='old'"))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {alembic} SET version_num='old'"
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
     assert!(matches!(
         store.migrate(&schema).await,
         Err(Error::Conflict(_))
@@ -795,7 +806,7 @@ async fn bank_config_lock_and_versions() {
         Err(Error::Replan)
     ));
 
-    exercise_commit_locks(&store, &schema, doc).await;
+    Box::pin(exercise_commit_locks(&store, &schema, doc)).await;
     store
         .update_bank(
             &schema,
@@ -858,9 +869,9 @@ async fn exercise_commit_locks(store: &PgStore, schema: &Schema<'_>, mut doc: Do
             .unwrap();
         other_committed.notify_one();
     };
-    let (result, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, (), ()) = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(first, second, different)
-    })
+    }))
     .await
     .unwrap();
     assert_eq!(result.unwrap().content_hash.as_deref(), Some("committed"));
@@ -1010,10 +1021,10 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
         })
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE bank_id=$1 AND operation_type='vector_index_maintenance'",
         schema.qualify("async_operations")
-    ))
+    )))
     .bind(bank_id)
     .execute(store.pool())
     .await
@@ -1058,10 +1069,10 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
             .unwrap(),
         0
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE bank_id=$1 AND operation_type='vector_index_maintenance'",
         schema.qualify("async_operations")
-    ))
+    )))
     .bind(bank_id)
     .execute(store.pool())
     .await
@@ -1144,20 +1155,21 @@ async fn typed_clear_reconsolidates_surviving_sources() {
         1
     );
     let table = schema.qualify("memory_units");
-    let pending: bool = sqlx::query_scalar(&format!(
+    let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT consolidated_at IS NULL FROM {table} WHERE id=$1"
-    ))
+    )))
     .bind(survivor)
     .fetch_one(store.pool())
     .await
     .unwrap();
     assert!(pending);
-    let exists: bool =
-        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=$1)"))
-            .bind(observation)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE id=$1)"
+    )))
+    .bind(observation)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert!(!exists);
     let jobs = store
         .list_operations(&schema, "typed-clear", None, Page::default())
@@ -1194,7 +1206,7 @@ async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_referenc
     );
     let docs = schema.qualify("documents");
     let insert = format!("INSERT INTO {docs}(bank_id,id,file_storage_key) VALUES($1,'doc',$2)");
-    sqlx::query(&insert)
+    sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
         .bind(bank_id)
         .bind(&key)
         .execute(store.pool())
@@ -1218,16 +1230,16 @@ async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_referenc
         [] as [(String, Vec<String>); 0]
     );
     bank(&store, &schema, bank_id).await;
-    sqlx::query(&insert)
+    sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
         .bind(bank_id)
         .bind(&key)
         .execute(store.pool())
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET next_attempt_at=clock_timestamp()",
         schema.qualify("cloud_file_cleanup")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -1642,15 +1654,15 @@ async fn exercise_hydration(
     first: Uuid,
     second: Uuid,
 ) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {} (bank_id, attachment_hash, short_id, media_type, byte_size, storage_key, document_id)
          VALUES ($1,'example-hash','example','image/png',24,'example.png','doc')",
         s.qualify("attachments")
-    )).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!(
+    ))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET attachment_ids=ARRAY['example'] WHERE id=$1",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(first)
     .execute(store.pool())
     .await
@@ -1690,10 +1702,10 @@ async fn exercise_hydration(
     // Multiple facts sharing a chunk only produce one chunk payload. A chunk-only
     // fact does not inherit the result-only entity and attachment relations.
     let chunk_id = hydrated[1].unit.chunk_id.as_ref().unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET chunk_id=$1,document_id='doc',attachment_ids=ARRAY['example'] WHERE id=$2",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(chunk_id)
     .bind(second)
     .execute(store.pool())
@@ -1701,10 +1713,10 @@ async fn exercise_hydration(
     .unwrap();
     assert_hydration_roles(store, s, bank, first, second).await;
     // The enclosing document-deletion test expects the second fact to be unlinked.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET chunk_id=NULL,document_id=NULL,attachment_ids=$1 WHERE id=$2",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(&hydrated[0].unit.attachment_ids)
     .bind(second)
     .execute(store.pool())
@@ -2075,10 +2087,10 @@ async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enab
             // Consolidation's unrelated tag scope still notices the retracted page.
             let count = store
                 .with_bank_commit(&schema, bank_id, async |tx| {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1",
                         schema.qualify("memory_units")
-                    ))
+                    )))
                     .bind(bank_id)
                     .execute(&mut **tx)
                     .await
@@ -2180,10 +2192,10 @@ async fn check_tenant_discovery(store: &PgStore, schema: &Schema<'_>, name: &str
         .await
         .unwrap();
     let mut lock = store.pool().begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
         unrelated.qualify("memory_units")
-    ))
+    )))
     .execute(&mut *lock)
     .await
     .unwrap();
@@ -2274,13 +2286,13 @@ async fn exercise_retention(store: &PgStore, s: &Schema<'_>, bank: &str) {
     let parent = Uuid::new_v4();
     let cancelled = Uuid::new_v4();
     let completed = Uuid::new_v4();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {} (operation_id, bank_id, operation_type, status, updated_at, result_metadata)
          VALUES ($1,$4,'retain','pending',now(),'{{}}'),
                 ($2,$4,'retain','cancelled',now() - interval '3 days',jsonb_build_object('parent_operation_id',$1::uuid)),
                 ($3,$4,'retain','completed',now() - interval '3 days',jsonb_build_object('parent_operation_id',$1::uuid))",
         s.qualify("async_operations")
-    )).bind(parent).bind(cancelled).bind(completed).bind(bank).execute(store.pool()).await.unwrap();
+    ))).bind(parent).bind(cancelled).bind(completed).bind(bank).execute(store.pool()).await.unwrap();
     assert!(
         store
             .schemas_with_expired_rows(RetentionTable::Operations, 1)
@@ -2542,10 +2554,10 @@ async fn operation_claims_webhooks_and_observability() {
             .await,
         Err(Error::Cancelled)
     ));
-    let invalid: Uuid = sqlx::query_scalar(&format!(
+    let invalid: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(bank_id,operation_type) VALUES($1,'consolidation') RETURNING operation_id",
         schema.qualify("async_operations")
-    ))
+    )))
     .bind(bank_id)
     .fetch_one(store.pool())
     .await
@@ -2586,7 +2598,7 @@ async fn exercise_delivery(store: &PgStore, schema: &Schema<'_>, bank_id: &str) 
         )
         .await
         .unwrap();
-    sqlx::query(&format!("UPDATE {} SET result_metadata=jsonb_build_object('last_response_body','upstream body','last_status_code',200) WHERE operation_id=$1",schema.qualify("async_operations")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=jsonb_build_object('last_response_body','upstream body','last_status_code',200) WHERE operation_id=$1",schema.qualify("async_operations"))))
         .bind(delivery.operation_id).execute(store.pool()).await.unwrap();
     let visible = store
         .get_operation_view(schema, bank_id, delivery.operation_id, true)
@@ -2810,10 +2822,10 @@ async fn typed_link_batches_validate_endpoints_and_keep_entity_ids() {
 }
 
 async fn assert_link_rows(store: &PgStore, schema: &Schema<'_>, links: &[NewLink]) {
-    let persisted: Vec<(String, Option<Uuid>, f64)> = sqlx::query_as(&format!(
+    let persisted: Vec<(String, Option<Uuid>, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT link_type,entity_id,weight FROM {} ORDER BY link_type",
         schema.qualify("memory_links"),
-    ))
+    )))
     .fetch_all(store.pool())
     .await
     .unwrap();
@@ -2867,9 +2879,9 @@ async fn retain_entity_identity_rechecks_a_concurrent_insert_winner() {
     let table = schema.qualify("entities");
     let winner = Uuid::new_v4();
     let mut external = store.pool().begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table}(bank_id,id,canonical_name) VALUES('identity',$1,'Already')"
-    ))
+    )))
     .bind(winner)
     .execute(&mut *external)
     .await
@@ -3330,28 +3342,28 @@ async fn seed_chunk_hydration(
     store.upsert_document(s, &hidden).await.unwrap();
     let chunks = s.qualify("chunks");
     let units = s.qualify("memory_units");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {chunks}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
         SELECT 'c'||n,CASE WHEN mod(n,7)=0 THEN 'hidden' ELSE 'visible' END,'chunks',n,
             repeat('Local memory text for recall example '||n||'。 ',$2)
         FROM generate_series(1,$1) n"
-    ))
+    )))
     .bind(count)
     .bind(repeats)
     .execute(store.pool())
     .await
     .unwrap();
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!("WITH inserted AS (
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH inserted AS (
         INSERT INTO {units}(id,bank_id,document_id,chunk_id,text,fact_type,tags,metadata)
         SELECT md5('chunkfact'||n)::uuid,'chunks',CASE WHEN mod(n,7)=0 THEN 'hidden' ELSE 'visible' END,
             'c'||n,'fact '||n,'world',ARRAY['tea'],jsonb_build_object('payload',repeat('x',2048))
         FROM generate_series(1,$1) n RETURNING id,text)
-        SELECT id FROM inserted ORDER BY substring(text from 6)::int"))
+        SELECT id FROM inserted ORDER BY substring(text from 6)::int")))
         .bind(count).fetch_all(store.pool()).await.unwrap();
-    let observation: Uuid = sqlx::query_scalar(&format!(
+    let observation: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units}(bank_id,text,fact_type,tags,source_memory_ids)
         VALUES ('chunks','observation','observation',ARRAY['tea'],$1) RETURNING id"
-    ))
+    )))
     .bind(vec![ids[0], ids[6], ids[0], ids[1]])
     .fetch_one(store.pool())
     .await
@@ -3385,11 +3397,11 @@ async fn decision_vector_fetch_survivors_match_full_fetch() {
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or(300)
         .clamp(300, 6000);
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(bank_id,text,embedding) SELECT 'vectors','fact '||n,
         array_fill(0.01::real,ARRAY[384])::public.vector FROM generate_series(1,$1) n RETURNING id",
         s.qualify("memory_units")
-    ))
+    )))
     .bind(count)
     .fetch_all(store.pool())
     .await
@@ -3531,9 +3543,9 @@ async fn observation_history_content(
     id: Uuid,
 ) -> Vec<serde_json::Value> {
     let table = schema.qualify("observation_history");
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT content FROM {table} WHERE observation_id=$1 ORDER BY id"
-    ))
+    )))
     .bind(id)
     .fetch_all(store.pool())
     .await
@@ -4000,7 +4012,7 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
     let entity_queue = s.qualify("entity_maintenance_queue");
     let mut seeds = Vec::new();
     for kind in ["world", "experience", "observation"] {
-        let ids: Vec<Uuid> = sqlx::query_scalar(&format!("INSERT INTO {units}(bank_id,text,fact_type,embedding) VALUES ('graph','seed',$1,'[1,0,0]'::public.vector),('graph','neighbor',$1,'[1,0.1,0]'::public.vector) RETURNING id"))
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,embedding) VALUES ('graph','seed',$1,'[1,0,0]'::public.vector),('graph','neighbor',$1,'[1,0.1,0]'::public.vector) RETURNING id")))
             .bind(kind).fetch_all(store.pool()).await.unwrap();
         seeds.push(ids[0]);
     }
@@ -4029,9 +4041,9 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
     assert_eq!(expected_edges.len(), 3);
     // A deleted seed is still a queue item, but generates no new edges.
     seeds.push(Uuid::new_v4());
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {graph}(bank_id,unit_id) SELECT 'graph',unnest($1::uuid[])"
-    ))
+    )))
     .bind(&seeds)
     .execute(store.pool())
     .await
@@ -4043,10 +4055,10 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
     assert_eq!(result.relink_units_processed, 4);
     assert_eq!(result.relink_links_added, 3);
     assert!(result.queues_drained);
-    let edges: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+    let edges: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT from_unit_id,to_unit_id FROM {} WHERE bank_id='graph'",
         s.qualify("memory_links")
-    ))
+    )))
     .fetch_all(store.pool())
     .await
     .unwrap();
@@ -4055,9 +4067,9 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
         expected_edges
     );
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {graph}(bank_id,unit_id) VALUES ('graph',$1)"
-    ))
+    )))
     .bind(Uuid::new_v4())
     .execute(store.pool())
     .await
@@ -4070,15 +4082,15 @@ async fn graph_maintenance_repairs_represented_types_and_entity_only_batches() {
     assert_eq!(stale.relink_links_added, 0);
     assert!(stale.queues_drained);
 
-    let entity: Uuid = sqlx::query_scalar(&format!(
+    let entity: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {entities}(bank_id,canonical_name) VALUES ('graph','orphan') RETURNING id"
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {entity_queue}(bank_id,entity_id) VALUES ('graph',$1)"
-    ))
+    )))
     .bind(entity)
     .execute(store.pool())
     .await
@@ -4111,13 +4123,13 @@ async fn scoped_detail_respects_hidden_live_precedence_and_visible_sources() {
         (bad, "hidden", Vec::new()),
         (unrelated, "allowed", Vec::new()),
     ] {
-        sqlx::query(&format!("INSERT INTO {units}(id,bank_id,text,tags,source_memory_ids) VALUES($1,$2,'live',ARRAY[$3]::varchar[],$4)"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(id,bank_id,text,tags,source_memory_ids) VALUES($1,$2,'live',ARRAY[$3]::varchar[],$4)")))
             .bind(id).bind(bank_id).bind(tag).bind(&sources).execute(store.pool()).await.unwrap();
     }
     for id in [hidden, archived] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {archive}(id,bank_id,text,tags) VALUES($1,$2,'archived',ARRAY['allowed'])"
-        ))
+        )))
         .bind(id)
         .bind(bank_id)
         .execute(store.pool())
@@ -4174,10 +4186,10 @@ async fn native_operation_file_deletion_is_atomic_and_scoped() {
         .put_file(&schema, "other", &other_key, b"other archive")
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata)
         VALUES($1,'archive','export_documents','completed',$2)"
-    ))
+    )))
     .bind(operation)
     .bind(json!({"storage_key":key}))
     .execute(store.pool())
@@ -4186,17 +4198,17 @@ async fn native_operation_file_deletion_is_atomic_and_scoped() {
 
     // Force the blob deletion to fail. The operation and blob must both survive the rollback.
     let fail = schema.qualify("reject_fixture_file_delete");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql
         AS $$ BEGIN RAISE EXCEPTION 'fixture file deletion failure'; END $$"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER fail_delete BEFORE DELETE ON {files}
         FOR EACH ROW EXECUTE FUNCTION {fail}()"
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -4217,10 +4229,12 @@ async fn native_operation_file_deletion_is_atomic_and_scoped() {
         store.get_file(&schema, &key).await.unwrap().as_deref(),
         Some(b"archive".as_slice())
     );
-    sqlx::query(&format!("DROP TRIGGER fail_delete ON {files}"))
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER fail_delete ON {files}"
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
 
     let (outcome, cloud_key) = store
         .delete_terminal_operation_with_archive(&schema, "archive", operation)
@@ -4231,10 +4245,10 @@ async fn native_operation_file_deletion_is_atomic_and_scoped() {
     assert!(store.get_file(&schema, &key).await.unwrap().is_none());
 
     let operation = Uuid::new_v4();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata)
         VALUES($1,'archive','export_documents','completed',$2)"
-    ))
+    )))
     .bind(operation)
     .bind(json!({"storage_key":other_key}))
     .execute(store.pool())
@@ -4275,8 +4289,8 @@ async fn conversion_checkpoint_is_private_and_removed_with_operation_or_bank() {
             .put_file(&schema, "bank", &checkpoint, b"converted text")
             .await
             .unwrap();
-        sqlx::query(&format!("INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata,updated_at)
-            VALUES($1,'bank','file_convert_retain','failed',$2,now()-interval '2 days')"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {operations}(operation_id,bank_id,operation_type,status,result_metadata,updated_at)
+            VALUES($1,'bank','file_convert_retain','failed',$2,now()-interval '2 days')")))
             .bind(operation)
             .bind(json!({"file_conversion_checkpoint":checkpoint,"parser":"markitdown"}))
             .execute(store.pool()).await.unwrap();
@@ -4318,9 +4332,9 @@ async fn conversion_checkpoint_is_private_and_removed_with_operation_or_bank() {
     );
 
     // Select one remaining terminal operation by age, leaving the other for bank deletion.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {operations} SET updated_at=now() WHERE operation_id=$1"
-    ))
+    )))
     .bind(third)
     .execute(store.pool())
     .await
@@ -4449,16 +4463,19 @@ async fn scoped_session_retention_plans_only_saved_turns_and_expired_moments() {
     store.migrate(&b).await.unwrap();
     for schema in [a, b] {
         bank(&store, &schema, "session-retention").await;
-        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,document_id,saved_seq,settings) VALUES('session-retention','open','doc',0,'{{\"document\":true}}')",schema.qualify("sessions")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,session_id,document_id,saved_seq,settings) VALUES('session-retention','open','doc',0,'{{\"document\":true}}')",schema.qualify("sessions"))))
             .execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,seq,role,message_id,created_at) VALUES('session-retention','open',1,'user','msg',now()-interval '2 days')",schema.qualify("session_turns")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,session_id,seq,role,message_id,created_at) VALUES('session-retention','open',1,'user','msg',now()-interval '2 days')",schema.qualify("session_turns"))))
             .execute(store.pool()).await.unwrap();
     }
-    sqlx::query(&format!("UPDATE {} SET saved_seq=1", a.qualify("sessions")))
-        .execute(store.pool())
-        .await
-        .unwrap();
-    sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,seq,at,record) VALUES('session-retention','open',1,now()-interval '2 days','{{}}')",b.qualify("session_moments")))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET saved_seq=1",
+        a.qualify("sessions")
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,session_id,seq,at,record) VALUES('session-retention','open',1,now()-interval '2 days','{{}}')",b.qualify("session_moments"))))
         .execute(store.pool()).await.unwrap();
     let schemas = [first.clone(), second.clone()];
     let policies = [
@@ -4502,10 +4519,10 @@ async fn scoped_session_retention_plans_only_saved_turns_and_expired_moments() {
             .unwrap()
             .is_empty()
     );
-    let remaining: i64 = sqlx::query_scalar(&format!(
+    let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {}",
         b.qualify("session_turns")
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -4554,10 +4571,10 @@ async fn shared_observability_writer_recovers_and_fences_deleted_banks() {
     let memory = Uuid::new_v4();
     sink.attach_memory_ids(&name, &trace, "doc", &[memory]);
     store.flush_observability().await.unwrap();
-    let persisted: serde_json::Value = sqlx::query_scalar(&format!(
+    let persisted: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT metadata FROM {} WHERE id=$1",
         schema.qualify("llm_requests")
-    ))
+    )))
     .bind(previous.id)
     .fetch_one(store.pool())
     .await
@@ -4580,10 +4597,10 @@ async fn shared_observability_writer_recovers_and_fences_deleted_banks() {
         .insert("bank_internal_id".into(), json!(new_identity));
     sink.enqueue(&name, fresh.clone());
     store.shutdown_observability().await.unwrap();
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {}",
         schema.qualify("llm_requests")
-    ))
+    )))
     .fetch_all(store.pool())
     .await
     .unwrap();

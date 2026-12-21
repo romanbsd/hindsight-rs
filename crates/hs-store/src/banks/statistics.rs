@@ -135,7 +135,7 @@ impl PgStore {
         for (key, sql) in queries {
             let result = timeout_at(
                 deadline,
-                sqlx::query_scalar::<_, Value>(&sql)
+                sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql.clone()))
                     .bind(bank)
                     .bind(start)
                     .bind(end)

@@ -839,11 +839,11 @@ mod transfer_benchmark {
             .await
             .unwrap();
         let entities = s.qualify("entities");
-        sqlx::query(&format!("INSERT INTO {entities}(bank_id,canonical_name,last_seen) SELECT $1,n,'2025-01-02'::timestamptz FROM unnest($2::text[]) n"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {entities}(bank_id,canonical_name,last_seen) SELECT $1,n,'2025-01-02'::timestamptz FROM unnest($2::text[]) n")))
             .bind(bank).bind(["Acme Corporation","Ada","Boeing 737 MAX 8","Acme Corporation West","Bob Jones"]).execute(store.pool()).await.unwrap();
-        sqlx::query(&format!("INSERT INTO {}(entity_id_1,entity_id_2)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(entity_id_1,entity_id_2)
             SELECT least(a.id,b.id),greatest(a.id,b.id) FROM {entities} a,{entities} b WHERE a.bank_id=$1 AND b.bank_id=$1 AND a.canonical_name='Acme Corporation' AND b.canonical_name='Ada'",
-            s.qualify("entity_cooccurrences")))
+            s.qualify("entity_cooccurrences"))))
             .bind(bank).execute(store.pool()).await.unwrap();
         let now: Timestamp = "2025-01-02T00:00:00Z".parse().unwrap();
         let mention = |text: &str| Mention {
@@ -920,10 +920,10 @@ mod transfer_benchmark {
             "TRANSFER pass2 #12 256 docs with exact/fuzzy/unmatched/context mentions: {:?} -> {:?}, identical plans",
             baseline[1], batched[1]
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(s.as_str())
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

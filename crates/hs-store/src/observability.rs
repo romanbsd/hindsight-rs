@@ -103,7 +103,7 @@ impl PgStore {
     ) -> Result<()> {
         let memories: Vec<_> = memories.iter().map(uuid::Uuid::to_string).collect();
         let table = s.qualify("llm_requests");
-        sqlx::query(&format!("WITH target AS (SELECT id FROM {table} WHERE bank_id=$1 AND (metadata->>'document_id'=ANY($2) OR metadata->'memory_ids' ?| $3 OR metadata->'source_memory_ids' ?| $3) ORDER BY id FOR UPDATE) DELETE FROM {table} t USING target WHERE t.id=target.id"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("WITH target AS (SELECT id FROM {table} WHERE bank_id=$1 AND (metadata->>'document_id'=ANY($2) OR metadata->'memory_ids' ?| $3 OR metadata->'source_memory_ids' ?| $3) ORDER BY id FOR UPDATE) DELETE FROM {table} t USING target WHERE t.id=target.id")))
             .bind(bank).bind(documents).bind(memories).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -122,10 +122,10 @@ impl PgStore {
         s: &Schema<'_>,
         audit: &AuditRecord,
     ) -> Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {} (id,action,transport,bank_id,started_at,ended_at,request,response,metadata)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", s.qualify("audit_log"),
-        )).bind(audit.id).bind(&audit.action).bind(&audit.transport).bind(&audit.bank_id)
+        ))).bind(audit.id).bind(&audit.action).bind(&audit.transport).bind(&audit.bank_id)
             .bind(to_pg_time(audit.started_at)?).bind(audit.ended_at.map(to_pg_time).transpose()?)
             .bind(audit.request.as_ref().map(Json)).bind(audit.response.as_ref().map(Json)).bind(Json(&audit.metadata))
             .execute(conn).await.map_err(db)?;
@@ -152,7 +152,7 @@ impl PgStore {
             return Ok(());
         }
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {} (id,bank_id,operation,scope,trace_id,span_id,parent_span_id,provider,model,status,
               started_at,ended_at,duration_ms,input_tokens,output_tokens,cached_tokens,total_tokens,thoughts_tokens,
               input,output,error,llm_info,metadata)
@@ -162,7 +162,7 @@ impl PgStore {
               input_tokens int,output_tokens int,cached_tokens int,total_tokens int,thoughts_tokens int,
               input jsonb,output jsonb,error text,llm_info jsonb,metadata jsonb)
              ON CONFLICT(id) DO NOTHING", s.qualify("llm_requests"),
-        )).bind(Json(requests)).execute(&mut *conn).await.map_err(db)?;
+        ))).bind(Json(requests)).execute(&mut *conn).await.map_err(db)?;
         Ok(())
     }
 
@@ -537,7 +537,7 @@ impl PgStore {
              ORDER BY started_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)"
         );
         let mut conn = self.acquire().await?;
-        Ok(sqlx::query(&sql)
+        Ok(sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(to_pg_time(cutoff)?)
             .bind(limit)
             .execute(&mut *conn)
@@ -562,7 +562,7 @@ impl PgStore {
             prune_operations(&s.qualify("async_operations"))
         );
         let mut tx = self.pool().begin().await.map_err(db)?;
-        let rows: Vec<RetiredOperationFiles> = sqlx::query_as(&sql)
+        let rows: Vec<RetiredOperationFiles> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
             .bind(to_pg_time(cutoff)?)
             .bind(limit)
             .fetch_all(&mut *tx)

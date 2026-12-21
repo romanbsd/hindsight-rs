@@ -586,7 +586,7 @@ async fn checkpoint_retry_case(reuse: bool, remove_source: bool) -> (Duration, u
     let first_elapsed = start.elapsed();
     if !reuse {
         // Simulate the legacy operation state, which had no durable conversion checkpoint.
-        sqlx::query(&format!("UPDATE {} SET result_metadata=result_metadata-'file_conversion_checkpoint'-'parser' WHERE operation_id=$1",schema.qualify("async_operations")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=result_metadata-'file_conversion_checkpoint'-'parser' WHERE operation_id=$1",schema.qualify("async_operations"))))
             .bind(operation).execute(f.store.pool()).await.unwrap();
         f.store.delete_file(&schema, &checkpoint).await.unwrap();
     }
@@ -787,10 +787,10 @@ async fn legacy_attachment_writes(
         PgStore::put_file_in(tx, s, &record.storage_key, bytes)
             .await
             .unwrap();
-        let collision:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND short_id=$2 AND attachment_hash<>$3)"))
+        let collision:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND short_id=$2 AND attachment_hash<>$3)")))
             .bind(&record.bank_id).bind(&record.short_id).bind(&record.attachment_hash).fetch_one(&mut **tx).await.unwrap();
         assert!(!collision);
-        sqlx::query(&format!("INSERT INTO {table} (bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key,kind,filename) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(bank_id,document_id,attachment_hash) DO NOTHING"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table} (bank_id,document_id,attachment_hash,short_id,media_type,byte_size,storage_key,kind,filename) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(bank_id,document_id,attachment_hash) DO NOTHING")))
             .bind(&record.bank_id).bind(&record.document_id).bind(&record.attachment_hash).bind(&record.short_id).bind(&record.media_type).bind(record.byte_size).bind(&record.storage_key).bind(&record.kind).bind(&record.filename).execute(&mut **tx).await.unwrap();
     }
 }

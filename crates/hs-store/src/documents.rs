@@ -77,10 +77,10 @@ impl PgStore {
         document: &str,
         expected: Option<Option<&str>>,
     ) -> Result<()> {
-        let current: Option<Option<String>> = sqlx::query_scalar(&format!(
+        let current: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT content_hash FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .fetch_optional(&mut **tx)
@@ -198,7 +198,7 @@ impl PgStore {
             let positions: Vec<_> = chunks.iter().map(|c| c.chunk_index).collect();
             let texts: Vec<_> = chunks.iter().map(|c| c.chunk_text.as_str()).collect();
             let hashes: Vec<_> = chunks.iter().map(|c| c.content_hash.as_deref()).collect();
-            let updated=sqlx::query(&format!("INSERT INTO {chunk_table} AS current(bank_id,document_id,chunk_id,chunk_index,chunk_text,content_hash) SELECT $1,document,id,position,text,hash FROM unnest($2::text[],$3::text[],$4::int[],$5::text[],$6::text[]) u(document,id,position,text,hash) ON CONFLICT(chunk_id) DO UPDATE SET chunk_text=EXCLUDED.chunk_text,content_hash=EXCLUDED.content_hash WHERE current.bank_id=EXCLUDED.bank_id AND current.document_id=EXCLUDED.document_id"))
+            let updated=sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunk_table} AS current(bank_id,document_id,chunk_id,chunk_index,chunk_text,content_hash) SELECT $1,document,id,position,text,hash FROM unnest($2::text[],$3::text[],$4::int[],$5::text[],$6::text[]) u(document,id,position,text,hash) ON CONFLICT(chunk_id) DO UPDATE SET chunk_text=EXCLUDED.chunk_text,content_hash=EXCLUDED.content_hash WHERE current.bank_id=EXCLUDED.bank_id AND current.document_id=EXCLUDED.document_id")))
                 .bind(bank).bind(documents).bind(chunk_ids).bind(positions).bind(texts).bind(hashes).execute(&mut **tx).await.map_err(db)?.rows_affected();
             if usize::try_from(updated).ok() != Some(chunks.len()) {
                 return Err(Error::Conflict(
@@ -207,10 +207,10 @@ impl PgStore {
             }
         }
         let kept: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_id.as_str()).collect();
-        sqlx::query(&format!("DELETE FROM {chunk_table} WHERE bank_id=$1 AND document_id=ANY($2) AND NOT(chunk_id=ANY($3))")).bind(bank).bind(&ids).bind(kept).execute(&mut **tx).await.map_err(db)?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {chunk_table} WHERE bank_id=$1 AND document_id=ANY($2) AND NOT(chunk_id=ANY($3))"))).bind(bank).bind(&ids).bind(kept).execute(&mut **tx).await.map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=ANY($2)"
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .execute(&mut **tx)
@@ -227,7 +227,7 @@ impl PgStore {
         projection: &str,
     ) -> Result<PgRow> {
         let table = s.qualify("documents");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS d
              (id, bank_id, original_text, content_hash, retain_params, tags,
               file_storage_key, file_original_name, file_content_type, created_at)
@@ -239,7 +239,7 @@ impl PgStore {
               file_content_type=EXCLUDED.file_content_type, updated_at=clock_timestamp(),
               created_at=coalesce($10,d.created_at)
              RETURNING {projection}", s.qualify("banks"),
-        ))
+        )))
         .bind(&doc.id).bind(&doc.bank_id).bind(&doc.original_text).bind(&doc.content_hash)
         .bind(doc.retain_params.as_ref().map(Json)).bind(&doc.tags)
         .bind(&doc.file_storage_key).bind(&doc.file_original_name).bind(&doc.file_content_type)
@@ -258,10 +258,10 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<DocumentVersion> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2 RETURNING content_hash,updated_at",
             s.qualify("documents")
-        )).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+        ))).bind(bank).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
         decode_version(&row)
     }
 
@@ -276,14 +276,14 @@ impl PgStore {
         id: &str,
         load_text: bool,
     ) -> Result<Option<(Document, bool)>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id,bank_id,content_hash,created_at,updated_at,retain_params,tags,
              file_storage_key,file_original_name,file_content_type,
              CASE WHEN $3 THEN original_text END AS original_text,
              original_text IS NOT NULL AS has_text
              FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .bind(load_text)
@@ -306,13 +306,13 @@ impl PgStore {
         document: &str,
         load_tail: bool,
     ) -> Result<Vec<RetainChunk>> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT chunk_id AS id,chunk_index AS index,content_hash AS hash,
              octet_length(chunk_text)>0 AS has_text,
              CASE WHEN $3 AND chunk_index >= max(chunk_index) OVER () - 1 THEN chunk_text END AS text
              FROM {} WHERE bank_id=$1 AND document_id=$2 ORDER BY chunk_index",
             s.qualify("chunks")
-        )).bind(bank).bind(document).bind(load_tail).fetch_all(&mut *self.acquire().await?).await.map_err(db)
+        ))).bind(bank).bind(document).bind(load_tail).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Read a document in its bank.
@@ -577,9 +577,9 @@ impl PgStore {
             return Ok(Vec::new());
         }
         let affected = affected_document_units_sql(s, "m.id");
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "WITH selected AS (SELECT unnest($2::text[]) AS id) {affected} ORDER BY id"
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut **tx)
@@ -614,11 +614,11 @@ impl PgStore {
         Self::delete_document_attachments_in(tx, s, bank, ids).await?;
         let docs = s.qualify("documents");
         let files = s.qualify("file_storage");
-        sqlx::query(&format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1 AND id=ANY($2)) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.file_storage_key=f.storage_key AND (d.bank_id<>$1 OR NOT(d.id=ANY($2))))"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {files} f WHERE f.storage_key IN (SELECT file_storage_key FROM {docs} WHERE bank_id=$1 AND id=ANY($2)) AND NOT EXISTS(SELECT 1 FROM {docs} d WHERE d.file_storage_key=f.storage_key AND (d.bank_id<>$1 OR NOT(d.id=ANY($2))))")))
             .bind(bank).bind(ids).execute(&mut **tx).await.map_err(db)?;
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {docs} WHERE bank_id=$1 AND id=ANY($2)"
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .execute(&mut **tx)
@@ -640,10 +640,10 @@ impl PgStore {
         if !ctx.has_tag_scope() {
             return Ok(true);
         }
-        let tags: Option<Vec<String>> = sqlx::query_scalar(&format!(
+        let tags: Option<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -707,10 +707,10 @@ impl PgStore {
         id: &str,
     ) -> Result<Vec<Chunk>> {
         let mut conn = self.acquire().await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id = $1 AND document_id = $2 ORDER BY chunk_index",
             s.qualify("chunks")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_all(&mut *conn)
@@ -731,10 +731,10 @@ impl PgStore {
         chunk: &str,
     ) -> Result<Option<Chunk>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id = $1 AND chunk_id = $2",
             s.qualify("chunks")
-        ))
+        )))
         .bind(bank)
         .bind(chunk)
         .fetch_optional(&mut *conn)
@@ -794,10 +794,10 @@ impl PgStore {
         let ids: Vec<_> = writes.iter().map(|chunk| chunk.id).collect();
         Self::prune_retain_chunks_in(tx, s, bank, document, &ids).await?;
         // D-066: independent chunk mutations invalidate concurrent retain plans.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2",
             s.qualify("documents"),
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .execute(&mut **tx)
@@ -818,7 +818,7 @@ impl PgStore {
         ids: &[&str],
     ) -> Result<()> {
         let table = s.qualify("chunks");
-        sqlx::query(&format!("DELETE FROM {table} WHERE bank_id = $1 AND document_id = $2 AND NOT(chunk_id = ANY($3))"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE bank_id = $1 AND document_id = $2 AND NOT(chunk_id = ANY($3))")))
             .bind(bank).bind(document).bind(ids).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -837,10 +837,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(());
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND document_id=$2 AND chunk_id=ANY($3)",
             s.qualify("chunks"),
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .bind(ids)
@@ -880,12 +880,12 @@ impl PgStore {
         let positions: Vec<_> = chunks.iter().map(|chunk| chunk.index).collect();
         let texts: Vec<_> = chunks.iter().map(|chunk| chunk.text).collect();
         let hashes: Vec<_> = chunks.iter().map(|chunk| chunk.hash).collect();
-        let updated = sqlx::query(&format!(
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS current (bank_id, document_id, chunk_id, chunk_index, chunk_text, content_hash)
              SELECT $1, $2, id, position, text, hash FROM unnest($3::text[], $4::int[], $5::text[], $6::text[]) u(id,position,text,hash)
              ON CONFLICT (chunk_id) DO UPDATE SET chunk_text = EXCLUDED.chunk_text, content_hash = EXCLUDED.content_hash
              WHERE current.bank_id = $1 AND current.document_id = $2",
-        )).bind(bank).bind(document).bind(&ids).bind(positions).bind(texts).bind(hashes)
+        ))).bind(bank).bind(document).bind(&ids).bind(positions).bind(texts).bind(hashes)
             .execute(&mut **tx).await.map_err(db)?.rows_affected();
         if usize::try_from(updated).ok() != Some(chunks.len()) {
             return Err(Error::Conflict(
@@ -907,10 +907,10 @@ impl PgStore {
         document: &str,
     ) -> Result<BTreeMap<i32, Option<String>>> {
         let mut conn = self.acquire().await?;
-        let hashes: Vec<(i32, Option<String>)> = sqlx::query_as(&format!(
+        let hashes: Vec<(i32, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT chunk_index, content_hash FROM {} WHERE bank_id = $1 AND document_id = $2",
             s.qualify("chunks"),
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .fetch_all(&mut *conn)
@@ -926,10 +926,10 @@ pub(crate) async fn get_document_in(
     bank: &str,
     id: &str,
 ) -> Result<Option<Document>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE bank_id = $1 AND id = $2",
         s.qualify("documents")
-    ))
+    )))
     .bind(bank)
     .bind(id)
     .fetch_optional(conn)

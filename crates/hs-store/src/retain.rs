@@ -95,11 +95,11 @@ impl PgStore {
         bank: &str,
         document: &str,
     ) -> Result<Vec<RetainedUnit>> {
-        let rows: Vec<(MemoryId,Option<String>,Option<time::OffsetDateTime>)> = sqlx::query_as(&format!(
+        let rows: Vec<(MemoryId,Option<String>,Option<time::OffsetDateTime>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id, chunk_id, mentioned_at FROM {} WHERE bank_id=$1 AND document_id=$2
              AND fact_type IN ('world','experience') ORDER BY mentioned_at NULLS LAST, created_at, id",
             s.qualify("memory_units"),
-        )).bind(bank).bind(document).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        ))).bind(bank).bind(document).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         rows.into_iter()
             .map(|(id, chunk_id, at)| {
                 Ok(RetainedUnit {
@@ -122,12 +122,12 @@ impl PgStore {
         document: &str,
     ) -> Result<Vec<RetainedChunkUnits>> {
         let rows: Vec<(Option<String>, Vec<MemoryId>, Option<time::OffsetDateTime>)> =
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT chunk_id, array_agg(id ORDER BY mentioned_at NULLS LAST, created_at, id),
                     min(mentioned_at) FROM {} WHERE bank_id=$1 AND document_id=$2
                     AND fact_type IN ('world','experience') GROUP BY chunk_id",
                 s.qualify("memory_units"),
-            ))
+            )))
             .bind(bank)
             .bind(document)
             .fetch_all(&mut *self.acquire().await?)
@@ -160,10 +160,10 @@ impl PgStore {
         if identity != Some(bank_identity) {
             return Err(Error::NotFound("Retain bank no longer exists".into()));
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT content_hash,updated_at FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(document)
         .fetch_optional(&mut **tx)
@@ -194,9 +194,9 @@ impl PgStore {
         }
         let units = s.qualify("memory_units");
         let stale = invalidate_retain_observations(tx, s, bank, ids).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2)"
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .execute(&mut **tx)
@@ -219,7 +219,7 @@ impl PgStore {
             return Ok(false);
         }
         let units = s.qualify("memory_units");
-        let reclassified: Vec<MemoryId> = sqlx::query_scalar(&format!(
+        let reclassified: Vec<MemoryId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "WITH classified AS (
                  SELECT id, tags, observation_scopes,
                  ARRAY(SELECT DISTINCT tag FROM unnest(ARRAY(
@@ -234,7 +234,7 @@ impl PgStore {
                  FROM classified c WHERE c.id=u.id RETURNING c.id,c.tags,c.new_tags,c.observation_scopes
              )
              SELECT id FROM updated WHERE tags IS DISTINCT FROM new_tags OR observation_scopes IS DISTINCT FROM $6",
-        ))
+        )))
         .bind(bank).bind(update.ids).bind(Json(update.metadata)).bind(update.remove_tags)
         .bind(update.tags).bind(update.scopes.map(Json)).fetch_all(&mut **tx).await.map_err(db)?;
         invalidate_retain_observations(tx, s, bank, &reclassified).await?;
@@ -257,7 +257,7 @@ impl PgStore {
             return Ok((Vec::new(), Vec::new()));
         }
         let table = s.qualify("entities");
-        let rows: Vec<(String, EntityId, bool)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, EntityId, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH input AS MATERIALIZED (
                 SELECT name,position,bool_or(label) OVER (PARTITION BY lower(name)) AS label
                 FROM unnest($2::text[], $3::bool[]) WITH ORDINALITY AS n(name,label,position)
@@ -275,7 +275,7 @@ impl PgStore {
                 JOIN proposed p ON lower(e.canonical_name)=lower(p.name) WHERE e.bank_id=$1
              )
              SELECT n.name,r.id,r.created FROM input n JOIN resolved r ON lower(n.name)=lower(r.canonical_name)"
-        )).bind(bank).bind(names).bind(labels).fetch_all(&mut **tx).await.map_err(db)?;
+        ))).bind(bank).bind(names).bind(labels).fetch_all(&mut **tx).await.map_err(db)?;
         let mut created = std::collections::HashSet::new();
         let mut matches = Vec::with_capacity(names.len());
         for (name, id, is_new) in rows {
@@ -287,10 +287,10 @@ impl PgStore {
         // A noncooperating writer can win ON CONFLICT after this statement's
         // snapshot. A fresh statement sees that winner without redoing inserts.
         if matches.len() != names.len() {
-            matches = sqlx::query_as(&format!(
+            matches = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT n.name,e.id FROM unnest($2::text[]) n(name)
                  JOIN {table} e ON e.bank_id=$1 AND lower(e.canonical_name)=lower(n.name)"
-            ))
+            )))
             .bind(bank)
             .bind(names)
             .fetch_all(&mut **tx)
@@ -314,11 +314,11 @@ impl PgStore {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT n.name,e.canonical_name FROM unnest($2::text[]) n(name)
              JOIN {} e ON e.bank_id=$1 AND lower(e.canonical_name)=lower(n.name) AND e.entity_kind<>'label'",
             s.qualify("entities")
-        )).bind(bank).bind(names).fetch_all(&mut *self.acquire().await?).await.map_err(db)
+        ))).bind(bank).bind(names).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Return only co-occurrence partners that can contribute to a mention's
@@ -338,7 +338,7 @@ impl PgStore {
         }
         let entities = s.qualify("entities");
         let edges = s.qualify("entity_cooccurrences");
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH near AS MATERIALIZED (
                 SELECT DISTINCT e.id,n.name FROM unnest($3::text[]) n(name)
                 JOIN {entities} e ON e.bank_id=$1 AND lower(e.canonical_name)=lower(n.name)
@@ -353,7 +353,7 @@ impl PgStore {
                 FROM (SELECT DISTINCT partner FROM matched) p
              )
              SELECT m.candidate,m.name,d.degree FROM matched m JOIN degrees d USING(partner)"
-        )).bind(bank).bind(candidates).bind(nearby).fetch_all(&mut *self.acquire().await?).await.map_err(db)
+        ))).bind(bank).bind(candidates).bind(nearby).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Probe semantic neighbors for ordered facts using borrowed embeddings.
@@ -394,17 +394,18 @@ impl PgStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 // The partial index predicate must be a query constant, not a lateral column.
                 let query = semantic_query(&units, SemanticSeeds::Proposed, 50);
-                let rows: Vec<(i64, MemoryId, f64)> = sqlx::query_as(&query)
-                    .bind(bank)
-                    .bind(vectors)
-                    .bind(positions)
-                    .bind(kind.as_str())
-                    .bind(excluded)
-                    .bind(minimum)
-                    .persistent(false)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(db)?;
+                let rows: Vec<(i64, MemoryId, f64)> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query.clone()))
+                        .bind(bank)
+                        .bind(vectors)
+                        .bind(positions)
+                        .bind(kind.as_str())
+                        .bind(excluded)
+                        .bind(minimum)
+                        .persistent(false)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(db)?;
                 for (position, other, weight) in rows {
                     neighbors.push(RetainNeighbor {
                         index: usize::try_from(position).map_err(anyhow::Error::from)?,
@@ -475,16 +476,17 @@ impl PgStore {
         let mut links = Vec::new();
         for kind in facts {
             let query = semantic_query(&units, SemanticSeeds::Committed, limit);
-            let rows: Vec<(MemoryId, MemoryId, f64)> = sqlx::query_as(&query)
-                .bind(bank)
-                .bind(seeds)
-                .bind(kind.as_str())
-                .bind(excluded)
-                .bind(minimum)
-                .persistent(false)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db)?;
+            let rows: Vec<(MemoryId, MemoryId, f64)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(query.clone()))
+                    .bind(bank)
+                    .bind(seeds)
+                    .bind(kind.as_str())
+                    .bind(excluded)
+                    .bind(minimum)
+                    .persistent(false)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db)?;
             links.extend(
                 rows.into_iter()
                     .map(|(from_unit_id, to_unit_id, weight)| NewLink {
@@ -522,7 +524,7 @@ impl PgStore {
             if dates.iter().all(Option::is_none) {
                 continue;
             }
-            let rows = sqlx::query_as(&query)
+            let rows = sqlx::query_as(sqlx::AssertSqlSafe(query.clone()))
                 .bind(bank)
                 .bind(dates)
                 .bind(kinds)
@@ -552,7 +554,7 @@ impl PgStore {
         let units = s.qualify("memory_units");
         // D-056: writers are serialized by the bank commit lock.
         let columns = LinkColumns::new(links);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {} (bank_id,from_unit_id,to_unit_id,link_type,weight)
              SELECT $6,l.from_unit_id,l.to_unit_id,l.link_type,l.weight
              FROM {LINK_ROWS}
@@ -560,7 +562,7 @@ impl PgStore {
              JOIN {units} b ON b.id=l.to_unit_id AND b.bank_id=$6
              WHERE a.id<>b.id ON CONFLICT DO NOTHING",
             s.qualify("memory_links")
-        ))
+        )))
         .bind(columns.from_ids)
         .bind(columns.to_ids)
         .bind(columns.kinds)
@@ -583,13 +585,13 @@ impl PgStore {
         bank: &str,
         operation: OperationId,
     ) -> Result<(Uuid, Option<Value>)> {
-        let row: Option<(Uuid, Option<Json<Value>>)> = sqlx::query_as(&format!(
+        let row: Option<(Uuid, Option<Json<Value>>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT b.internal_id,o.result_metadata FROM {} o
              JOIN {} b ON b.bank_id=o.bank_id
              WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.operation_type IN ('retain','batch_retain','file_convert_retain')",
             s.qualify("async_operations"),
             s.qualify("banks"),
-        ))
+        )))
         .bind(bank)
         .bind(operation)
         .fetch_optional(&mut *self.acquire().await?)
@@ -609,10 +611,10 @@ impl PgStore {
         bank: &str,
         operation: OperationId,
     ) -> Result<Option<Value>> {
-        let value: Option<Option<Json<Value>>> = sqlx::query_scalar(&format!(
+        let value: Option<Option<Json<Value>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT result_metadata FROM {} WHERE bank_id=$1 AND operation_id=$2",
             s.qualify("async_operations")
-        ))
+        )))
         .bind(bank)
         .bind(operation)
         .fetch_optional(&mut *self.acquire().await?)
@@ -632,9 +634,9 @@ impl PgStore {
         operation: OperationId,
         doc: &str,
     ) -> Result<Option<RetainPartCheckpoint>> {
-        let value: Option<Option<Json<RetainPartCheckpoint>>> = sqlx::query_scalar(&format!(
+        let value: Option<Option<Json<RetainPartCheckpoint>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT result_metadata->'retain_part_checkpoint'->$3::text FROM {} WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")
-        )).bind(bank).bind(operation).bind(doc).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
+        ))).bind(bank).bind(operation).bind(doc).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
         Ok(value.flatten().map(|value| value.0))
     }
 
@@ -650,14 +652,14 @@ impl PgStore {
         doc: &str,
         checkpoint: &RetainPartCheckpoint,
     ) -> Result<()> {
-        let changed = sqlx::query(&format!(
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET result_metadata=coalesce(result_metadata,'{{}}') ||
              jsonb_build_object('retain_chunk_progress',
                 coalesce(result_metadata->'retain_chunk_progress','{{}}') || jsonb_build_object($3::text,$4::integer),
                 'retain_part_checkpoint', coalesce(result_metadata->'retain_part_checkpoint','{{}}') || jsonb_build_object($3::text,$5::jsonb)),
              updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",
             s.qualify("async_operations")
-        )).bind(bank).bind(operation).bind(doc).bind(checkpoint.end).bind(Json(checkpoint)).execute(&mut **tx).await.map_err(db)?.rows_affected();
+        ))).bind(bank).bind(operation).bind(doc).bind(checkpoint.end).bind(Json(checkpoint)).execute(&mut **tx).await.map_err(db)?.rows_affected();
         if changed != 1 {
             return Err(Error::NotFound("Retain operation no longer exists".into()));
         }
@@ -676,7 +678,7 @@ impl PgStore {
         doc: &str,
         completed: &RetainCompleted<'_>,
     ) -> Result<()> {
-        let changed = sqlx::query(&format!(
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET result_metadata=jsonb_set(
                 (coalesce(result_metadata,'{{}}') #- ARRAY['retain_part_checkpoint',$5::text]) || $3::jsonb ||
                 jsonb_build_object('retain_unit_ids', coalesce(result_metadata->'retain_unit_ids','{{}}') || jsonb_build_object($5::text,$6::jsonb),
@@ -688,7 +690,7 @@ impl PgStore {
                     ELSE coalesce(result_metadata->'facts_committed_document_ids','[]') || $4::jsonb END
               ), updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",
             s.qualify("async_operations")
-        )).bind(bank).bind(operation).bind(Json(json!({"facts_committed":true,"unit_ids_count":completed.unit_ids.iter().map(Vec::len).sum::<usize>()})))
+        ))).bind(bank).bind(operation).bind(Json(json!({"facts_committed":true,"unit_ids_count":completed.unit_ids.iter().map(Vec::len).sum::<usize>()})))
             .bind(Json(json!([doc]))).bind(doc).bind(Json(completed.unit_ids)).bind(Json(completed.written)).bind(Json(&completed.ann)).execute(&mut **tx).await.map_err(db)?.rows_affected();
         if changed != 1 {
             return Err(Error::NotFound("Retain operation no longer exists".into()));
@@ -723,7 +725,7 @@ impl PgStore {
         operation: OperationId,
         doc: &str,
     ) -> Result<()> {
-        let changed = sqlx::query(&format!("UPDATE {} SET result_metadata=result_metadata #- ARRAY['retain_ann_pending',$3::text],updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=result_metadata #- ARRAY['retain_ann_pending',$3::text],updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))))
             .bind(bank).bind(operation).bind(doc).execute(&mut **tx).await.map_err(db)?.rows_affected();
         if changed != 1 {
             return Err(Error::NotFound("Retain operation no longer exists".into()));
@@ -860,9 +862,9 @@ pub(crate) async fn invalidate_retain_observations(
         return Ok(Vec::new());
     }
     let units = s.qualify("memory_units");
-    let stale: Vec<MemoryId> = sqlx::query_scalar(&format!(
+    let stale: Vec<MemoryId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {units} WHERE bank_id=$1 AND fact_type='observation' AND source_memory_ids && $2"
-        )).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?;
+        ))).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?;
     invalidate_known_observations(tx, s, bank, &stale).await?;
     Ok(stale)
 }
@@ -876,22 +878,22 @@ pub(crate) async fn invalidate_known_observations(
     let units = s.qualify("memory_units");
     if !stale.is_empty() {
         archive_units(tx, s, bank, stale, Some("source_updated")).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
             s.qualify("observation_history")
-        ))
+        )))
         .bind(bank)
         .bind(stale)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH removed AS (
                     DELETE FROM {units} WHERE bank_id=$1 AND id=ANY($2) RETURNING source_memory_ids
                  )
                  UPDATE {units} SET consolidated_at=NULL WHERE bank_id=$1
                  AND id IN (SELECT unnest(source_memory_ids) FROM removed)"
-        ))
+        )))
         .bind(bank)
         .bind(stale)
         .execute(&mut **tx)
@@ -961,12 +963,13 @@ mod plan_benchmarks {
                   coalesce((SELECT jsonb_agg(to_jsonb(u)) FROM unit_rows u),'[]') FROM doc d",
             docs=s.qualify("documents"), chunks=s.qualify("chunks"), units=s.qualify("memory_units")
         );
-        let (doc, present, chunks, mut units): SnapshotRow = sqlx::query_as(&sql)
-            .bind(document)
-            .bind(tail)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+        let (doc, present, chunks, mut units): SnapshotRow =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(document)
+                .bind(tail)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         units.0.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
         (doc.0, present, chunks.0, units.0)
     }
@@ -989,15 +992,15 @@ mod plan_benchmarks {
             .unwrap();
         for count in [4, 100, 1000] {
             let doc = format!("doc{count}");
-            sqlx::query(&format!("INSERT INTO {}(id,bank_id,original_text) VALUES($1,'bank',repeat('Compiler source evidence. ',$2))",schema.qualify("documents")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,original_text) VALUES($1,'bank',repeat('Compiler source evidence. ',$2))",schema.qualify("documents"))))
                 .bind(&doc).bind(count*40).execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("INSERT INTO {}(chunk_id,document_id,bank_id,chunk_index,chunk_text,content_hash)
-                SELECT $1||'_'||n,$1,'bank',n,repeat('Compiler evidence. ',40),'hash'||n FROM generate_series(0,$2-1) n",schema.qualify("chunks")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(chunk_id,document_id,bank_id,chunk_index,chunk_text,content_hash)
+                SELECT $1||'_'||n,$1,'bank',n,repeat('Compiler evidence. ',40),'hash'||n FROM generate_series(0,$2-1) n",schema.qualify("chunks"))))
                 .bind(&doc).bind(count).execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("INSERT INTO {}(bank_id,document_id,chunk_id,text,mentioned_at)
-                SELECT 'bank',$1,$1||'_'||n,'source fact',now() FROM generate_series(0,$2-1) n CROSS JOIN generate_series(1,5)",schema.qualify("memory_units")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,document_id,chunk_id,text,mentioned_at)
+                SELECT 'bank',$1,$1||'_'||n,'source fact',now() FROM generate_series(0,$2-1) n CROSS JOIN generate_series(1,5)",schema.qualify("memory_units"))))
                 .bind(&doc).bind(count).execute(store.pool()).await.unwrap();
-            sqlx::query(&format!("INSERT INTO {}(bank_id,document_id,chunk_id,text) VALUES('bank',$1,NULL,'unassigned')",schema.qualify("memory_units")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,document_id,chunk_id,text) VALUES('bank',$1,NULL,'unassigned')",schema.qualify("memory_units"))))
                 .bind(&doc).execute(store.pool()).await.unwrap();
             for tail in [false, true] {
                 let mut times = [Vec::new(), Vec::new()];
@@ -1055,10 +1058,10 @@ mod plan_benchmarks {
                 );
             }
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1090,7 +1093,7 @@ mod transfer_temporal_benchmark {
             .unwrap();
         let units = s.qualify("memory_units");
         // Mixed date precedence, duplicate timestamps, nulls and two fact types.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {units}(bank_id,text,fact_type,occurred_start,mentioned_at,event_date)
             SELECT $1,'fact '||n,CASE WHEN n%5=0 THEN 'experience' ELSE 'world' END,
             CASE WHEN n%4=0 THEN t END,
@@ -1098,18 +1101,18 @@ mod transfer_temporal_benchmark {
             CASE WHEN n%4<>3 THEN t+interval '30 minutes' END
             FROM generate_series(1,30000) n CROSS JOIN LATERAL
             (SELECT '2025-01-01'::timestamptz + (n/5)*interval '1 hour' AS t) d"
-        ))
+        )))
         .bind(bank)
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!("ANALYZE {units}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {units}")))
             .execute(store.pool())
             .await
             .unwrap();
-        let ids: Vec<MemoryId> = sqlx::query_scalar(&format!(
+        let ids: Vec<MemoryId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {units} WHERE bank_id=$1 ORDER BY id LIMIT 500"
-        ))
+        )))
         .bind(bank)
         .fetch_all(store.pool())
         .await
@@ -1131,13 +1134,14 @@ mod transfer_temporal_benchmark {
         for round in 0..4 {
             for old in [round % 2 == 0, round % 2 != 0] {
                 let start = Instant::now();
-                let rows: Vec<(MemoryId, MemoryId, f64)> =
-                    sqlx::query_as(if old { &before } else { &after })
-                        .bind(bank)
-                        .bind(&ids)
-                        .fetch_all(store.pool())
-                        .await
-                        .unwrap();
+                let rows: Vec<(MemoryId, MemoryId, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(
+                    (if old { &before } else { &after }).clone(),
+                ))
+                .bind(bank)
+                .bind(&ids)
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
                 let elapsed = start.elapsed();
                 assert!(rows.len() > 500, "fixture must produce temporal edges");
                 assert_eq!(&rows, expected.get_or_insert_with(|| rows.clone()));
@@ -1158,10 +1162,10 @@ mod transfer_temporal_benchmark {
             indexed[1],
             expected.unwrap().len()
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(s.as_str())
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

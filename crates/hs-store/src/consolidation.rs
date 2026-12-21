@@ -118,10 +118,10 @@ impl PgStore {
             return Ok(Vec::new());
         }
         let mut conn = self.acquire().await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {CONSOLIDATION_COLUMNS} FROM {} m WHERE m.bank_id=$1 AND m.id=ANY($2)",
             s.qualify("memory_units")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -170,7 +170,7 @@ impl PgStore {
         } else {
             ""
         };
-        let rows = sqlx::query(&format!("SELECT id,text,occurred_start,occurred_end,mentioned_at FROM {} WHERE bank_id=$1 AND id=ANY($2){empty}",s.qualify("memory_units")))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id,text,occurred_start,occurred_end,mentioned_at FROM {} WHERE bank_id=$1 AND id=ANY($2){empty}",s.qualify("memory_units"))))
             .bind(bank).bind(ids).fetch_all(&mut *conn).await.map_err(db)?;
         rows.iter().map(decode_evidence).collect()
     }
@@ -192,7 +192,7 @@ impl PgStore {
             return Ok(Vec::new());
         }
         let mut conn = self.acquire().await?;
-        let rows=sqlx::query(&format!("SELECT id,left(text,$3) AS text,octet_length(text) AS full_bytes,occurred_start,occurred_end,mentioned_at FROM {} WHERE bank_id=$1 AND id=ANY($2)",s.qualify("memory_units")))
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id,left(text,$3) AS text,octet_length(text) AS full_bytes,occurred_start,occurred_end,mentioned_at FROM {} WHERE bank_id=$1 AND id=ANY($2)",s.qualify("memory_units"))))
             .bind(bank).bind(ids).bind(chars).fetch_all(&mut *conn).await.map_err(db)?;
         rows.iter()
             .map(|row| {
@@ -332,7 +332,7 @@ impl PgStore {
         let query = format!(
             "{inputs} SELECT p.id AS fact,h.id AS observation,h.arm {search_sql} ORDER BY p.ord,h.arm,h.score DESC,h.id"
         );
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
             .persistent(false)
             .bind(bank)
             .bind(ids)
@@ -375,7 +375,7 @@ impl PgStore {
         scope: &[String],
         cap: i64,
     ) -> Result<i64> {
-        sqlx::query_scalar(&format!("SELECT count(*) FROM (SELECT 1 FROM {} WHERE bank_id=$1 AND fact_type='observation' AND tags @> $2::varchar[] AND tags <@ $2::varchar[] LIMIT $3) scoped",s.qualify("memory_units")))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM (SELECT 1 FROM {} WHERE bank_id=$1 AND fact_type='observation' AND tags @> $2::varchar[] AND tags <@ $2::varchar[] LIMIT $3) scoped",s.qualify("memory_units"))))
             .bind(bank).bind(scope).bind(cap).fetch_one(conn).await.map_err(db)
     }
 
@@ -419,7 +419,7 @@ impl PgStore {
                 AND (p.excluded IS NULL OR m.id<>p.excluded) AND m.embedding IS NOT NULL
                 AND (m.embedding OPERATOR(public.<=>) p.embedding)<=1-$4::float8
                 ORDER BY m.embedding OPERATOR(public.<=>) p.embedding LIMIT 1) h ON true ORDER BY p.ord");
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
             .persistent(false)
             .bind(bank)
             .bind(scope)
@@ -484,7 +484,7 @@ impl PgStore {
             && request.caller_requested
             && request.observation_scopes.is_none()
             && request.pending_refresh_tags.is_empty();
-        let existing: Option<ExistingConsolidation> = sqlx::query_as(&format!("SELECT operation_id,task_payload,serialization_key,status='processing' AS processing FROM {table} WHERE bank_id=$1 AND operation_type='consolidation' AND task_payload IS NOT NULL AND NOT coalesce(task_payload ? 'round_outcome',false) AND (status='pending' OR ($2 AND status='processing' AND coalesce(task_payload->>'caller_requested','false')='true' AND coalesce(task_payload->'observation_scopes','null'::jsonb)='null'::jsonb)) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE"))
+        let existing: Option<ExistingConsolidation> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT operation_id,task_payload,serialization_key,status='processing' AS processing FROM {table} WHERE bank_id=$1 AND operation_type='consolidation' AND task_payload IS NOT NULL AND NOT coalesce(task_payload ? 'round_outcome',false) AND (status='pending' OR ($2 AND status='processing' AND coalesce(task_payload->>'caller_requested','false')='true' AND coalesce(task_payload->'observation_scopes','null'::jsonb)='null'::jsonb)) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE")))
             .bind(bank).bind(join_running).fetch_optional(&mut **tx).await.map_err(db)?;
         if let Some(ExistingConsolidation {
             operation_id: id,
@@ -511,7 +511,7 @@ impl PgStore {
             {
                 return Ok((id, true));
             }
-            sqlx::query(&format!("UPDATE {table} SET task_payload=$3,serialization_key='consolidation',updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET task_payload=$3,serialization_key='consolidation',updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2")))
                 .bind(bank).bind(id).bind(Json(merged)).execute(&mut **tx).await.map_err(db)?;
             return Ok((id, true));
         }
@@ -576,14 +576,14 @@ impl PgStore {
         let persisted = if let Some(tags) = tags {
             // The operation lock depends on the bank incarnation's key-share lock.
             // Retain the bank-missing error even when the operation has disappeared.
-            let (valid, persisted): (bool, Option<bool>) = sqlx::query_as(&format!(
+            let (valid, persisted): (bool, Option<bool>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "WITH bank_row AS MATERIALIZED (SELECT internal_id FROM {} WHERE bank_id=$1 FOR KEY SHARE),
                  job AS MATERIALIZED (SELECT coalesce(o.task_payload->'pending_refresh_tags','[]'::jsonb) @> to_jsonb($4::text[]) AS persisted
                      FROM {operations} o JOIN bank_row b ON b.internal_id=$3
                      WHERE {active} FOR UPDATE OF o)
                  SELECT EXISTS(SELECT 1 FROM bank_row WHERE internal_id=$3), (SELECT persisted FROM job)",
                 s.qualify("banks")
-            )).bind(bank).bind(operation).bind(identity).bind(tags).fetch_one(&mut **tx).await.map_err(db)?;
+            ))).bind(bank).bind(operation).bind(identity).bind(tags).fetch_one(&mut **tx).await.map_err(db)?;
             if !valid {
                 return Err(Error::NotFound(
                     "Consolidation bank no longer exists".into(),
@@ -593,9 +593,9 @@ impl PgStore {
         } else {
             // The simpler two-statement guard is faster for tag-free jobs.
             require_consolidation_bank(tx, s, bank, identity).await?;
-            sqlx::query_scalar(&format!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT false FROM {operations} o WHERE {active} FOR UPDATE OF o"
-            ))
+            )))
             .bind(bank)
             .bind(operation)
             .fetch_optional(&mut **tx)
@@ -629,7 +629,7 @@ impl PgStore {
         tags: &[String],
     ) -> Result<()> {
         if !tags.is_empty() {
-            sqlx::query(&format!("UPDATE {} SET task_payload=jsonb_set(task_payload,'{{pending_refresh_tags}}',to_jsonb(ARRAY(SELECT DISTINCT tag FROM unnest(ARRAY(SELECT jsonb_array_elements_text(coalesce(task_payload->'pending_refresh_tags','[]'::jsonb))) || $3::text[]) tag ORDER BY tag))),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND NOT coalesce(task_payload->'pending_refresh_tags','[]'::jsonb) @> to_jsonb($3::text[])",s.qualify("async_operations")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET task_payload=jsonb_set(task_payload,'{{pending_refresh_tags}}',to_jsonb(ARRAY(SELECT DISTINCT tag FROM unnest(ARRAY(SELECT jsonb_array_elements_text(coalesce(task_payload->'pending_refresh_tags','[]'::jsonb))) || $3::text[]) tag ORDER BY tag))),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND NOT coalesce(task_payload->'pending_refresh_tags','[]'::jsonb) @> to_jsonb($3::text[])",s.qualify("async_operations"))))
                 .bind(bank).bind(operation).bind(tags).execute(&mut **tx).await.map_err(db)?;
         }
         Ok(())
@@ -655,7 +655,7 @@ impl PgStore {
                 "UPDATE {table} SET consolidation_failed_at=clock_timestamp() WHERE bank_id=$1 AND id=ANY($2) AND consolidated_at IS NULL AND consolidation_failed_at IS NULL AND $3::bigint IS NULL"
             )
         };
-        let failed:i64=sqlx::query_scalar(&format!("WITH prior AS MATERIALIZED (SELECT count(*) AS failed FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND consolidation_failed_at IS NOT NULL), changed AS ({query} RETURNING consolidation_failed_at) SELECT (SELECT failed FROM prior)+(SELECT count(*) FROM changed WHERE consolidation_failed_at IS NOT NULL)"))
+        let failed:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH prior AS MATERIALIZED (SELECT count(*) AS failed FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND consolidation_failed_at IS NOT NULL), changed AS ({query} RETURNING consolidation_failed_at) SELECT (SELECT failed FROM prior)+(SELECT count(*) FROM changed WHERE consolidation_failed_at IS NOT NULL)")))
             .bind(bank).bind(ids).bind(outage_limit).fetch_one(&mut **tx).await.map_err(db)?;
         u64::try_from(failed).map_err(|error| anyhow::Error::from(error).into())
     }
@@ -747,7 +747,7 @@ impl PgStore {
         operation: OperationId,
         outcome: &Value,
     ) -> Result<()> {
-        sqlx::query(&format!("UPDATE {} SET task_payload=jsonb_set(task_payload,'{{round_outcome}}',$3),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET task_payload=jsonb_set(task_payload,'{{round_outcome}}',$3),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))))
                 .bind(bank).bind(operation).bind(Json(outcome)).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -761,10 +761,10 @@ impl PgStore {
         bank: &str,
         at: Timestamp,
     ) -> Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET last_consolidated_at=$2 WHERE bank_id=$1",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .bind(to_pg_time(at)?)
         .execute(&mut **tx)
@@ -803,7 +803,7 @@ async fn check_snapshot(
         .chain(observations)
         .map(|unit| unit.id)
         .collect();
-    let rows = sqlx::query(&format!("SELECT id,updated_at,consolidated_at IS NULL AND consolidation_failed_at IS NULL AS pending,fact_type FROM {} WHERE bank_id=$1 AND id=ANY($2) ORDER BY id {lock}",s.qualify("memory_units")))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id,updated_at,consolidated_at IS NULL AND consolidation_failed_at IS NULL AS pending,fact_type FROM {} WHERE bank_id=$1 AND id=ANY($2) ORDER BY id {lock}",s.qualify("memory_units"))))
             .bind(bank).bind(&ids).fetch_all(conn).await.map_err(db)?;
     let mut versions = std::collections::HashMap::with_capacity(rows.len());
     for row in &rows {

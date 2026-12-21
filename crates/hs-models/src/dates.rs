@@ -97,7 +97,7 @@ impl Text2Date {
                 "text2date weights exceed the supported size".into(),
             ));
         }
-        if checksum.is_some_and(|expected| format!("{:x}", Sha256::digest(&data)) != expected) {
+        if checksum.is_some_and(|expected| hex::encode(Sha256::digest(&data)) != expected) {
             return Err(Error::BadRequest(
                 "text2date weights checksum mismatch".into(),
             ));

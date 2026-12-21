@@ -505,10 +505,10 @@ async fn direct_retain_shares_http_admission() {
 
 async fn cleanup(state: &AppState) {
     state.shutdown().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(&state.config.database_schema)
-    ))
+    )))
     .execute(state.store.pool())
     .await
     .unwrap();
@@ -653,22 +653,22 @@ async fn benchmark_mcp_endpoints_and_resolution() {
         // Same alias, canonical ID, and cross-bank are all evaluated with a large bank directory.
         let banks = schema.qualify("banks");
         let aliases = schema.qualify("bank_aliases");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {banks} (bank_id) SELECT 'bank-'||i FROM generate_series(1,10000) i"
-        ))
+        )))
         .execute(state.store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!("INSERT INTO {aliases} (alias,bank_id) SELECT 'alias-'||i,'bank-'||i FROM generate_series(1,10000) i")).execute(state.store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {aliases} (alias,bank_id) SELECT 'alias-'||i,'bank-'||i FROM generate_series(1,10000) i"))).execute(state.store.pool()).await.unwrap();
         // Collision verifies alias precedence even on legacy data.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {aliases} (alias,bank_id) VALUES ('bench','bank-3')"
-        ))
+        )))
         .execute(state.store.pool())
         .await
         .unwrap();
         for table in [&banks, &aliases] {
-            sqlx::query(&format!("ANALYZE {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
                 .execute(state.store.pool())
                 .await
                 .unwrap();
@@ -684,16 +684,17 @@ async fn benchmark_mcp_endpoints_and_resolution() {
         );
         let mut conn = state.store.pool().acquire().await.unwrap();
         for key in ["alias-5000", "bank-5000", "missing", "bench"] {
-            let expected = sqlx::query_as::<_, (String, Uuid, String)>(&baseline)
-                .bind(key)
-                .fetch_optional(&mut *conn)
-                .await
-                .unwrap();
+            let expected =
+                sqlx::query_as::<_, (String, Uuid, String)>(sqlx::AssertSqlSafe(baseline.clone()))
+                    .bind(key)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .unwrap();
             let mut timings = Vec::new();
             for query in [&baseline, &reduced, &union] {
                 assert_eq!(
                     expected,
-                    sqlx::query_as::<_, (String, Uuid, String)>(query)
+                    sqlx::query_as::<_, (String, Uuid, String)>(sqlx::AssertSqlSafe(query.clone()))
                         .bind(key)
                         .fetch_optional(&mut *conn)
                         .await
@@ -703,11 +704,13 @@ async fn benchmark_mcp_endpoints_and_resolution() {
                 for _ in 0..100 {
                     let start = Instant::now();
                     black_box(
-                        sqlx::query_as::<_, (String, Uuid, String)>(query)
-                            .bind(key)
-                            .fetch_optional(&mut *conn)
-                            .await
-                            .unwrap(),
+                        sqlx::query_as::<_, (String, Uuid, String)>(sqlx::AssertSqlSafe(
+                            query.clone(),
+                        ))
+                        .bind(key)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .unwrap(),
                     );
                     times.push(start.elapsed());
                 }
@@ -733,38 +736,41 @@ async fn benchmark_mcp_endpoints_and_resolution() {
             let mut d = Vec::new();
             for _ in 0..80 {
                 let start = Instant::now();
-                let identity = sqlx::query_as::<_, Identity>(&reduced)
+                let identity = sqlx::query_as::<_, Identity>(sqlx::AssertSqlSafe(reduced.clone()))
                     .bind(key)
                     .fetch_optional(&mut *conn)
                     .await
                     .unwrap();
                 let expected = if let Some((id, internal, kind)) = identity {
-                    let (name, disposition, mission) = sqlx::query_as::<_, Profile>(&profile)
-                        .bind(&id)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap();
+                    let (name, disposition, mission) =
+                        sqlx::query_as::<_, Profile>(sqlx::AssertSqlSafe(profile.clone()))
+                            .bind(&id)
+                            .fetch_one(&mut *conn)
+                            .await
+                            .unwrap();
                     Some((id, internal, kind, name, disposition, mission))
                 } else {
                     None
                 };
                 a.push(start.elapsed());
                 let start = Instant::now();
-                let actual = sqlx::query_as::<_, IdentityProfile>(&fused_profile)
-                    .bind(key)
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .unwrap();
+                let actual = sqlx::query_as::<_, IdentityProfile>(sqlx::AssertSqlSafe(
+                    fused_profile.clone(),
+                ))
+                .bind(key)
+                .fetch_optional(&mut *conn)
+                .await
+                .unwrap();
                 b.push(start.elapsed());
                 assert_eq!(expected, actual);
                 let start = Instant::now();
-                let identity = sqlx::query_as::<_, Identity>(&reduced)
+                let identity = sqlx::query_as::<_, Identity>(sqlx::AssertSqlSafe(reduced.clone()))
                     .bind(key)
                     .fetch_optional(&mut *conn)
                     .await
                     .unwrap();
                 let expected = if let Some((id, internal, kind)) = identity {
-                    let raw: Value = sqlx::query_scalar(&config)
+                    let raw: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(config.clone()))
                         .bind(&id)
                         .fetch_one(&mut *conn)
                         .await
@@ -775,11 +781,13 @@ async fn benchmark_mcp_endpoints_and_resolution() {
                 };
                 c.push(start.elapsed());
                 let start = Instant::now();
-                let actual = sqlx::query_as::<_, (String, Uuid, String, Value)>(&fused_config)
-                    .bind(key)
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .unwrap();
+                let actual = sqlx::query_as::<_, (String, Uuid, String, Value)>(
+                    sqlx::AssertSqlSafe(fused_config.clone()),
+                )
+                .bind(key)
+                .fetch_optional(&mut *conn)
+                .await
+                .unwrap();
                 d.push(start.elapsed());
                 assert_eq!(actual, expected);
             }

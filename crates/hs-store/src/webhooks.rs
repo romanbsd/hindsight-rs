@@ -93,11 +93,11 @@ impl PgStore {
         page: Page,
     ) -> Result<Paged<Webhook>> {
         let mut conn = self.acquire().await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id IS NOT DISTINCT FROM $1
             ORDER BY id LIMIT $2 OFFSET $3",
             s.qualify("webhooks")
-        ))
+        )))
         .bind(bank)
         .bind(page.limit + 1)
         .bind(page.offset)
@@ -119,10 +119,10 @@ impl PgStore {
         offset: i64,
     ) -> Result<(i64, Vec<Webhook>)> {
         let table = s.qualify("webhooks");
-        let rows = sqlx::query(&format!("SELECT c.total,p.*,p.id IS NOT NULL AS present FROM
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT c.total,p.*,p.id IS NOT NULL AS present FROM
             (SELECT count(*) AS total FROM {table} WHERE bank_id=$1) c
             LEFT JOIN (SELECT * FROM {table} WHERE bank_id=$1 ORDER BY created_at,id LIMIT $2 OFFSET $3) p ON true
-            ORDER BY p.created_at,p.id"))
+            ORDER BY p.created_at,p.id")))
             .bind(bank).bind(limit).bind(offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         let page = crate::http_reads::decode_counted_page(&rows, decode_webhook)?;
         Ok((page.total, page.items))
@@ -140,7 +140,7 @@ impl PgStore {
         patch: &WebhookPatch,
     ) -> Result<Option<Webhook>> {
         let mut conn = self.acquire().await?;
-        let row = sqlx::query(&format!("UPDATE {} SET url=coalesce($3,url),secret=CASE WHEN $4 THEN $5 ELSE secret END,event_types=coalesce($6,event_types),enabled=coalesce($7,enabled),http_config=coalesce($8,http_config),updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2 RETURNING *",s.qualify("webhooks")))
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET url=coalesce($3,url),secret=CASE WHEN $4 THEN $5 ELSE secret END,event_types=coalesce($6,event_types),enabled=coalesce($7,enabled),http_config=coalesce($8,http_config),updated_at=clock_timestamp() WHERE bank_id=$1 AND id=$2 RETURNING *",s.qualify("webhooks"))))
             .bind(bank).bind(id).bind(&patch.url).bind(patch.secret.is_some())
             .bind(patch.secret.as_ref().and_then(|value|value.as_ref()))
             .bind(&patch.event_types).bind(patch.enabled).bind(patch.http_config.as_ref().map(Json))
@@ -169,14 +169,14 @@ impl PgStore {
         };
         let table = s.qualify("async_operations");
         let hooks = s.qualify("webhooks");
-        let rows = sqlx::query(&format!("SELECT deliveries.* FROM {hooks} h LEFT JOIN LATERAL (
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT deliveries.* FROM {hooks} h LEFT JOIN LATERAL (
             SELECT operation_id,task_payload->>'event_id' AS event_id,coalesce(task_payload->>'url',h.url) AS url,
             coalesce(task_payload->>'event_type',task_payload->>'event','') AS event_type,status,retry_count,next_retry_at,error_message,
             result_metadata->'last_status_code' AS last_status_code,{body} AS last_response_body,
             result_metadata->>'last_attempt_at' AS last_attempt_at,created_at,updated_at
             FROM {table} WHERE bank_id=$1 AND operation_type='webhook_delivery' AND task_payload->>'webhook_id'=$2::uuid::text
             AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,operation_id DESC LIMIT $4
-            ) deliveries ON true WHERE h.bank_id=$1 AND h.id=$2 ORDER BY deliveries.created_at DESC,deliveries.operation_id DESC"))
+            ) deliveries ON true WHERE h.bank_id=$1 AND h.id=$2 ORDER BY deliveries.created_at DESC,deliveries.operation_id DESC")))
             .bind(bank).bind(id).bind(cursor.map(crate::to_pg_time).transpose()?).bind(limit)
             .fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         if rows.is_empty() {
@@ -239,10 +239,10 @@ impl PgStore {
         id: Uuid,
     ) -> Result<Option<WebhookDestination>> {
         let mut conn = self.acquire().await?;
-        let row: Option<(String, Option<String>, Json<JsonObject>)> = sqlx::query_as(&format!(
+        let row: Option<(String, Option<String>, Json<JsonObject>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT url,secret,http_config FROM {} WHERE id=$1 AND enabled AND (bank_id=$2 OR bank_id IS NULL)",
             s.qualify("webhooks")
-        ))
+        )))
         .bind(id).bind(bank).fetch_optional(&mut *conn).await.map_err(db)?;
         Ok(
             row.map(|(url, secret, Json(http_config))| WebhookDestination {
@@ -303,10 +303,10 @@ impl PgStore {
         id: Uuid,
     ) -> Result<bool> {
         let mut conn = self.acquire().await?;
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id IS NOT DISTINCT FROM $1 AND id=$2",
             s.qualify("webhooks")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .execute(&mut *conn)
@@ -387,7 +387,7 @@ impl PgStore {
         let mut groups: BTreeMap<_, Vec<_>> =
             names.iter().map(|&name| (name, Vec::new())).collect();
         let distinct: Vec<_> = groups.keys().copied().collect();
-        let rows: Vec<(String, Uuid)> = sqlx::query_as(&format!("SELECT input.event,w.id FROM unnest($2::text[]) input(event) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.event,w.id",s.qualify("webhooks")))
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT input.event,w.id FROM unnest($2::text[]) input(event) JOIN {} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.event,w.id",s.qualify("webhooks"))))
             .bind(bank).bind(&distinct).fetch_all(&mut **tx).await.map_err(db)?;
         for (name, id) in rows {
             groups
@@ -516,7 +516,7 @@ impl PgStore {
         // Async retain exposes its parent receipt. Correlate delivery to that
         // receipt while leaving the child operation's durable commit fence intact.
         let source = if let Some(id) = source {
-            let parent:Option<Option<String>>=sqlx::query_scalar(&format!("SELECT result_metadata->>'parent_operation_id' FROM {} WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+            let parent:Option<Option<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT result_metadata->>'parent_operation_id' FROM {} WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             parent
                 .flatten()
                 .and_then(|value| Uuid::parse_str(&value).ok())
@@ -525,7 +525,7 @@ impl PgStore {
             None
         };
         let ids: Vec<_> = documents.iter().map(|(id, _)| *id).collect();
-        let counts:std::collections::HashMap<String,i64>=sqlx::query_as::<_,(String,i64)>(&format!("SELECT document_id,count(*) FROM {} WHERE bank_id=$1 AND document_id=ANY($2) GROUP BY document_id",s.qualify("memory_units"))).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?.into_iter().collect();
+        let counts:std::collections::HashMap<String,i64>=sqlx::query_as::<_,(String,i64)>(sqlx::AssertSqlSafe(format!("SELECT document_id,count(*) FROM {} WHERE bank_id=$1 AND document_id=ANY($2) GROUP BY document_id",s.qualify("memory_units")))).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?.into_iter().collect();
         let mut tasks = Vec::new();
         let mut bytes = 0usize;
         for (document, tags) in documents {
@@ -619,13 +619,13 @@ async fn upsert_webhook_in(
     hook: &Webhook,
 ) -> Result<Webhook> {
     let table = s.qualify("webhooks");
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS current (id,bank_id,url,secret,event_types,enabled,http_config)
              VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET url=EXCLUDED.url,secret=EXCLUDED.secret,
              event_types=EXCLUDED.event_types,enabled=EXCLUDED.enabled,http_config=EXCLUDED.http_config,
              updated_at=clock_timestamp()
              WHERE current.bank_id IS NOT DISTINCT FROM EXCLUDED.bank_id RETURNING *",
-        )).bind(hook.id).bind(&hook.bank_id).bind(&hook.url).bind(&hook.secret).bind(&hook.event_types)
+        ))).bind(hook.id).bind(&hook.bank_id).bind(&hook.url).bind(&hook.secret).bind(&hook.event_types)
             .bind(hook.enabled).bind(Json(&hook.http_config)).fetch_optional(conn).await.map_err(db)?
             .ok_or_else(|| Error::Conflict("Webhook ID is already in use".into()))?;
     decode_webhook(&row)
@@ -637,10 +637,10 @@ async fn get_webhook_in(
     bank: Option<&str>,
     id: Uuid,
 ) -> Result<Option<Webhook>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE bank_id IS NOT DISTINCT FROM $1 AND id=$2",
         s.qualify("webhooks")
-    ))
+    )))
     .bind(bank)
     .bind(id)
     .fetch_optional(conn)
@@ -683,16 +683,16 @@ mod pass2_bench {
         let name = format!("hs13p2_hook_{}", Uuid::new_v4().simple());
         let s = Schema::new(&name).unwrap();
         let table = s.qualify("webhooks");
-        sqlx::raw_sql(&format!("CREATE SCHEMA {}; CREATE TABLE {table} (id uuid, enabled bool, bank_id text, event_types text[])",crate::quote_ident(&name))).execute(store.pool()).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {}; CREATE TABLE {table} (id uuid, enabled bool, bank_id text, event_types text[])",crate::quote_ident(&name)))).execute(store.pool()).await.unwrap();
         let names = vec!["memory_defense.triggered"; 256];
         let data = vec!["fixture detector"; 20];
         for recipient_count in [0, 2, 10] {
-            sqlx::query(&format!("TRUNCATE {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("TRUNCATE {table}")))
                 .execute(store.pool())
                 .await
                 .unwrap();
             for _ in 0..recipient_count {
-                sqlx::query(&format!("INSERT INTO {table} VALUES(gen_random_uuid(),true,'bench',ARRAY['memory_defense.triggered'])")).execute(store.pool()).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table} VALUES(gen_random_uuid(),true,'bench',ARRAY['memory_defense.triggered'])"))).execute(store.pool()).await.unwrap();
             }
             let mut samples = [vec![], vec![]];
             for round in 0..7 {
@@ -715,7 +715,7 @@ mod pass2_bench {
                         for _ in &names {
                             std::hint::black_box(serde_json::to_value(&data).unwrap());
                         }
-                        let rows:Vec<(i64,Uuid)>=sqlx::query_as(&format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {table} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id"))
+                        let rows:Vec<(i64,Uuid)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT input.position,w.id FROM unnest($2::text[]) WITH ORDINALITY input(event,position) JOIN {table} w ON w.enabled AND (w.bank_id IS NULL OR w.bank_id=$1) AND (cardinality(w.event_types)=0 OR input.event=ANY(w.event_types)) ORDER BY input.position,w.id")))
                             .bind("bench").bind(&names).fetch_all(&mut *tx).await.unwrap();
                         rows.len()
                     };
@@ -732,10 +732,10 @@ mod pass2_bench {
                 samples[0][3], samples[1][3]
             );
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -821,9 +821,9 @@ mod pass2_bench {
                             .unwrap();
                     }
                     samples[usize::from(new)].push(start.elapsed());
-                    let (rows,events):(i64,i64)=sqlx::query_as(&format!("SELECT count(*),count(DISTINCT task_payload->>'event_id') FROM {operations}")).fetch_one(store.pool()).await.unwrap();
+                    let (rows,events):(i64,i64)=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*),count(DISTINCT task_payload->>'event_id') FROM {operations}"))).fetch_one(store.pool()).await.unwrap();
                     assert_eq!((rows, events), (i64::from(count) * 8, i64::from(count)));
-                    sqlx::query(&format!("DELETE FROM {operations}"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {operations}")))
                         .execute(store.pool())
                         .await
                         .unwrap();
@@ -840,10 +840,10 @@ mod pass2_bench {
                 (count * 8).min(512)
             );
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

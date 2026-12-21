@@ -111,10 +111,10 @@ async fn set_model(
     model: &str,
 ) -> Result<()> {
     let literal = sql_literal(conn, model).await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "COMMENT ON COLUMN {}.{NEXT} IS {literal}",
         s.qualify(table.name())
-    ))
+    )))
     .execute(conn)
     .await
     .map_err(db)?;
@@ -129,7 +129,7 @@ async fn install_function(
     // The SQL body contains quoted user values. Use a generated dollar-quote
     // delimiter that cannot collide with those values.
     let delimiter = format!("$h{}$", Uuid::new_v4().simple());
-    sqlx::raw_sql(&format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS {delimiter}BEGIN {body} RETURN NEW; END;{delimiter}",table.function(s))).execute(conn).await.map_err(db)?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS {delimiter}BEGIN {body} RETURN NEW; END;{delimiter}",table.function(s)))).execute(conn).await.map_err(db)?;
     Ok(())
 }
 async fn vector_indexes(
@@ -141,10 +141,10 @@ async fn vector_indexes(
     sqlx::query_scalar("SELECT DISTINCT c.relname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey) WHERE i.indrelid=to_regclass($1) AND a.attname=$2").bind(s.qualify(table.name())).bind(column).fetch_all(conn).await.map_err(db)
 }
 async fn drop_index(conn: &mut PgConnection, s: &Schema<'_>, index: &str) -> Result<()> {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP INDEX CONCURRENTLY IF EXISTS {}",
         s.qualify(index)
-    ))
+    )))
     .execute(conn)
     .await
     .map_err(db)?;
@@ -168,10 +168,10 @@ async fn create_index(
     if valid == Some(false) {
         drop_index(conn, s, index).await?;
     }
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE INDEX CONCURRENTLY {} ON {definition}",
         quote_ident(index)
-    ))
+    )))
     .execute(conn)
     .await
     .map_err(db)?;
@@ -213,14 +213,16 @@ pub async fn prepare(
             if previous.is_some()
                 && (previous != Some(dim) || previous_model.as_deref() != Some(model))
             {
-                sqlx::query(&format!("ALTER TABLE {relation} DROP COLUMN {NEXT}"))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE {relation} DROP COLUMN {NEXT}"
+                )))
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
             }
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE {relation} ADD COLUMN IF NOT EXISTS {NEXT} public.vector({dim})"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -237,11 +239,13 @@ pub async fn prepare(
                 "IF TG_OP = 'UPDATE' AND (NEW.embedding IS DISTINCT FROM OLD.embedding OR {source}) THEN NEW.{NEXT} := NULL; END IF;"
             );
             install_function(&mut tx, s, table, &body).await?;
-            sqlx::query(&format!("DROP TRIGGER IF EXISTS {TRIGGER} ON {relation}"))
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-            sqlx::query(&format!("CREATE TRIGGER {TRIGGER} BEFORE INSERT OR UPDATE ON {relation} FOR EACH ROW EXECUTE FUNCTION {}()",table.function(s))).execute(&mut *tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TRIGGER IF EXISTS {TRIGGER} ON {relation}"
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER {TRIGGER} BEFORE INSERT OR UPDATE ON {relation} FOR EACH ROW EXECUTE FUNCTION {}()",table.function(s)))).execute(&mut *tx).await.map_err(db)?;
             tx.commit().await.map_err(db)?;
         }
         // Existing old vectors remain usable through exact search.
@@ -282,7 +286,7 @@ pub async fn next_rows(
             };
             let entities = s.qualify("entities");
             let links = s.qualify("unit_entities");
-            let rows=sqlx::query(&format!("SELECT x.id,x.bank_id,b.internal_id AS bank_identity,x.xmin::text AS version,x.text,x.fact_type,x.occurred_start,x.occurred_end,x.mentioned_at,ARRAY(SELECT e.canonical_name FROM {links} ue JOIN {entities} e ON e.id=ue.entity_id AND e.bank_id=x.bank_id WHERE ue.unit_id=x.id ORDER BY e.canonical_name) AS entities FROM {relation} x JOIN {} b ON b.bank_id=x.bank_id WHERE x.embedding_next IS NULL AND x.embedding IS NOT NULL AND ($1::uuid IS NULL OR x.id>$1) ORDER BY x.id LIMIT $2",s.qualify("banks"))).bind(after).bind(limit).fetch_all(conn).await.map_err(db)?;
+            let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT x.id,x.bank_id,b.internal_id AS bank_identity,x.xmin::text AS version,x.text,x.fact_type,x.occurred_start,x.occurred_end,x.mentioned_at,ARRAY(SELECT e.canonical_name FROM {links} ue JOIN {entities} e ON e.id=ue.entity_id AND e.bank_id=x.bank_id WHERE ue.unit_id=x.id ORDER BY e.canonical_name) AS entities FROM {relation} x JOIN {} b ON b.bank_id=x.bank_id WHERE x.embedding_next IS NULL AND x.embedding IS NOT NULL AND ($1::uuid IS NULL OR x.id>$1) ORDER BY x.id LIMIT $2",s.qualify("banks")))).bind(after).bind(limit).fetch_all(conn).await.map_err(db)?;
             rows.iter()
                 .map(|r| {
                     Ok(ReembedRow {
@@ -311,7 +315,7 @@ pub async fn next_rows(
                 None => (None, None),
                 _ => return Err(Error::BadRequest("Invalid re-embed cursor".into())),
             };
-            let rows=sqlx::query(&format!("SELECT x.bank_id,x.id,x.xmin::text AS version,x.name,x.content,b.internal_id AS bank_identity FROM {relation} x JOIN {} b ON b.bank_id=x.bank_id WHERE x.embedding_next IS NULL AND x.embedding IS NOT NULL AND ($1::text IS NULL OR (x.bank_id,x.id)>($1,$2)) ORDER BY x.bank_id,x.id LIMIT $3",s.qualify("banks"))).bind(bank).bind(id).bind(limit).fetch_all(conn).await.map_err(db)?;
+            let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT x.bank_id,x.id,x.xmin::text AS version,x.name,x.content,b.internal_id AS bank_identity FROM {relation} x JOIN {} b ON b.bank_id=x.bank_id WHERE x.embedding_next IS NULL AND x.embedding IS NOT NULL AND ($1::text IS NULL OR (x.bank_id,x.id)>($1,$2)) ORDER BY x.bank_id,x.id LIMIT $3",s.qualify("banks")))).bind(bank).bind(id).bind(limit).fetch_all(conn).await.map_err(db)?;
             rows.iter()
                 .map(|r| {
                     let bank: String = r.try_get("bank_id").map_err(db)?;
@@ -364,7 +368,7 @@ pub async fn write_rows(
                     ReembedKey::Model(..) => Err(Error::Replan),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            sqlx::query(&format!("UPDATE {relation} x SET embedding_next=v.embedding FROM unnest($1::uuid[],$2::text[],$3::public.vector[]) v(id,version,embedding) WHERE x.id=v.id AND x.xmin::text=v.version")).bind(ids).bind(versions).bind(embeddings).execute(conn).await.map_err(db)?.rows_affected()
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {relation} x SET embedding_next=v.embedding FROM unnest($1::uuid[],$2::text[],$3::public.vector[]) v(id,version,embedding) WHERE x.id=v.id AND x.xmin::text=v.version"))).bind(ids).bind(versions).bind(embeddings).execute(conn).await.map_err(db)?.rows_affected()
         }
         ReembedTable::MentalModels => {
             let keys = rows
@@ -375,7 +379,7 @@ pub async fn write_rows(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let (banks, ids): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
-            sqlx::query(&format!("UPDATE {relation} x SET embedding_next=v.embedding FROM unnest($1::text[],$2::text[],$3::text[],$4::public.vector[]) v(bank,id,version,embedding) WHERE x.bank_id=v.bank AND x.id=v.id AND x.xmin::text=v.version")).bind(banks).bind(ids).bind(versions).bind(embeddings).execute(conn).await.map_err(db)?.rows_affected()
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {relation} x SET embedding_next=v.embedding FROM unnest($1::text[],$2::text[],$3::text[],$4::public.vector[]) v(bank,id,version,embedding) WHERE x.bank_id=v.bank AND x.id=v.id AND x.xmin::text=v.version"))).bind(banks).bind(ids).bind(versions).bind(embeddings).execute(conn).await.map_err(db)?.rows_affected()
         }
     };
     Ok(n)
@@ -403,13 +407,13 @@ pub async fn build_next_indexes(
     .await?;
     let memory = s.qualify("memory_units");
     let facts = vectors::FACT_TYPES.map(FactType::as_str);
-    let partitions: Vec<(String,Uuid,crate::PgFactType,String)> = sqlx::query_as(&format!(
+    let partitions: Vec<(String,Uuid,crate::PgFactType,String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT b.bank_id,b.internal_id,f.fact,quote_literal(b.bank_id) FROM {} b
          CROSS JOIN unnest($1::text[]) f(fact) WHERE b.kind='memory'
          AND CASE WHEN $2::bigint=0 THEN true ELSE
          (SELECT count(*) FROM (SELECT 1 FROM {memory} WHERE bank_id=b.bank_id AND fact_type=f.fact AND embedding_next IS NOT NULL LIMIT $2) eligible)>=$2 END
          ORDER BY b.bank_id,f.fact",s.qualify("banks")
-    )).bind(&facts[..]).bind(store.vector_index_min_rows).fetch_all(&mut *conn).await.map_err(db)?;
+    ))).bind(&facts[..]).bind(store.vector_index_min_rows).fetch_all(&mut *conn).await.map_err(db)?;
     for (bank, id, crate::PgFactType(fact), literal) in partitions {
         let name = format!("{}_next", vectors::bank_index_name(fact, id));
         create_index(conn,s,&name,&format!("{memory} USING hnsw (embedding_next public.vector_cosine_ops) WHERE fact_type='{}' AND bank_id={literal}",fact.as_str())).await?;
@@ -426,28 +430,30 @@ pub async fn swap_columns(conn: &mut PgConnection, s: &Schema<'_>, model: &str) 
     let literal = sql_literal(conn, model).await?;
     for table in TABLES {
         let relation = s.qualify(table.name());
-        let remaining:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {relation} WHERE embedding IS NOT NULL AND embedding_next IS NULL)")).fetch_one(&mut *conn).await.map_err(db)?;
+        let remaining:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {relation} WHERE embedding IS NOT NULL AND embedding_next IS NULL)"))).fetch_one(&mut *conn).await.map_err(db)?;
         if remaining {
             return Err(Error::Replan);
         }
         let indexes = vector_indexes(conn, s, table, NEXT).await?;
-        sqlx::query(&format!("ALTER TABLE {relation} DROP COLUMN embedding"))
-            .execute(&mut *conn)
-            .await
-            .map_err(db)?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {relation} DROP COLUMN embedding"
+        )))
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE {relation} RENAME COLUMN {NEXT} TO embedding"
-        ))
+        )))
         .execute(&mut *conn)
         .await
         .map_err(db)?;
         for index in indexes {
             if let Some(original) = index.strip_suffix("_next") {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "ALTER INDEX {} RENAME TO {}",
                     s.qualify(&index),
                     quote_ident(original)
-                ))
+                )))
                 .execute(&mut *conn)
                 .await
                 .map_err(db)?;
@@ -471,17 +477,20 @@ pub async fn finish(conn: &mut PgConnection, s: &Schema<'_>) -> Result<()> {
                 "Re-embedding has not swapped yet; run reembed before --finish".into(),
             ));
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP TRIGGER IF EXISTS {TRIGGER} ON {}",
             s.qualify(table.name())
-        ))
+        )))
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        sqlx::query(&format!("DROP FUNCTION IF EXISTS {}()", table.function(s)))
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION IF EXISTS {}()",
+            table.function(s)
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     }
     tx.commit().await.map_err(db)
 }

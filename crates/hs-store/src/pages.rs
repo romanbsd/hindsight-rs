@@ -308,7 +308,7 @@ fn export_rows_query<'a>(
     ids: &'a [String],
     positions: Option<&'a [i64]>,
     tags: Option<&'a TagFilter>,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let models = s.qualify("mental_models");
     let history = s.qualify("mental_model_history");
     let mut sql =
@@ -359,7 +359,7 @@ fn reflect_page_read_query<'a>(
     tags: &'a TagFilter,
     exclude: &'a [String],
     fields: &str,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let mut sql = QueryBuilder::new(format!(
         "SELECT {fields} FROM {} m JOIN unnest(",
         s.qualify("mental_models")
@@ -428,7 +428,7 @@ fn model_read_query<'a>(
     fields: &str,
     exclude_pages: bool,
     prefix: &str,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let mut sql = QueryBuilder::new(format!(
         "{prefix}SELECT {fields} FROM {} m WHERE m.bank_id=",
         s.qualify("mental_models")
@@ -449,7 +449,7 @@ fn directive_list_query<'a>(
     include_bank_wide: bool,
     fields: &str,
     prefix: &str,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let mut sql = QueryBuilder::new(format!(
         "{prefix}SELECT {fields} FROM {} d WHERE d.bank_id=",
         s.qualify("directives")
@@ -525,7 +525,7 @@ async fn fetch_model_reads(
     s: &Schema<'_>,
     bank: &str,
     tags: &TagFilter,
-    sql: &mut QueryBuilder<'_, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     with_staleness: bool,
 ) -> Result<Vec<ModelRead>> {
     let mut records = sql
@@ -697,10 +697,10 @@ impl PgStore {
         locked: bool,
     ) -> Result<Option<MentalModel>> {
         let lock = if locked { " FOR UPDATE" } else { "" };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MODEL_FIELDS} FROM {} m WHERE bank_id=$1 AND id=$2{lock}",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(conn)
@@ -721,10 +721,10 @@ impl PgStore {
         id: &str,
     ) -> Result<Option<(MentalModel, Uuid)>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MODEL_FIELDS},m.hs_revision FROM {} m WHERE bank_id=$1 AND id=$2",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -753,7 +753,7 @@ impl PgStore {
     ) -> Result<Option<ModelPlan>> {
         let mut conn = self.acquire().await?;
         let sql = model_plan_query(s, "false", true);
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(bank)
             .bind(id)
             .bind(refresh)
@@ -776,7 +776,7 @@ impl PgStore {
     ) -> Result<Option<ModelPlan>> {
         let mut conn = self.acquire().await?;
         let sql = model_plan_query(s, "false", false);
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(bank)
             .bind(id)
             .bind(true)
@@ -800,7 +800,7 @@ impl PgStore {
         let mut conn = self.acquire().await?;
         let models = s.qualify("mental_models");
         let banks = s.qualify("banks");
-        let row=sqlx::query(&format!("SELECT m.reflect_response->'based_on' AS based_on FROM {models} m JOIN {banks} b ON b.bank_id=m.bank_id WHERE m.bank_id=$1 AND m.id=$2 AND m.hs_revision=$3 AND b.internal_id=$4"))
+        let row=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT m.reflect_response->'based_on' AS based_on FROM {models} m JOIN {banks} b ON b.bank_id=m.bank_id WHERE m.bank_id=$1 AND m.id=$2 AND m.hs_revision=$3 AND b.internal_id=$4")))
             .bind(&plan.bank_id).bind(&plan.id).bind(plan.revision).bind(plan.bank_identity).fetch_optional(&mut *conn).await.map_err(db)?.ok_or(Error::Replan)?;
         optional_json(&row, "based_on")
     }
@@ -824,7 +824,7 @@ impl PgStore {
             "(CASE WHEN jsonb_typeof(m.trigger->'min_refresh_interval_seconds')='number' THEN (m.trigger->>'min_refresh_interval_seconds')::numeric ELSE $5::bigint::numeric END) > GREATEST(EXTRACT(epoch FROM ($4::timestamptz-m.last_refreshed_at)),0)",
             false,
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(bank)
             .bind(id)
             .bind(true)
@@ -858,10 +858,10 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Option<Uuid>> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT hs_revision FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(conn)
@@ -916,10 +916,10 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Option<Option<Vec<String>>>> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT tags FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(conn)
@@ -1197,10 +1197,11 @@ impl PgStore {
                     "SELECT id,content FROM {} WHERE bank_id=$1 AND id=ANY($2)",
                     s.qualify("mental_models")
                 );
-                let mut texts = sqlx::query_as::<_, (String, String)>(&query)
-                    .bind(bank)
-                    .bind(&ids)
-                    .fetch(&mut *tx);
+                let mut texts =
+                    sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(query.clone()))
+                        .bind(bank)
+                        .bind(&ids)
+                        .fetch(&mut *tx);
                 let mut content = HashMap::new();
                 while let Some((id, text)) = texts.try_next().await.map_err(db)? {
                     content.insert(id, text);
@@ -1396,7 +1397,9 @@ impl PgStore {
         let conn = self.acquire().await?;
         let mut tx = sqlx::Transaction::begin(
             conn,
-            Some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY".into()),
+            Some(sqlx::SqlStr::from_static(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            )),
         )
         .await
         .map_err(db)?;
@@ -1463,7 +1466,7 @@ impl PgStore {
 
     async fn fold_export_rows_in<T, F, Fut>(
         conn: &mut PgConnection,
-        mut sql: QueryBuilder<'_, Postgres>,
+        mut sql: QueryBuilder<Postgres>,
         ctx: &RequestContext,
         ordinal_base: i64,
         mut state: T,
@@ -1770,7 +1773,7 @@ impl PgStore {
         );
         let mut ids = Vec::new();
         for batch in models.chunks(128) {
-            let inserted: Vec<String> = sqlx::query_scalar(&query)
+            let inserted: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
                 .bind(Json(batch))
                 .fetch_all(&mut **tx)
                 .await
@@ -1793,11 +1796,11 @@ impl PgStore {
         }
         let table = s.qualify("mental_models");
         let history = s.qualify("mental_model_history");
-        sqlx::query(&format!("INSERT INTO {history} (mental_model_id,bank_id,content)
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {history} (mental_model_id,bank_id,content)
             SELECT id,bank_id,jsonb_build_object('previous_content',content,
              'previous_reflect_response',NULLIF(jsonb_strip_nulls(jsonb_build_object('based_on',reflect_response->'based_on','trace',reflect_response->'trace')),'{{}}'::jsonb),
              'structured_content',structured_content,'source_query',source_query)
-            FROM {table} WHERE bank_id=$1 AND id=$2 AND (($3::text IS NOT NULL AND content IS DISTINCT FROM $3) OR ($4 AND structured_content IS DISTINCT FROM $5::jsonb))"))
+            FROM {table} WHERE bank_id=$1 AND id=$2 AND (($3::text IS NOT NULL AND content IS DISTINCT FROM $3) OR ($4 AND structured_content IS DISTINCT FROM $5::jsonb))")))
             .bind(bank).bind(id).bind(content).bind(structured.is_some()).bind(structured.and_then(Option::as_ref).map(Json)).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -1835,7 +1838,7 @@ impl PgStore {
         } else {
             "ON CONFLICT (id,bank_id) DO NOTHING"
         };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS m (id, bank_id, name, source_query, content, embedding, tags,
               last_refreshed_at, reflect_response, max_tokens, trigger, last_refreshed_source_query,
               structured_content, subtype, description, entity_id, observations, links, last_updated,
@@ -1843,7 +1846,7 @@ impl PgStore {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,coalesce($23,now()))
              {conflict}
              RETURNING {projection}",
-        )).bind(&model.id).bind(&model.bank_id).bind(&model.name).bind(&model.source_query)
+        ))).bind(&model.id).bind(&model.bank_id).bind(&model.name).bind(&model.source_query)
         .bind(&model.content).bind(model.embedding.clone().map(Vector::from)).bind(&model.tags)
         .bind(to_pg_time(model.last_refreshed_at)?).bind(model.reflect_response.as_ref().map(Json))
         .bind(model.max_tokens).bind(Json(&model.trigger)).bind(&model.last_refreshed_source_query)
@@ -1995,10 +1998,10 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<bool> {
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
@@ -2020,10 +2023,10 @@ impl PgStore {
         id: &str,
     ) -> Result<Option<KnowledgePage>> {
         let mut conn = self.acquire().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("knowledge_pages")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -2092,11 +2095,11 @@ impl PgStore {
         page: Page,
     ) -> Result<Paged<KnowledgePage>> {
         let mut conn = self.acquire().await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id=$1 AND parent_id IS NOT DISTINCT FROM $2
             ORDER BY sort_order,id LIMIT $3 OFFSET $4",
             s.qualify("knowledge_pages")
-        ))
+        )))
         .bind(bank)
         .bind(parent)
         .bind(page.limit + 1)
@@ -2122,13 +2125,13 @@ impl PgStore {
         let pages = s.qualify("knowledge_pages");
         let models = s.qualify("mental_models");
         let mut conn = self.acquire().await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT kp.id,kp.name,kp.mental_model_id,kp.kind,m.tags,
                     EXISTS(SELECT 1 FROM {pages} child WHERE child.bank_id=kp.bank_id AND child.parent_id=kp.id) AS has_children
              FROM {pages} kp LEFT JOIN {models} m ON m.id=kp.mental_model_id AND m.bank_id=kp.bank_id
              WHERE kp.bank_id=$1 AND kp.mental_model_id=ANY($2)
              ORDER BY kp.sort_order,kp.name,kp.id"
-        )).bind(bank).bind(ids).fetch_all(&mut *conn).await.map_err(db)?;
+        ))).bind(bank).bind(ids).fetch_all(&mut *conn).await.map_err(db)?;
         let mut mapping = HashMap::with_capacity(rows.len());
         for row in rows {
             let kind: String = row.try_get("kind").map_err(db)?;
@@ -2203,13 +2206,13 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
     ) -> Result<Vec<ScopedPageNode>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT kp.*,m.tags AS model_tags FROM {} kp LEFT JOIN {} m
              ON m.id=kp.mental_model_id AND m.bank_id=kp.bank_id WHERE kp.bank_id=$1
              ORDER BY kp.sort_order,kp.name,kp.id",
             s.qualify("knowledge_pages"),
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .fetch_all(conn)
         .await
@@ -2248,12 +2251,12 @@ impl PgStore {
     ) -> Result<Vec<ScopedPageNode>> {
         let pages = s.qualify("knowledge_pages");
         let models = s.qualify("mental_models");
-        sqlx::query(&format!("WITH RECURSIVE subtree(id) AS (
+        sqlx::query(sqlx::AssertSqlSafe(format!("WITH RECURSIVE subtree(id) AS (
               SELECT id FROM {pages} WHERE bank_id=$1 AND id=ANY($2)
               UNION SELECT kp.id FROM {pages} kp JOIN subtree t ON kp.parent_id=t.id WHERE kp.bank_id=$1
             ) SELECT kp.*,m.tags AS model_tags FROM subtree t JOIN {pages} kp ON kp.bank_id=$1 AND kp.id=t.id
               LEFT JOIN {models} m ON m.bank_id=kp.bank_id AND m.id=kp.mental_model_id
-              ORDER BY kp.sort_order,kp.name,kp.id"))
+              ORDER BY kp.sort_order,kp.name,kp.id")))
             .bind(bank).bind(roots).fetch_all(conn).await.map_err(db)?.iter().map(|row| {
                 Ok(ScopedPageNode{ node: decode_page(row)?, tags: row.try_get("model_tags").map_err(db)? })
             }).collect()
@@ -2270,10 +2273,10 @@ impl PgStore {
         model_ids: &[String],
     ) -> Result<()> {
         if !model_ids.is_empty() {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2)",
                 s.qualify("mental_models")
-            ))
+            )))
             .bind(bank)
             .bind(model_ids)
             .execute(&mut **tx)
@@ -2306,20 +2309,20 @@ impl PgStore {
     ) -> Result<KnowledgePage> {
         let table = s.qualify("knowledge_pages");
         if let Some(parent) = &page.parent_id {
-            let valid: bool = sqlx::query_scalar(&format!(
+            let valid: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "WITH RECURSIVE ancestors AS (
                    SELECT id,parent_id FROM {table} WHERE bank_id=$1 AND id=$2 AND kind='folder'
                    UNION SELECT p.id,p.parent_id FROM {table} p JOIN ancestors a ON a.parent_id=p.id WHERE p.bank_id=$1
                  ) SELECT EXISTS (SELECT 1 FROM ancestors) AND NOT EXISTS (SELECT 1 FROM ancestors WHERE id=$3)",
-            )).bind(&page.bank_id).bind(parent).bind(&page.id).fetch_one(&mut **tx).await.map_err(db)?;
+            ))).bind(&page.bank_id).bind(parent).bind(&page.id).fetch_one(&mut **tx).await.map_err(db)?;
             if !valid {
                 return Err(Error::BadRequest("Invalid knowledge page parent".into()));
             }
         }
         if page.kind == KnowledgePageKind::Page {
-            let has_children: bool = sqlx::query_scalar(&format!(
+            let has_children: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS (SELECT 1 FROM {table} WHERE bank_id=$1 AND parent_id=$2)",
-            ))
+            )))
             .bind(&page.bank_id)
             .bind(&page.id)
             .fetch_one(&mut **tx)
@@ -2329,13 +2332,13 @@ impl PgStore {
                 return Err(Error::BadRequest("A page cannot have children".into()));
             }
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS current (id,bank_id,parent_id,kind,name,mental_model_id,sort_order,managed)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
              ON CONFLICT(id) DO UPDATE SET parent_id=EXCLUDED.parent_id,kind=EXCLUDED.kind,name=EXCLUDED.name,
               mental_model_id=EXCLUDED.mental_model_id,sort_order=EXCLUDED.sort_order,managed=EXCLUDED.managed,
               updated_at=clock_timestamp() WHERE current.bank_id=EXCLUDED.bank_id RETURNING *",
-        )).bind(&page.id).bind(&page.bank_id).bind(&page.parent_id).bind(page.kind.as_str())
+        ))).bind(&page.id).bind(&page.bank_id).bind(&page.parent_id).bind(page.kind.as_str())
         .bind(&page.name).bind(&page.mental_model_id).bind(page.sort_order).bind(page.managed)
         .fetch_optional(&mut **tx).await.map_err(|error| page_write_error(error, &page.name))?
         .ok_or_else(|| Error::Conflict("Page ID is already in use".into()))?;
@@ -2364,10 +2367,10 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<bool> {
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("knowledge_pages")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
@@ -2404,10 +2407,10 @@ impl PgStore {
         locked: bool,
     ) -> Result<Option<Directive>> {
         let lock = if locked { " FOR UPDATE" } else { "" };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id=$1 AND id=$2{lock}",
             s.qualify("directives")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(conn)
@@ -2427,10 +2430,10 @@ impl PgStore {
         bank: &str,
         name: &str,
     ) -> Result<Option<Directive>> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE bank_id=$1 AND name=$2 ORDER BY created_at,id LIMIT 1",
             s.qualify("directives")
-        ))
+        )))
         .bind(bank)
         .bind(name)
         .fetch_optional(conn)
@@ -2579,13 +2582,13 @@ impl PgStore {
         directive: &Directive,
     ) -> Result<Directive> {
         let table = s.qualify("directives");
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} AS current (id,bank_id,name,content,priority,is_active,tags)
              VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,
               content=EXCLUDED.content,priority=EXCLUDED.priority,is_active=EXCLUDED.is_active,
               tags=EXCLUDED.tags,updated_at=clock_timestamp()
              WHERE current.bank_id=EXCLUDED.bank_id RETURNING *",
-        ))
+        )))
         .bind(directive.id)
         .bind(&directive.bank_id)
         .bind(&directive.name)
@@ -2622,10 +2625,10 @@ impl PgStore {
         bank: &str,
         id: Uuid,
     ) -> Result<bool> {
-        Ok(sqlx::query(&format!(
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("directives")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
@@ -2842,9 +2845,9 @@ mod reflect_read_tests {
             ("midlarge", 500),
             ("bigmedium", 1000),
         ] {
-            sqlx::query(&format!("INSERT INTO {table}(id,bank_id,name,source_query,content,tags) SELECT $1||n,'bank','Compiler','Compiler',repeat('Compiler evidence and source provenance. 中華. ',$2),ARRAY['team'] FROM generate_series(1,100) n")).bind(kind).bind(repeats).execute(store.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(id,bank_id,name,source_query,content,tags) SELECT $1||n,'bank','Compiler','Compiler',repeat('Compiler evidence and source provenance. 中華. ',$2),ARRAY['team'] FROM generate_series(1,100) n"))).bind(kind).bind(repeats).execute(store.pool()).await.unwrap();
         }
-        sqlx::query(&format!("INSERT INTO {table}(id,bank_id,name,source_query,content,tags) VALUES ('empty','bank','Compiler','Compiler','',ARRAY['team']),('hidden','bank','Compiler','Compiler','hidden',ARRAY['private']),('excluded','bank','Compiler','Compiler','excluded',ARRAY['team'])")).execute(store.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(id,bank_id,name,source_query,content,tags) VALUES ('empty','bank','Compiler','Compiler','',ARRAY['team']),('hidden','bank','Compiler','Compiler','hidden',ARRAY['private']),('excluded','bank','Compiler','Compiler','excluded',ARRAY['team'])"))).execute(store.pool()).await.unwrap();
         for (kind, count, budget) in [
             ("long", 1, 1000),
             ("long", 20, 1000),
@@ -2903,10 +2906,10 @@ mod reflect_read_tests {
             ["long1", "empty"]
         );
         assert_eq!(candidate.omitted, ["long2", "long1"]);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             crate::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

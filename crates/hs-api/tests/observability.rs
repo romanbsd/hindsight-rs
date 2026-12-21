@@ -575,10 +575,10 @@ async fn model_embedding_traces_follow_the_committed_bank_incarnation() {
         .unwrap()
         .unwrap();
     f.store.flush_observability().await.unwrap();
-    let rows: Vec<(String, Value, Value)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, Value, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT operation,input,metadata FROM {} WHERE bank_id=$1 ORDER BY started_at",
         schema.qualify("llm_requests")
-    ))
+    )))
     .bind(bank)
     .fetch_all(f.store.pool())
     .await

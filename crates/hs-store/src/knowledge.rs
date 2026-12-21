@@ -131,10 +131,10 @@ impl PgStore {
         self.with_bank_commit(s,bank,async |tx| {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))").bind(s.as_str()).bind(bank).execute(&mut **tx).await.map_err(db)?;
             let (banks,aliases)=(s.qualify("banks"),s.qualify("bank_aliases"));
-            let alias:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {aliases} WHERE alias=$1)")).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
+            let alias:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {aliases} WHERE alias=$1)"))).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
             if alias { return Err(Error::Conflict(format!("'{bank}' is an alias"))); }
-            sqlx::query(&format!("INSERT INTO {banks}(bank_id,name,kind) VALUES($1,$1,'knowledge') ON CONFLICT(bank_id) DO NOTHING")).bind(bank).execute(&mut **tx).await.map_err(db)?;
-            let kind:String=sqlx::query_scalar(&format!("SELECT kind FROM {banks} WHERE bank_id=$1")).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {banks}(bank_id,name,kind) VALUES($1,$1,'knowledge') ON CONFLICT(bank_id) DO NOTHING"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
+            let kind:String=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT kind FROM {banks} WHERE bank_id=$1"))).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
             if kind!="knowledge" { return Err(Error::Conflict(format!("'{bank}' is already a memory bank"))); }
             Ok(())
         }).await
@@ -149,11 +149,14 @@ impl PgStore {
         bank: &str,
     ) -> Result<Option<KnowledgeBankStats>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!("{} AND b.bank_id=$1", stats_query(s)))
-            .bind(bank)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db)
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{} AND b.bank_id=$1",
+            stats_query(s)
+        )))
+        .bind(bank)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)
     }
     /// List matching bank IDs for authorization before reading statistics.
     /// # Errors
@@ -166,7 +169,7 @@ impl PgStore {
     ) -> Result<Vec<String>> {
         let banks = s.qualify("banks");
         let mut conn = self.acquire().await?;
-        sqlx::query_scalar(&format!("SELECT bank_id FROM {banks} WHERE kind='knowledge' AND ($1::text IS NULL OR strpos(lower(bank_id),lower($1))>0) AND ($2::text[] IS NULL OR bank_id=ANY($2)) ORDER BY bank_id"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT bank_id FROM {banks} WHERE kind='knowledge' AND ($1::text IS NULL OR strpos(lower(bank_id),lower($1))>0) AND ($2::text[] IS NULL OR bank_id=ANY($2)) ORDER BY bank_id")))
             .bind(q)
             .bind(allowed)
             .fetch_all(&mut *conn)
@@ -186,8 +189,8 @@ impl PgStore {
     ) -> Result<(Vec<KnowledgeBankStats>, i64)> {
         let mut conn = self.acquire().await?;
         let banks = s.qualify("banks");
-        let total=sqlx::query_scalar(&format!("SELECT count(*) FROM {banks} WHERE kind='knowledge' AND ($1::text IS NULL OR strpos(lower(bank_id),lower($1))>0) AND ($2::text[] IS NULL OR bank_id=ANY($2))")).bind(q).bind(allowed).fetch_one(&mut *conn).await.map_err(db)?;
-        let rows=sqlx::query_as(&format!("{} AND ($1::text IS NULL OR strpos(lower(b.bank_id),lower($1))>0) AND ($4::text[] IS NULL OR b.bank_id=ANY($4)) ORDER BY b.bank_id LIMIT $2 OFFSET $3",stats_query(s))).bind(q).bind(limit).bind(offset).bind(allowed).fetch_all(&mut *conn).await.map_err(db)?;
+        let total=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {banks} WHERE kind='knowledge' AND ($1::text IS NULL OR strpos(lower(bank_id),lower($1))>0) AND ($2::text[] IS NULL OR bank_id=ANY($2))"))).bind(q).bind(allowed).fetch_one(&mut *conn).await.map_err(db)?;
+        let rows=sqlx::query_as(sqlx::AssertSqlSafe(format!("{} AND ($1::text IS NULL OR strpos(lower(b.bank_id),lower($1))>0) AND ($4::text[] IS NULL OR b.bank_id=ANY($4)) ORDER BY b.bank_id LIMIT $2 OFFSET $3",stats_query(s)))).bind(q).bind(limit).bind(offset).bind(allowed).fetch_all(&mut *conn).await.map_err(db)?;
         Ok((rows, total))
     }
     /// Read a knowledge bank's raw override configuration.
@@ -195,10 +198,10 @@ impl PgStore {
     /// Returns missing bank or database errors.
     pub async fn knowledge_config(&self, s: &Schema<'_>, bank: &str) -> Result<Value> {
         let mut conn = self.acquire().await?;
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT config FROM {} WHERE bank_id=$1 AND kind='knowledge'",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .fetch_optional(&mut *conn)
         .await
@@ -216,7 +219,7 @@ impl PgStore {
         new: &Value,
     ) -> Result<bool> {
         self.with_bank_commit(s,bank,async |tx| {
-            Ok(sqlx::query(&format!("UPDATE {} SET config=$3,updated_at=now() WHERE bank_id=$1 AND kind='knowledge' AND config=$2",s.qualify("banks"))).bind(bank).bind(old).bind(new).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0)
+            Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET config=$3,updated_at=now() WHERE bank_id=$1 AND kind='knowledge' AND config=$2",s.qualify("banks")))).bind(bank).bind(old).bind(new).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0)
         }).await
     }
     /// Read an individual knowledge document.
@@ -229,10 +232,10 @@ impl PgStore {
         id: &str,
     ) -> Result<Option<KnowledgeDocument>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {DOC_COLUMNS} FROM {} WHERE bank_id=$1 AND document_id=$2",
             s.qualify("kb_documents")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -249,10 +252,10 @@ impl PgStore {
         id: &str,
     ) -> Result<Vec<KnowledgePassage>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {PASSAGE_COLUMNS} FROM {} WHERE bank_id=$1 AND document_id=$2 ORDER BY idx",
             s.qualify("kb_passages")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .fetch_all(&mut *conn)
@@ -312,10 +315,10 @@ impl PgStore {
         ctx: &hs_core::RequestContext,
     ) -> Result<Vec<(bool, Option<String>)>> {
         let table = s.qualify("kb_documents");
-        let existing: bool = sqlx::query_scalar(&format!(
+        let existing: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND kind='knowledge')",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .fetch_one(&mut **tx)
         .await
@@ -329,7 +332,7 @@ impl PgStore {
             .iter()
             .map(|source| source.document_id.as_str())
             .collect();
-        let prior:Vec<PreviousSource>=sqlx::query_as(&format!("SELECT document_id,storage_key,content_hash,status,tags FROM {table} WHERE bank_id=$1 AND document_id=ANY($2)")).bind(bank).bind(&ids).fetch_all(&mut **tx).await.map_err(db)?;
+        let prior:Vec<PreviousSource>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT document_id,storage_key,content_hash,status,tags FROM {table} WHERE bank_id=$1 AND document_id=ANY($2)"))).bind(bank).bind(&ids).fetch_all(&mut **tx).await.map_err(db)?;
         let prior: std::collections::HashMap<_, _> = prior
             .into_iter()
             .map(|row| (row.document_id.clone(), row))
@@ -386,10 +389,10 @@ impl PgStore {
         ids: &[&str],
     ) -> Result<Vec<(String, Vec<String>)>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT document_id,tags FROM {} WHERE bank_id=$1 AND document_id=ANY($2)",
             s.qualify("kb_documents")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -409,10 +412,10 @@ impl PgStore {
             for key in keys {
                 crate::validate_scoped_file_key(s, bank, key)?;
             }
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE storage_key=ANY($1)",
                 s.qualify("file_storage")
-            ))
+            )))
             .bind(keys)
             .execute(&mut **tx)
             .await
@@ -435,13 +438,13 @@ impl PgStore {
         self.with_bank_commit(s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             let table=s.qualify("kb_documents");
-            let current:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4)")).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).fetch_one(&mut **tx).await.map_err(db)?;
+            let current:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4)"))).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).fetch_one(&mut **tx).await.map_err(db)?;
             if !current { return Ok((false,Vec::new())); }
-            let retired:Vec<String>=sqlx::query_scalar(&format!("SELECT DISTINCT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND media_key IS NOT NULL",s.qualify("kb_passages"))).bind(bank).bind(&source.document_id).fetch_all(&mut **tx).await.map_err(db)?;
+            let retired:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT DISTINCT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND media_key IS NOT NULL",s.qualify("kb_passages")))).bind(bank).bind(&source.document_id).fetch_all(&mut **tx).await.map_err(db)?;
             let files:Vec<_>=passages.iter().filter_map(|p|Some((p.passage.media_key.as_deref()?,p.asset.as_deref()?))).collect();
             Self::put_files_in(tx,s,&files).await?;
             for name in ["kb_passages","kb_staged_passages"] {
-                sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify(name))).bind(bank).bind(&source.document_id).execute(&mut **tx).await.map_err(db)?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify(name)))).bind(bank).bind(&source.document_id).execute(&mut **tx).await.map_err(db)?;
             }
             let table_pass=s.qualify("kb_passages");
             for batch in passages.chunks(128) {
@@ -463,11 +466,11 @@ impl PgStore {
                 query.build().execute(&mut **tx).await.map_err(db)?;
             }
             if !retired.is_empty(){
-                sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))).bind(&retired).execute(&mut **tx).await.map_err(db)?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage")))).bind(&retired).execute(&mut **tx).await.map_err(db)?;
             }
             Self::queue_cloud_cleanup_in(tx,s,bank,&retired).await?;
             let tokens:i64=passages.iter().map(|row|i64::try_from(row.tokens).unwrap_or(i64::MAX)).fold(0,i64::saturating_add);
-            sqlx::query(&format!("UPDATE {table} SET status='ready',error=NULL,passage_count=$3,content_tokens=$4,updated_at=now() WHERE bank_id=$1 AND document_id=$2")).bind(bank).bind(&source.document_id).bind(i32::try_from(passages.len()).map_err(anyhow::Error::from)?).bind(tokens).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='ready',error=NULL,passage_count=$3,content_tokens=$4,updated_at=now() WHERE bank_id=$1 AND document_id=$2"))).bind(bank).bind(&source.document_id).bind(i32::try_from(passages.len()).map_err(anyhow::Error::from)?).bind(tokens).execute(&mut **tx).await.map_err(db)?;
             Ok((true,retired))
         }).await
     }
@@ -485,9 +488,9 @@ impl PgStore {
         self.with_bank_commit(s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             let table=s.qualify("kb_documents");
-            let changed=sqlx::query(&format!("UPDATE {table} SET status='failed',error=$5,storage_key=NULL,updated_at=now() WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4")).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).bind(message).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0;
+            let changed=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='failed',error=$5,storage_key=NULL,updated_at=now() WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4"))).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).bind(message).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0;
             if changed {
-                sqlx::query(&format!("DELETE FROM {} WHERE storage_key=$1",s.qualify("file_storage"))).bind(&source.storage_key).execute(&mut **tx).await.map_err(db)?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=$1",s.qualify("file_storage")))).bind(&source.storage_key).execute(&mut **tx).await.map_err(db)?;
                 Self::queue_cloud_cleanup_in(tx,s,bank,std::slice::from_ref(&source.storage_key)).await?;
             }
             Ok(changed)
@@ -504,15 +507,15 @@ impl PgStore {
         ctx: &hs_core::RequestContext,
     ) -> Result<Option<Vec<String>>> {
         self.with_bank_commit(s,bank,async |tx| {
-            let current:Option<Vec<String>>=sqlx::query_scalar(&format!("SELECT tags FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify("kb_documents"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+            let current:Option<Vec<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT tags FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify("kb_documents")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(tags)=current else{return Ok(None);};
             if !TagFilter::matches_groups(&ctx.tag_scope,Some(&tags)){return Ok(None);}
             hs_core::scopes::check_write_tags(ctx,&tags)?;
-            let mut keys:Vec<String>=sqlx::query_scalar(&format!("SELECT DISTINCT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND media_key IS NOT NULL",s.qualify("kb_passages"))).bind(bank).bind(id).fetch_all(&mut **tx).await.map_err(db)?;
-            let deleted:Option<Option<String>>=sqlx::query_scalar(&format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2 RETURNING storage_key",s.qualify("kb_documents"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+            let mut keys:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT DISTINCT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND media_key IS NOT NULL",s.qualify("kb_passages")))).bind(bank).bind(id).fetch_all(&mut **tx).await.map_err(db)?;
+            let deleted:Option<Option<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2 RETURNING storage_key",s.qualify("kb_documents")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(key)=deleted else{return Ok(None);};
             keys.extend(key);
-            if !keys.is_empty(){sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))).bind(&keys).execute(&mut **tx).await.map_err(db)?;}
+            if !keys.is_empty(){sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage")))).bind(&keys).execute(&mut **tx).await.map_err(db)?;}
             Self::queue_cloud_cleanup_in(tx,s,bank,&keys).await?;
             Ok(Some(keys))
         }).await
@@ -523,11 +526,11 @@ impl PgStore {
     pub async fn delete_knowledge_bank(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
         self.with_bank_commit(s,bank,async |tx| {
             let docs=s.qualify("kb_documents");let passages=s.qualify("kb_passages");
-            let keys:Vec<String>=sqlx::query_scalar(&format!("SELECT storage_key FROM {docs} WHERE bank_id=$1 AND storage_key IS NOT NULL UNION SELECT media_key FROM {passages} WHERE bank_id=$1 AND media_key IS NOT NULL")).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
-            let result=sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1 AND kind='knowledge'",s.qualify("banks"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
+            let keys:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {docs} WHERE bank_id=$1 AND storage_key IS NOT NULL UNION SELECT media_key FROM {passages} WHERE bank_id=$1 AND media_key IS NOT NULL"))).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
+            let result=sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND kind='knowledge'",s.qualify("banks")))).bind(bank).execute(&mut **tx).await.map_err(db)?;
             if result.rows_affected()==0 {return Err(Error::NotFound(format!("Knowledge bank '{bank}' not found")));}
-            sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1",s.qualify("llm_requests"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
-            sqlx::query(&format!("DELETE FROM {} WHERE starts_with(storage_key,$1)",s.qualify("file_storage"))).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1",s.qualify("llm_requests")))).bind(bank).execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE starts_with(storage_key,$1)",s.qualify("file_storage")))).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
             Self::queue_cloud_cleanup_in(tx,s,bank,&keys).await?;
             Ok(keys)
         }).await
@@ -641,7 +644,7 @@ impl PgStore {
         indices: &[i32],
     ) -> Result<Vec<(String, i32, String)>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!("SELECT DISTINCT p.document_id,p.idx,coalesce(p.text,'') AS text FROM {} p JOIN unnest($2::text[],$3::int[]) keys(document_id,idx) ON p.document_id=keys.document_id AND p.idx BETWEEN keys.idx-1 AND keys.idx+1 WHERE p.bank_id=$1 ORDER BY p.document_id,p.idx",s.qualify("kb_passages"))).bind(bank).bind(documents).bind(indices).fetch_all(&mut *conn).await.map_err(db)
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT DISTINCT p.document_id,p.idx,coalesce(p.text,'') AS text FROM {} p JOIN unnest($2::text[],$3::int[]) keys(document_id,idx) ON p.document_id=keys.document_id AND p.idx BETWEEN keys.idx-1 AND keys.idx+1 WHERE p.bank_id=$1 ORDER BY p.document_id,p.idx",s.qualify("kb_passages")))).bind(bank).bind(documents).bind(indices).fetch_all(&mut *conn).await.map_err(db)
     }
     /// List document tag counts.
     /// # Errors
@@ -665,15 +668,17 @@ impl PgStore {
         let base = format!(
             "SELECT tag,count(*)::bigint AS count FROM {docs} d CROSS JOIN LATERAL (SELECT DISTINCT unnest(d.tags) AS tag) t WHERE bank_id=$1 AND ($2::text IS NULL OR tag ILIKE $2) GROUP BY tag"
         );
-        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM ({base}) t"))
-            .bind(bank)
-            .bind(&pattern)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
-        let rows = sqlx::query_as(&format!(
+        let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM ({base}) t"
+        )))
+        .bind(bank)
+        .bind(&pattern)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db)?;
+        let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{base} ORDER BY count DESC,tag LIMIT $3 OFFSET $4"
-        ))
+        )))
         .bind(bank)
         .bind(&pattern)
         .bind(limit)
@@ -695,7 +700,7 @@ impl PgStore {
         media: Option<&str>,
     ) -> Result<Vec<(BrowseTimestamp, i64, i64)>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_as(&format!("SELECT date_trunc($3,created_at) AS time,count(*)::bigint,coalesce(sum(passage_count),0)::bigint FROM {} WHERE bank_id=$1 AND created_at >= now()-make_interval(days=>$2) AND ($4::text IS NULL OR media_type=$4) GROUP BY time ORDER BY time",s.qualify("kb_documents"))).bind(bank).bind(days).bind(trunc).bind(media).fetch_all(&mut *conn).await.map_err(db)
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT date_trunc($3,created_at) AS time,count(*)::bigint,coalesce(sum(passage_count),0)::bigint FROM {} WHERE bank_id=$1 AND created_at >= now()-make_interval(days=>$2) AND ($4::text IS NULL OR media_type=$4) GROUP BY time ORDER BY time",s.qualify("kb_documents")))).bind(bank).bind(days).bind(trunc).bind(media).fetch_all(&mut *conn).await.map_err(db)
     }
 }
 
@@ -706,7 +711,7 @@ pub struct KnowledgeListFilter<'a> {
     pub tags: TagFilter,
 }
 impl KnowledgeListFilter<'_> {
-    fn push<'a>(&'a self, q: &mut QueryBuilder<'a, Postgres>) -> Result<()> {
+    fn push(&self, q: &mut QueryBuilder<Postgres>) -> Result<()> {
         if let Some(status) = self.status {
             q.push(" AND d.status=").push_bind(status);
         }

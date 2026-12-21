@@ -16,7 +16,7 @@ async fn baseline_read_documents(
     let statement = format!(
         "SELECT jsonb_build_object('id',id,'original_text',original_text,'retain_params',retain_params,'tags',coalesce(tags,'{{}}'),'created_at',created_at) FROM {docs} WHERE bank_id=$1 AND ($2::text[] IS NULL OR id=ANY($2)) ORDER BY created_at,id"
     );
-    let mut read = sqlx::query_scalar::<_, Json<Value>>(&statement)
+    let mut read = sqlx::query_scalar::<_, Json<Value>>(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(selection.document_ids.as_deref())
         .fetch(&mut *conn);
@@ -35,7 +35,7 @@ async fn baseline_read_documents(
     let statement = format!(
         "SELECT document_id,jsonb_build_object('chunk_index',chunk_index,'chunk_text',chunk_text) AS payload FROM {chunks} WHERE bank_id=$1 AND document_id=ANY($2) ORDER BY document_id,chunk_index"
     );
-    let mut read = sqlx::query(&statement)
+    let mut read = sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(&selected)
         .fetch(&mut *conn);
@@ -59,7 +59,7 @@ async fn baseline_read_documents(
       'consolidation_failed_at',CASE WHEN $3 THEN m.consolidation_failed_at ELSE NULL END,
       'entities',ARRAY(SELECT DISTINCT e.canonical_name FROM {joins} ue JOIN {entities} e ON e.id=ue.entity_id AND e.bank_id=m.bank_id WHERE ue.unit_id=m.id ORDER BY e.canonical_name)) AS payload
       FROM {units} m WHERE m.bank_id=$1 AND m.document_id=ANY($2) AND m.fact_type IN ('world','experience') ORDER BY m.document_id,m.created_at,m.id");
-    let mut read = sqlx::query(&statement)
+    let mut read = sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(&selected)
         .bind(lifecycle)
@@ -109,7 +109,7 @@ async fn baseline_read_documents(
     let statement = format!(
         "SELECT from_unit_id,to_unit_id,link_type FROM {links} WHERE bank_id=$1 AND link_type IN ('causes','caused_by','enables','prevents'){condition} ORDER BY from_unit_id,to_unit_id,link_type"
     );
-    let query = sqlx::query(&statement).bind(bank);
+    let query = sqlx::query(sqlx::AssertSqlSafe(statement.clone())).bind(bank);
     let query = if let Some(ids) = &selected_facts {
         query.bind(ids)
     } else {
@@ -159,12 +159,12 @@ async fn benchmark_pass3_export_projection() {
     let units = s.qualify("memory_units");
     let entities = s.qualify("entities");
     let links = s.qualify("unit_entities");
-    sqlx::query(&format!("INSERT INTO {docs}(bank_id,id,original_text) SELECT $1,'doc-'||i,repeat('x',512) FROM generate_series(1,1600)i")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,document_id,text,fact_type,context,metadata,tags,event_date) SELECT $1,d.id,'text '||i,'world','context',jsonb_build_object('int',i,'text','val'),ARRAY['a'],'2025-01-01' FROM {docs} d CROSS JOIN generate_series(1,8)i WHERE bank_id=$1")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {entities}(bank_id,canonical_name) SELECT $1,'entity-'||i FROM generate_series(1,4)i")).bind(bank).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {links}(unit_id,entity_id) SELECT m.id,e.id FROM {units} m CROSS JOIN {entities} e WHERE m.bank_id=$1 AND e.bank_id=$1")).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(bank_id,id,original_text) SELECT $1,'doc-'||i,repeat('x',512) FROM generate_series(1,1600)i"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,document_id,text,fact_type,context,metadata,tags,event_date) SELECT $1,d.id,'text '||i,'world','context',jsonb_build_object('int',i,'text','val'),ARRAY['a'],'2025-01-01' FROM {docs} d CROSS JOIN generate_series(1,8)i WHERE bank_id=$1"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {entities}(bank_id,canonical_name) SELECT $1,'entity-'||i FROM generate_series(1,4)i"))).bind(bank).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {links}(unit_id,entity_id) SELECT m.id,e.id FROM {units} m CROSS JOIN {entities} e WHERE m.bank_id=$1 AND e.bank_id=$1"))).bind(bank).execute(store.pool()).await.unwrap();
     for table in [&docs, &units, &entities, &links] {
-        sqlx::query(&format!("ANALYZE {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -228,10 +228,10 @@ async fn benchmark_pass3_export_projection() {
             times[1][3]
         );
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         crate::quote_ident(s.as_str())
-    ))
+    )))
     .execute(&mut *conn)
     .await
     .unwrap();

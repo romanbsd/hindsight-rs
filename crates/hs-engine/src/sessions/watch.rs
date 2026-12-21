@@ -316,7 +316,7 @@ impl WatchState {
                 }
             }
         }
-        let key = format!("{:x}", Sha1::digest(format!("[\"{trigger}\", {ascii}]")));
+        let key = hex::encode(Sha1::digest(format!("[\"{trigger}\", {ascii}]")));
         if self.judged.contains(&key) {
             return Some("already judged");
         }

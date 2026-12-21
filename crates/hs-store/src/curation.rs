@@ -108,7 +108,7 @@ async fn read_snapshot(
     bank: &str,
     id: MemoryId,
 ) -> Result<Option<CurationSnapshot>> {
-    let Some(row)=sqlx::query(&snapshot_sql(s,"id,document_id,text,context,event_date,occurred_start,occurred_end,mentioned_at,fact_type,tags,observation_scopes,updated_at"))
+    let Some(row)=sqlx::query(sqlx::AssertSqlSafe(snapshot_sql(s,"id,document_id,text,context,event_date,occurred_start,occurred_end,mentioned_at,fact_type,tags,observation_scopes,updated_at").clone()))
         .bind(bank).bind(id).fetch_optional(conn).await.map_err(db)? else {return Ok(None);};
     let Json(entities): Json<Vec<(EntityId, String)>> = row.try_get("entities").map_err(db)?;
     Ok(Some(CurationSnapshot {
@@ -155,13 +155,15 @@ impl PgStore {
         prior: &CurationSnapshot,
         ctx: &RequestContext,
     ) -> Result<()> {
-        let row = sqlx::query(&snapshot_sql(s, "updated_at,fact_type,tags"))
-            .bind(bank)
-            .bind(prior.unit.id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?
-            .ok_or(Error::Replan)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(
+            snapshot_sql(s, "updated_at,fact_type,tags").clone(),
+        ))
+        .bind(bank)
+        .bind(prior.unit.id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?
+        .ok_or(Error::Replan)?;
         let kind: PgFactType = row.try_get("fact_type").map_err(db)?;
         let tags: Vec<String> = row.try_get("tags").map_err(db)?;
         authorize_fact(ctx, kind.0, &tags)?;
@@ -207,21 +209,23 @@ impl PgStore {
     ) -> Result<()> {
         let table = s.qualify("memory_units");
         let sv = search_vector("$11", "$7", "$3", "$4", "text_signals");
-        sqlx::query(&format!("UPDATE {table} SET text=$3,context=$4,occurred_start=$5,occurred_end=$6,fact_type=$7,event_date=$8,mentioned_at=$9,embedding=$10,search_vector={sv},edited_at=clock_timestamp(),updated_at=clock_timestamp(),consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_failures=NULL,consolidation_outage_at=NULL,tags=$12 WHERE bank_id=$1 AND id=$2"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET text=$3,context=$4,occurred_start=$5,occurred_end=$6,fact_type=$7,event_date=$8,mentioned_at=$9,embedding=$10,search_vector={sv},edited_at=clock_timestamp(),updated_at=clock_timestamp(),consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_failures=NULL,consolidation_outage_at=NULL,tags=$12 WHERE bank_id=$1 AND id=$2")))
             .bind(bank).bind(unit.id).bind(unit.text.as_ref()).bind(unit.context.as_deref()).bind(unit.occurred_start.map(to_pg_time).transpose()?).bind(unit.occurred_end.map(to_pg_time).transpose()?).bind(unit.fact_type.as_str()).bind(unit.event_date.map(to_pg_time).transpose()?).bind(unit.mentioned_at.map(to_pg_time).transpose()?).bind(vector).bind(&self.text_search_language).bind(unit.tags.as_ref()).execute(&mut **tx).await.map_err(db)?;
         if let Some(ids) = entities {
             Self::release_curation_mentions_in(tx, s, bank, unit.id).await?;
             let relation = s.qualify("unit_entities");
-            sqlx::query(&format!("DELETE FROM {relation} WHERE unit_id=$1"))
-                .bind(unit.id)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?;
-            sqlx::query(&format!("INSERT INTO {relation}(unit_id,entity_id) SELECT $1,e FROM unnest($2::uuid[]) e ON CONFLICT DO NOTHING"))
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {relation} WHERE unit_id=$1"
+            )))
+            .bind(unit.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {relation}(unit_id,entity_id) SELECT $1,e FROM unnest($2::uuid[]) e ON CONFLICT DO NOTHING")))
                 .bind(unit.id).bind(ids).execute(&mut **tx).await.map_err(db)?;
         }
         let links = s.qualify("memory_links");
-        sqlx::query(&format!("DELETE FROM {links} WHERE bank_id=$1 AND (from_unit_id=$2 OR to_unit_id=$2) AND link_type IN ('semantic','temporal')"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {links} WHERE bank_id=$1 AND (from_unit_id=$2 OR to_unit_id=$2) AND link_type IN ('semantic','temporal')")))
             .bind(bank).bind(unit.id).execute(&mut **tx).await.map_err(db)?;
         Self::queue_graph_units_in(tx, s, bank, &[unit.id]).await?;
         self.enqueue_vector_indexes_in(tx, s, bank, &[unit.fact_type])
@@ -268,10 +272,10 @@ impl PgStore {
     ) -> Result<()> {
         archive_units(tx, s, bank, &[id], reason).await?;
         Self::release_curation_mentions_in(tx, s, bank, id).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE bank_id=$1 AND id=$2",
             s.qualify("memory_units")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
@@ -286,7 +290,7 @@ impl PgStore {
         bank: &str,
         id: MemoryId,
     ) -> Result<()> {
-        sqlx::query(&format!("UPDATE {} e SET mention_count=greatest(0,mention_count-1) WHERE e.bank_id=$1 AND e.id IN (SELECT entity_id FROM {} WHERE unit_id=$2)",s.qualify("entities"),s.qualify("unit_entities"))).bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} e SET mention_count=greatest(0,mention_count-1) WHERE e.bank_id=$1 AND e.id IN (SELECT entity_id FROM {} WHERE unit_id=$2)",s.qualify("entities"),s.qualify("unit_entities")))).bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
 
@@ -300,10 +304,10 @@ impl PgStore {
         id: MemoryId,
         reason: &str,
     ) -> Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET invalidation_reason=$3 WHERE bank_id=$1 AND id=$2",
             s.qualify("invalidated_memory_units")
-        ))
+        )))
         .bind(bank)
         .bind(id)
         .bind(reason)
@@ -341,21 +345,23 @@ impl PgStore {
             .collect::<Vec<_>>()
             .join(", ");
         let sv = search_vector("$4", "fact_type", "text", "context", "text_signals");
-        sqlx::query(&format!("INSERT INTO {table}(id,{columns},embedding,search_vector) SELECT id,{values},$3,{sv} FROM {archive} WHERE bank_id=$1 AND id=$2"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(id,{columns},embedding,search_vector) SELECT id,{values},$3,{sv} FROM {archive} WHERE bank_id=$1 AND id=$2")))
             .bind(bank).bind(id).bind(vector).bind(&self.text_search_language).execute(&mut **tx).await.map_err(db)?;
         let entities = s.qualify("entities");
         let relation = s.qualify("unit_entities");
-        sqlx::query(&format!("WITH postings AS (INSERT INTO {relation}(unit_id,entity_id) SELECT $2,e.id FROM {archive} a JOIN {entities} e ON e.bank_id=a.bank_id AND e.id=ANY(a.entity_ids) WHERE a.bank_id=$1 AND a.id=$2 ON CONFLICT DO NOTHING RETURNING entity_id) UPDATE {entities} e SET mention_count=mention_count+1,last_seen=clock_timestamp() FROM postings p WHERE e.id=p.entity_id"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("WITH postings AS (INSERT INTO {relation}(unit_id,entity_id) SELECT $2,e.id FROM {archive} a JOIN {entities} e ON e.bank_id=a.bank_id AND e.id=ANY(a.entity_ids) WHERE a.bank_id=$1 AND a.id=$2 ON CONFLICT DO NOTHING RETURNING entity_id) UPDATE {entities} e SET mention_count=mention_count+1,last_seen=clock_timestamp() FROM postings p WHERE e.id=p.entity_id")))
             .bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
         let links = s.qualify("memory_links");
-        sqlx::query(&format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type,weight) SELECT $1,d.from_unit_id,d.to_unit_id,d.link_type,d.weight FROM {archive} a CROSS JOIN LATERAL jsonb_to_recordset(a.causal_links) AS d(from_unit_id uuid,to_unit_id uuid,link_type text,weight float8) JOIN {table} f ON f.id=d.from_unit_id AND f.bank_id=$1 JOIN {table} t ON t.id=d.to_unit_id AND t.bank_id=$1 WHERE a.bank_id=$1 AND a.id=$2 AND d.link_type IN ('causes','caused_by','enables','prevents') ON CONFLICT DO NOTHING"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type,weight) SELECT $1,d.from_unit_id,d.to_unit_id,d.link_type,d.weight FROM {archive} a CROSS JOIN LATERAL jsonb_to_recordset(a.causal_links) AS d(from_unit_id uuid,to_unit_id uuid,link_type text,weight float8) JOIN {table} f ON f.id=d.from_unit_id AND f.bank_id=$1 JOIN {table} t ON t.id=d.to_unit_id AND t.bank_id=$1 WHERE a.bank_id=$1 AND a.id=$2 AND d.link_type IN ('causes','caused_by','enables','prevents') ON CONFLICT DO NOTHING")))
             .bind(bank).bind(id).execute(&mut **tx).await.map_err(db)?;
-        sqlx::query(&format!("DELETE FROM {archive} WHERE bank_id=$1 AND id=$2"))
-            .bind(bank)
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {archive} WHERE bank_id=$1 AND id=$2"
+        )))
+        .bind(bank)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
         Self::queue_graph_units_in(tx, s, bank, &[id]).await?;
         self.enqueue_vector_indexes_in(tx, s, bank, &[kind]).await?;
         Ok(())

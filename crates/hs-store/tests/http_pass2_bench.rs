@@ -42,7 +42,10 @@ fn median(samples: &mut [Duration]) -> Duration {
 
 async fn json_rows(conn: &mut PgConnection, query: &str, dates: &[&str]) -> Vec<u8> {
     let (items, total): (sqlx::types::Json<Vec<Value>>, i64) =
-        sqlx::query_as(query).fetch_one(conn).await.unwrap();
+        sqlx::query_as(sqlx::AssertSqlSafe(query.to_string()))
+            .fetch_one(conn)
+            .await
+            .unwrap();
     let mut items = items.0;
     for item in &mut items {
         for field in dates {
@@ -59,7 +62,10 @@ async fn typed_rows<T>(conn: &mut PgConnection, query: &str) -> Vec<u8>
 where
     T: for<'r> FromRow<'r, PgRow> + Serialize,
 {
-    let rows = sqlx::query(query).fetch_all(conn).await.unwrap();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query.to_string()))
+        .fetch_all(conn)
+        .await
+        .unwrap();
     let total = rows.first().map_or(0, |row| row.get::<i64, _>("total"));
     let items = rows
         .iter()
@@ -170,15 +176,22 @@ async fn benchmark_http_pass2_pages() {
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .unwrap();
-            let total: i64 = sqlx::query_scalar(count).fetch_one(&mut *tx).await.unwrap();
-            let ids: Vec<i32> = sqlx::query_scalar(&page).fetch_all(&mut *tx).await.unwrap();
+            let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count.to_string()))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(page.clone()))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
             let elapsed = start.elapsed();
             let start = Instant::now();
-            let rows: Vec<(i64, Option<i32>)> = sqlx::query_as(&combined)
-                .fetch_all(&mut *conn)
-                .await
-                .unwrap();
+            let rows: Vec<(i64, Option<i32>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(combined.clone()))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .unwrap();
             let next = start.elapsed();
             assert_eq!(
                 rows.iter()

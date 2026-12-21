@@ -140,7 +140,7 @@ impl PgStore {
     /// Propagates storage errors.
     pub async fn schema_has_work(&self, s: &Schema<'_>, types: &[&str]) -> Result<bool> {
         let mut conn = self.acquire().await?;
-        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} WHERE status='pending' AND task_payload IS NOT NULL AND operation_type=ANY($1) AND (next_retry_at IS NULL OR next_retry_at<=now()))",s.qualify("async_operations"))).bind(types).fetch_one(&mut *conn).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {} WHERE status='pending' AND task_payload IS NOT NULL AND operation_type=ANY($1) AND (next_retry_at IS NULL OR next_retry_at<=now()))",s.qualify("async_operations")))).bind(types).fetch_one(&mut *conn).await.map_err(db)
     }
 
     /// Probe ready work in bounded chunks of authorized schemas. The claim
@@ -264,7 +264,7 @@ impl PgStore {
         claim: Option<&WorkerClaim>,
     ) -> Result<()> {
         let Some(claim) = claim else { return Ok(()) };
-        let live:Option<bool>=sqlx::query_scalar(&format!("SELECT true FROM {} WHERE bank_id=$1 AND operation_id=$2 AND status='processing' AND worker_id=$3 AND claimed_at=$4 FOR UPDATE",s.qualify("async_operations")))
+        let live:Option<bool>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT true FROM {} WHERE bank_id=$1 AND operation_id=$2 AND status='processing' AND worker_id=$3 AND claimed_at=$4 FOR UPDATE",s.qualify("async_operations"))))
             .bind(bank).bind(claim.operation_id).bind(&claim.worker_id).bind(to_pg_time(claim.claimed_at)?).fetch_optional(conn).await.map_err(db)?;
         if live.is_none() {
             return Err(Error::Cancelled);
@@ -290,7 +290,7 @@ impl PgStore {
             .map(|claim| to_pg_time(claim.claimed_at))
             .collect::<Result<Vec<_>>>()?;
         let mut conn = self.acquire().await?;
-        let positions: Vec<i64> = sqlx::query_scalar(&format!("SELECT c.position FROM unnest($2::uuid[],$3::timestamptz[]) WITH ORDINALITY c(id,stamp,position) WHERE NOT EXISTS (SELECT 1 FROM {} o WHERE o.operation_id=c.id AND o.claimed_at=c.stamp AND o.status='processing' AND o.worker_id=$1)",s.qualify("async_operations")))
+        let positions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT c.position FROM unnest($2::uuid[],$3::timestamptz[]) WITH ORDINALITY c(id,stamp,position) WHERE NOT EXISTS (SELECT 1 FROM {} o WHERE o.operation_id=c.id AND o.claimed_at=c.stamp AND o.status='processing' AND o.worker_id=$1)",s.qualify("async_operations"))))
             .bind(worker).bind(ids).bind(stamps).fetch_all(&mut *conn).await.map_err(db)?;
         positions
             .into_iter()
@@ -319,9 +319,9 @@ impl PgStore {
         let eligible = "worker_id=$1 AND status='processing' AND result_metadata->>'batch_id' IS NULL AND ($2::timestamptz IS NULL OR claimed_at IS NULL OR claimed_at<$2)";
         let banks: Vec<String> = {
             let mut conn = self.acquire().await?;
-            sqlx::query_scalar(&format!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT DISTINCT bank_id FROM {table} WHERE {eligible} ORDER BY bank_id"
-            ))
+            )))
             .bind(worker)
             .bind(before)
             .fetch_all(&mut *conn)
@@ -331,12 +331,12 @@ impl PgStore {
         let mut recovered = 0;
         for bank in banks {
             recovered += self.with_bank_commit(s,&bank,async |tx| {
-                let (count,pending,parents): (i64,bool,Vec<String>) = sqlx::query_as(&format!("WITH recovered AS (UPDATE {table} SET status=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN 'failed' ELSE 'pending' END,
+                let (count,pending,parents): (i64,bool,Vec<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH recovered AS (UPDATE {table} SET status=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN 'failed' ELSE 'pending' END,
                     retry_count=CASE WHEN $3::bigint IS NOT NULL AND retry_count < $3 THEN retry_count+1 ELSE retry_count END,
                     error_message=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN 'Worker recovery exhausted retries' ELSE error_message END,
                     completed_at=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN clock_timestamp() ELSE NULL END,
                     worker_id=NULL,claimed_at=NULL,updated_at=clock_timestamp()
-                    WHERE {eligible} AND bank_id=$4 RETURNING status,result_metadata->>'parent_operation_id' AS parent_id) SELECT count(*),coalesce(bool_or(status='pending'),false),ARRAY(SELECT DISTINCT parent_id FROM recovered WHERE status='failed' AND parent_id IS NOT NULL ORDER BY parent_id) FROM recovered"))
+                    WHERE {eligible} AND bank_id=$4 RETURNING status,result_metadata->>'parent_operation_id' AS parent_id) SELECT count(*),coalesce(bool_or(status='pending'),false),ARRAY(SELECT DISTINCT parent_id FROM recovered WHERE status='failed' AND parent_id IS NOT NULL ORDER BY parent_id) FROM recovered")))
                     .bind(worker).bind(before).bind(max_retries).bind(&bank).fetch_one(&mut **tx).await.map_err(db)?;
                 for parent in &parents {
                     update_parent(tx,s,&bank,Some(parent)).await?;
@@ -402,6 +402,6 @@ impl PgStore {
     /// Propagates database errors.
     pub async fn stale_worker_ids(&self, s: &Schema<'_>, cutoff: Timestamp) -> Result<Vec<String>> {
         let mut conn = self.acquire().await?;
-        sqlx::query_scalar(&format!("SELECT DISTINCT worker_id FROM {} WHERE status='processing' AND worker_id LIKE 'hs-rs:%' AND claimed_at<$1",s.qualify("async_operations"))).bind(to_pg_time(cutoff)?).fetch_all(&mut *conn).await.map_err(db)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT DISTINCT worker_id FROM {} WHERE status='processing' AND worker_id LIKE 'hs-rs:%' AND claimed_at<$1",s.qualify("async_operations")))).bind(to_pg_time(cutoff)?).fetch_all(&mut *conn).await.map_err(db)
     }
 }

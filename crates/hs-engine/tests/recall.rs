@@ -92,10 +92,10 @@ async fn seed(store: &PgStore, s: &Schema<'_>, facts: &[NewUnit]) -> Vec<Uuid> {
 }
 
 async fn clean(store: &PgStore, s: &Schema<'_>) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -210,10 +210,10 @@ async fn observation_provenance_chunks_and_document_tags_have_independent_budget
     assert_eq!(response.source_facts_truncated, Some(true));
     assert!(response.source_facts.unwrap().is_empty());
     // Tag visibility is checked against documents, independently of individual facts.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET tags=ARRAY['private'] WHERE id='doc'",
         s.qualify("documents")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -274,30 +274,30 @@ async fn large_observation_provenance_selects_payloads_after_budgeting() {
         .await
         .unwrap();
     let units = s.qualify("memory_units");
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!("WITH inserted AS (INSERT INTO {units}(id,bank_id,text,fact_type,metadata)
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH inserted AS (INSERT INTO {units}(id,bank_id,text,fact_type,metadata)
         SELECT md5('source'||n)::uuid,'bank',CASE WHEN n=2 THEN 'tea' WHEN n=3 THEN '' ELSE repeat('evidence ',100) END,'world',jsonb_build_object('n',n)
-        FROM generate_series(1,300) n RETURNING id) SELECT id FROM inserted JOIN generate_series(1,300) n ON id=md5('source'||n)::uuid ORDER BY n"))
+        FROM generate_series(1,300) n RETURNING id) SELECT id FROM inserted JOIN generate_series(1,300) n ON id=md5('source'||n)::uuid ORDER BY n")))
         .fetch_all(store.pool()).await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(bank_id,id) VALUES ('bank','doc')",
         s.qualify("documents")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {}(bank_id,document_id,chunk_id,chunk_index,chunk_text) VALUES ('bank','doc','source-chunk',0,'independent chunk')", s.qualify("chunks"))).execute(store.pool()).await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,document_id,chunk_id,chunk_index,chunk_text) VALUES ('bank','doc','source-chunk',0,'independent chunk')", s.qualify("chunks")))).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {units} SET chunk_id='source-chunk',document_id='doc' WHERE id=$1"
-    ))
+    )))
     .bind(ids[0])
     .execute(store.pool())
     .await
     .unwrap();
-    let observations: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let observations: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {units}(bank_id,text,fact_type,embedding,source_memory_ids,proof_count)
         SELECT 'bank','tea evidence '||n,'observation','[1,0,0]'::public.vector,$1,300
         FROM generate_series(1,2) n RETURNING id"
-    ))
+    )))
     .bind(&ids)
     .fetch_all(store.pool())
     .await
@@ -340,28 +340,28 @@ async fn large_chunk_recall_preserves_rank_order_and_independent_fact_budget() {
         .ensure_bank(&s, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(id,bank_id) VALUES ('doc','bank')",
         s.qualify("documents")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(chunk_id,document_id,bank_id,chunk_index,chunk_text)
         SELECT 'chunk'||n,'doc','bank',n,repeat('Compiler information '||n||'。 ',400)
         FROM generate_series(1,80) n",
         s.qualify("chunks")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}(bank_id,document_id,chunk_id,text,fact_type,embedding)
         SELECT 'bank','doc','chunk'||n,'fact '||n,'world','[1,0,0]'::public.vector
         FROM generate_series(1,80) n",
         s.qualify("memory_units")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
@@ -546,7 +546,7 @@ async fn large_pruned_decision_pool_deduplicates_only_survivors() {
         FactType::World,
         bank.internal_id,
     ));
-    sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
         .execute(store.pool())
         .await
         .unwrap();

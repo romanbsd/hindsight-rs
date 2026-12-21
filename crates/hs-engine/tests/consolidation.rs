@@ -164,10 +164,10 @@ async fn history(ctx: &RequestContext, id: MemoryId) -> Vec<Value> {
     let db = sqlx::PgPool::connect(&std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap())
         .await
         .unwrap();
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT content FROM {} WHERE observation_id=$1 ORDER BY id",
         schema(ctx).qualify("observation_history")
-    ))
+    )))
     .bind(id)
     .fetch_all(&db)
     .await
@@ -655,10 +655,10 @@ async fn provider_outage_is_persisted_and_exhausted_at_the_configured_bound() {
     let db = sqlx::PgPool::connect(&std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap())
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET consolidation_outage_at=now()-interval '31 minutes' WHERE id=$1",
         schema.qualify("memory_units")
-    ))
+    )))
     .bind(id)
     .execute(&db)
     .await
@@ -826,11 +826,11 @@ async fn final_round_schedules_only_relevant_refreshes_and_webhook_deliveries() 
         ("global", vec![]),
         ("unrelated", vec!["other"]),
     ] {
-        sqlx::query(&format!("INSERT INTO {}(id,bank_id,name,source_query,content,tags,trigger,last_refreshed_at) VALUES($1,'bank',$1,'question','', $2, '{{\"refresh_after_consolidation\":true}}'::jsonb, '2000-01-01')",schema.qualify("mental_models"))).bind(id).bind(tags).execute(&db).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,name,source_query,content,tags,trigger,last_refreshed_at) VALUES($1,'bank',$1,'question','', $2, '{{\"refresh_after_consolidation\":true}}'::jsonb, '2000-01-01')",schema.qualify("mental_models")))).bind(id).bind(tags).execute(&db).await.unwrap();
     }
     let webhook = Uuid::new_v4();
     let all_final = Uuid::new_v4();
-    sqlx::query(&format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['consolidation.completed']),($2,'bank','https://example.invalid',ARRAY['consolidation.refreshing_mental_models','consolidation.completed'])",schema.qualify("webhooks"))).bind(webhook).bind(all_final).execute(&db).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['consolidation.completed']),($2,'bank','https://example.invalid',ARRAY['consolidation.refreshing_mental_models','consolidation.completed'])",schema.qualify("webhooks")))).bind(webhook).bind(all_final).execute(&db).await.unwrap();
     let (outcome, op) = run(&engine, &store, &ctx).await;
     assert_eq!(outcome.mental_models_scheduled, 2);
     assert_eq!(
@@ -1849,16 +1849,16 @@ async fn doc17_empty_consolidation_skips_model_sweep_but_drains_persisted_refres
     )
     .await;
     let schema = schema(&ctx);
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id='bank'",
         schema.qualify("memory_units")
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {}(id,bank_id,name,source_query,content,tags,trigger,last_refreshed_at) VALUES('imported','bank','Imported','question','Imported answer',ARRAY['topic'],'{{\"refresh_after_consolidation\":true}}'::jsonb,'2000-01-01')",schema.qualify("mental_models")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,name,source_query,content,tags,trigger,last_refreshed_at) VALUES('imported','bank','Imported','question','Imported answer',ARRAY['topic'],'{{\"refresh_after_consolidation\":true}}'::jsonb,'2000-01-01')",schema.qualify("mental_models"))))
         .execute(store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['consolidation.consolidating','consolidation.refreshing_mental_models','consolidation.completed'])",schema.qualify("webhooks")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['consolidation.consolidating','consolidation.refreshing_mental_models','consolidation.completed'])",schema.qualify("webhooks"))))
         .bind(Uuid::new_v4()).execute(store.pool()).await.unwrap();
     let manual = ConsolidationTask {
         caller_requested: true,

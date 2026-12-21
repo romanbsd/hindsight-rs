@@ -131,10 +131,10 @@ impl Fixture {
 
     pub async fn cleanup(self) {
         self.state.shutdown().await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(&self.schema)
-        ))
+        )))
         .execute(self.store.pool())
         .await
         .unwrap();

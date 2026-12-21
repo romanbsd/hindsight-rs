@@ -10,7 +10,7 @@ workspace = true
 
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 anyhow.workspace = true
 axum = { version = "0.8", features = ["json", "multipart"] }
 hs-core.workspace = true
@@ -18,7 +18,7 @@ hs-store.workspace = true
 hs-engine = { version = "0.1.0", path = "../hs-engine", default-features = false }
 http-body = "1"
 jiff.workspace = true
-jsonschema = { version = "0.64.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-streamable-http-server", "transport-io"] }
@@ -29,7 +29,7 @@ subtle = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace", "request-id", "limit"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "cors", "trace", "request-id", "limit"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

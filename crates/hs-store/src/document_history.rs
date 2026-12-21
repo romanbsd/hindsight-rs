@@ -105,7 +105,7 @@ impl PgStore {
     ) -> Result<()> {
         if !events.is_empty() {
             let events = serde_json::to_value(events).map_err(anyhow::Error::from)?;
-            sqlx::query(&format!("UPDATE {} SET result_metadata=jsonb_set(coalesce(result_metadata,'{{}}'), '{{document_events}}',coalesce(result_metadata->'document_events','[]') || $3::jsonb) WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=jsonb_set(coalesce(result_metadata,'{{}}'), '{{document_events}}',coalesce(result_metadata->'document_events','[]') || $3::jsonb) WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))))
                 .bind(bank).bind(operation).bind(events).execute(&mut **tx).await.map_err(db)?;
         }
         Ok(())
@@ -124,7 +124,7 @@ impl PgStore {
         if changes.is_empty() {
             return Ok(());
         }
-        let rows:Vec<(String,String,Vec<MemoryId>)>=sqlx::query_as(&format!("SELECT m.document_id,c.kind,array_agg(DISTINCT c.id ORDER BY c.id) FROM jsonb_to_recordset($2::jsonb) c(id uuid,sources uuid[],kind text) JOIN {} m ON m.id=ANY(c.sources) AND m.bank_id=$1 WHERE m.document_id IS NOT NULL GROUP BY m.document_id,c.kind",s.qualify("memory_units")))
+        let rows:Vec<(String,String,Vec<MemoryId>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT m.document_id,c.kind,array_agg(DISTINCT c.id ORDER BY c.id) FROM jsonb_to_recordset($2::jsonb) c(id uuid,sources uuid[],kind text) JOIN {} m ON m.id=ANY(c.sources) AND m.bank_id=$1 WHERE m.document_id IS NOT NULL GROUP BY m.document_id,c.kind",s.qualify("memory_units"))))
             .bind(bank).bind(serde_json::to_value(changes).map_err(anyhow::Error::from)?).fetch_all(&mut **tx).await.map_err(db)?;
         let mut events = std::collections::BTreeMap::new();
         for (document, kind, ids) in rows {

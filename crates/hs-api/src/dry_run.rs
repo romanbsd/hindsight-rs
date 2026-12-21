@@ -25,10 +25,7 @@ async fn extract(
     if !state.config.enable_dry_run_extract {
         return Err(Error::NotFound("Dry-run extraction is disabled. Set HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT=true to re-enable.".into()).into());
     }
-    let result = state
-        .engine
-        .extract_dry_run(&path.bank, input, &path.ctx)
-        .await?;
+    let result = Box::pin(state.engine.extract_dry_run(&path.bank, input, &path.ctx)).await?;
     Ok(Json(
         json!({"facts":result.facts,"chunks":result.chunks,"usage":crate::memory::usage_payload(result.usage)}),
     ))

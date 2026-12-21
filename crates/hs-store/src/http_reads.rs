@@ -234,7 +234,7 @@ impl TimeBounds {
         Ok(Self { start, end })
     }
 
-    fn push_sql(self, sql: &mut QueryBuilder<'_, Postgres>, column: &str) {
+    fn push_sql(self, sql: &mut QueryBuilder<Postgres>, column: &str) {
         sql.push(" AND ").push(column).push(" IS NOT NULL");
         if let Some(start) = self.start {
             sql.push(" AND ").push(column).push(" >= ").push_bind(start);
@@ -311,7 +311,7 @@ impl DocumentAfter {
         Ok(Self { first, second, id })
     }
 
-    fn push_sql<'a>(&'a self, sql: &mut QueryBuilder<'a, Postgres>, order: DocumentOrder) {
+    fn push_sql(&self, sql: &mut QueryBuilder<Postgres>, order: DocumentOrder) {
         let axis = order.column();
         sql.push(format!(" WHERE d.{axis}<="))
             .push_bind(self.first)
@@ -371,10 +371,10 @@ fn memory_entities(schema: &Schema<'_>, archived: bool) -> String {
     }
 }
 
-fn push_detail_attachments<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+fn push_detail_attachments(
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
-    scope: &'a TagFilter,
+    scope: &TagFilter,
     include: bool,
 ) -> Result<()> {
     if include {
@@ -406,10 +406,10 @@ fn memory_projection(schema: &Schema<'_>, archived: bool) -> String {
         'observation_scopes',m.observation_scopes,{archive_fields})")
 }
 
-fn memory_filters<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+fn memory_filters(
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
-    q: &'a MemoryBrowse,
+    q: &MemoryBrowse,
     units: &str,
 ) -> Result<()> {
     if let Some(fact) = q.fact_type {
@@ -468,7 +468,7 @@ fn memory_page_query<'a>(
     q: &'a MemoryBrowse,
     offset: i64,
     limit: i64,
-) -> Result<(QueryBuilder<'a, Postgres>, String, String)> {
+) -> Result<(QueryBuilder<Postgres>, String, String)> {
     let (offset, limit) = pagination(offset, limit, 5000)?;
     let units = s.qualify(if q.invalidated {
         "invalidated_memory_units"
@@ -537,7 +537,7 @@ fn memory_detail_query<'a>(
     ids: &'a [Uuid],
     scope: &'a TagFilter,
     attachments: bool,
-) -> Result<QueryBuilder<'a, Postgres>> {
+) -> Result<QueryBuilder<Postgres>> {
     let units = s.qualify("memory_units");
     let archived = s.qualify("invalidated_memory_units");
     let current = memory_projection(s, false);
@@ -830,10 +830,10 @@ impl PgStore {
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(db)?;
-        let row: Option<(String,Vec<Uuid>,Option<Vec<String>>)> = sqlx::query_as(&format!(
+        let row: Option<(String,Vec<Uuid>,Option<Vec<String>>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH live AS MATERIALIZED (SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]) AS sources,tags FROM {units} WHERE bank_id=$1 AND id=$2)
              SELECT * FROM live UNION ALL SELECT fact_type,coalesce(source_memory_ids,ARRAY[]::uuid[]),tags FROM {archived}
-             WHERE bank_id=$1 AND id=$2 AND NOT EXISTS(SELECT 1 FROM live)"))
+             WHERE bank_id=$1 AND id=$2 AND NOT EXISTS(SELECT 1 FROM live)")))
             .bind(bank).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
         let Some((kind, mut current_sources, tags)) = row else {
             return Ok(None);
@@ -842,10 +842,10 @@ impl PgStore {
             return Ok(None);
         }
         let mut entries: Vec<Value> = if kind == "observation" {
-            sqlx::query_scalar(&format!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT content || jsonb_build_object('changed_at',changed_at) FROM {history}
                 WHERE bank_id=$1 AND observation_id=$2 ORDER BY changed_at DESC,id DESC"
-            ))
+            )))
             .bind(bank)
             .bind(id)
             .fetch_all(&mut *tx)
@@ -1022,10 +1022,10 @@ impl PgStore {
         s: &Schema<'_>,
         id: &str,
     ) -> Result<Option<hs_core::types::Chunk>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE chunk_id=$1",
             s.qualify("chunks")
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *self.acquire().await?)
         .await
@@ -1043,7 +1043,7 @@ impl PgStore {
     ) -> Result<Option<(hs_core::types::Chunk, Vec<String>)>> {
         let chunks = s.qualify("chunks");
         let docs = s.qualify("documents");
-        let row = sqlx::query(&format!("SELECT c.*,coalesce(d.tags,ARRAY[]::varchar[]) AS document_tags FROM {chunks} c JOIN {docs} d ON d.bank_id=c.bank_id AND d.id=c.document_id WHERE c.chunk_id=$1")).bind(id).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT c.*,coalesce(d.tags,ARRAY[]::varchar[]) AS document_tags FROM {chunks} c JOIN {docs} d ON d.bank_id=c.bank_id AND d.id=c.document_id WHERE c.chunk_id=$1"))).bind(id).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
         row.as_ref()
             .map(|row| {
                 Ok((
@@ -1224,7 +1224,7 @@ impl PgStore {
 }
 
 fn visible_mentions<'a>(
-    sql: &mut QueryBuilder<'a, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     s: &Schema<'_>,
     bank: &'a str,
     tags: &'a TagFilter,

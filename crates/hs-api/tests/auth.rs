@@ -273,10 +273,10 @@ async fn static_keys_lazy_migration_alias_and_session_isolation() {
         .unwrap();
     assert_eq!(stolen.status(), StatusCode::NOT_FOUND);
     for name in [&alice, &bob] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(name)
-        ))
+        )))
         .execute(f.store.pool())
         .await
         .unwrap();
@@ -537,10 +537,10 @@ async fn memory_defense_redaction_block_and_durable_events() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let schema = hs_store::Schema::new(&f.schema).unwrap();
-    let payloads: Vec<Value> = sqlx::query_scalar(&format!(
+    let payloads: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT task_payload FROM {} WHERE bank_id='defense' AND task_payload IS NOT NULL",
         schema.qualify("async_operations")
-    ))
+    )))
     .fetch_all(f.store.pool())
     .await
     .unwrap();
@@ -575,7 +575,7 @@ async fn memory_defense_redaction_block_and_durable_events() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["detail"]["violations"][0]["index"], 0);
     assert_eq!(body["detail"]["violations"][1]["index"], 1);
-    let block_events: i64 = sqlx::query_scalar(&format!("SELECT count(DISTINCT task_payload->>'event_id') FROM {} WHERE bank_id='defense' AND task_payload->>'status'='block'",schema.qualify("async_operations"))).fetch_one(f.store.pool()).await.unwrap();
+    let block_events: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(DISTINCT task_payload->>'event_id') FROM {} WHERE bank_id='defense' AND task_payload->>'status'='block'",schema.qualify("async_operations")))).fetch_one(f.store.pool()).await.unwrap();
     assert_eq!(block_events, 2);
     assert!(
         f.store
@@ -621,10 +621,10 @@ async fn knowledge_bank_kind_is_disclosed_only_after_authorization() {
     )
     .await;
     let schema = hs_store::Schema::new(&f.schema).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {} (bank_id,kind) VALUES ('library','knowledge')",
         schema.qualify("banks")
-    ))
+    )))
     .execute(f.store.pool())
     .await
     .unwrap();

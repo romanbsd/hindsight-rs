@@ -1700,10 +1700,10 @@ mod tests {
             calls[0],
             calls[1]
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(s.as_str())
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1744,10 +1744,10 @@ mod tests {
             .ensure_bank(&s, bank, &hs_store::BankDefaults::default())
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {}(bank_id,id) SELECT $1,'doc-'||i FROM generate_series(0,510,2) i",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .execute(store.pool())
         .await
@@ -1843,10 +1843,10 @@ mod tests {
             median_ms(all_batched),
             median_ms(preflight)
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(s.as_str())
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

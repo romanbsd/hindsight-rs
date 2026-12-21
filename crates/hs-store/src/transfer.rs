@@ -324,10 +324,10 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        let exists: bool = sqlx::query_scalar(&format!(
+        let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE bank_id=$1 AND kind='memory')",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .fetch_one(&mut *tx)
         .await
@@ -435,9 +435,10 @@ impl PgStore {
             let statement = format!(
                 "SELECT {projection} FROM {from} WHERE t.bank_id=$1{condition} ORDER BY {order}"
             );
-            let mut query = sqlx::query_scalar::<_, Json<Value>>(&statement)
-                .bind(bank)
-                .fetch(&mut *tx);
+            let mut query =
+                sqlx::query_scalar::<_, Json<Value>>(sqlx::AssertSqlSafe(statement.clone()))
+                    .bind(bank)
+                    .fetch(&mut *tx);
             while let Some(Json(mut value)) = query.try_next().await.map_err(db)? {
                 if table == "invalidated_memory_units"
                     && let Some(object) = value.as_object_mut()
@@ -473,7 +474,7 @@ async fn read_documents(
     let statement = format!(
         "SELECT jsonb_build_object('id',id,'original_text',original_text,'retain_params',retain_params,'tags',coalesce(tags,'{{}}'),'created_at',created_at) FROM {docs} WHERE bank_id=$1 AND ($2::text[] IS NULL OR id=ANY($2)) ORDER BY created_at,id"
     );
-    let mut read = sqlx::query_scalar::<_, Json<Value>>(&statement)
+    let mut read = sqlx::query_scalar::<_, Json<Value>>(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(selection.document_ids.as_deref())
         .fetch(&mut *conn);
@@ -492,7 +493,7 @@ async fn read_documents(
     let statement = format!(
         "SELECT document_id,jsonb_build_object('chunk_index',chunk_index,'chunk_text',chunk_text) AS payload FROM {chunks} WHERE bank_id=$1 AND document_id=ANY($2) ORDER BY document_id,chunk_index"
     );
-    let mut read = sqlx::query(&statement)
+    let mut read = sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(&selected)
         .fetch(&mut *conn);
@@ -516,7 +517,7 @@ async fn read_documents(
       CASE WHEN $3 THEN to_jsonb(m.consolidated_at)#>>'{{}}' END AS consolidated_at,
       CASE WHEN $3 THEN to_jsonb(m.consolidation_failed_at)#>>'{{}}' END AS consolidation_failed_at,{entity_names} AS entities
       FROM {units} m WHERE m.bank_id=$1 AND m.document_id=ANY($2) AND m.fact_type IN ('world','experience') ORDER BY m.document_id,m.created_at,m.id");
-    let mut read = sqlx::query(&statement)
+    let mut read = sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
         .bind(bank)
         .bind(&selected)
         .bind(lifecycle)
@@ -581,7 +582,7 @@ async fn read_documents(
     let statement = format!(
         "SELECT from_unit_id,to_unit_id,link_type FROM {links} WHERE bank_id=$1 AND link_type IN ('causes','caused_by','enables','prevents'){condition} ORDER BY from_unit_id,to_unit_id,link_type"
     );
-    let query = sqlx::query(&statement).bind(bank);
+    let query = sqlx::query(sqlx::AssertSqlSafe(statement.clone())).bind(bank);
     let query = if let Some(ids) = &selected_facts {
         query.bind(ids)
     } else {
@@ -631,7 +632,7 @@ async fn read_observations(
     let statement = format!(
         "SELECT source_memory_ids,jsonb_build_object('source_id',id,'text',text,'created_at',created_at,'tags',tags,'event_date',event_date,'occurred_start',occurred_start,'occurred_end',occurred_end,'mentioned_at',mentioned_at,'observation_scopes',observation_scopes,'proof_count',coalesce(proof_count,cardinality(source_memory_ids))) AS payload FROM {units} WHERE bank_id=$1 AND fact_type='observation'{condition} ORDER BY created_at,id"
     );
-    let query = sqlx::query(&statement).bind(bank);
+    let query = sqlx::query(sqlx::AssertSqlSafe(statement.clone())).bind(bank);
     let query = if let Some(ids) = &selected_facts {
         query.bind(ids)
     } else {
@@ -685,20 +686,21 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        let Json(config): Json<Map<String, Value>> = sqlx::query_scalar(&format!(
-            "SELECT config FROM {} WHERE bank_id=$1 AND kind='memory'",
-            s.qualify("banks")
-        ))
-        .bind(bank)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| Error::NotFound("Bank not found".into()))?;
+        let Json(config): Json<Map<String, Value>> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT config FROM {} WHERE bank_id=$1 AND kind='memory'",
+                s.qualify("banks")
+            )))
+            .bind(bank)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| Error::NotFound("Bank not found".into()))?;
         let models = s.qualify("mental_models");
         let pages = s.qualify("knowledge_pages");
-        let mental_models:Vec<Json<Value>>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',m.id,'name',m.name,'source_query',m.source_query,'tags',coalesce(m.tags,'{{}}'),'max_tokens',m.max_tokens,'trigger',m.trigger) FROM {models} m WHERE m.bank_id=$1 AND NOT EXISTS(SELECT 1 FROM {pages} p WHERE p.bank_id=m.bank_id AND p.mental_model_id=m.id) ORDER BY m.id LIMIT 10001"))
+        let mental_models:Vec<Json<Value>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('id',m.id,'name',m.name,'source_query',m.source_query,'tags',coalesce(m.tags,'{{}}'),'max_tokens',m.max_tokens,'trigger',m.trigger) FROM {models} m WHERE m.bank_id=$1 AND NOT EXISTS(SELECT 1 FROM {pages} p WHERE p.bank_id=m.bank_id AND p.mental_model_id=m.id) ORDER BY m.id LIMIT 10001")))
             .bind(bank).fetch_all(&mut *tx).await.map_err(db)?;
-        let directives:Vec<Json<Value>>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',id,'name',name,'content',content,'priority',priority,'is_active',is_active,'tags',coalesce(tags,'{{}}')) FROM {} WHERE bank_id=$1 ORDER BY name,id LIMIT 10001",s.qualify("directives")))
+        let directives:Vec<Json<Value>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT jsonb_build_object('id',id,'name',name,'content',content,'priority',priority,'is_active',is_active,'tags',coalesce(tags,'{{}}')) FROM {} WHERE bank_id=$1 ORDER BY name,id LIMIT 10001",s.qualify("directives"))))
             .bind(bank).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         if mental_models.len() > 10000 || directives.len() > 10000 {

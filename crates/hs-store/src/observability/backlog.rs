@@ -55,8 +55,8 @@ async fn collect(pool: &PgPool, per_bank: bool) -> Result<Counts> {
     for name in schemas {
         let s = Schema::new(&name)?;
         let bank = if per_bank { "bank_id" } else { "NULL::text" };
-        let ops:Vec<(Option<String>,String,String,i64)>=sqlx::query_as(&format!("SELECT {bank},operation_type,status,count(*) FROM {} WHERE status IN ('pending','processing','failed') GROUP BY 1,2,3",s.qualify("async_operations"))).fetch_all(pool).await.map_err(db)?;
-        let consolidation:Vec<(Option<String>,i64,i64)>=sqlx::query_as(&format!("SELECT {bank},count(*) FILTER(WHERE consolidated_at IS NULL AND consolidation_failed_at IS NULL),count(*) FILTER(WHERE consolidation_failed_at IS NOT NULL) FROM {} WHERE fact_type IN ('world','experience') GROUP BY 1",s.qualify("memory_units"))).fetch_all(pool).await.map_err(db)?;
+        let ops:Vec<(Option<String>,String,String,i64)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {bank},operation_type,status,count(*) FROM {} WHERE status IN ('pending','processing','failed') GROUP BY 1,2,3",s.qualify("async_operations")))).fetch_all(pool).await.map_err(db)?;
+        let consolidation:Vec<(Option<String>,i64,i64)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {bank},count(*) FILTER(WHERE consolidated_at IS NULL AND consolidation_failed_at IS NULL),count(*) FILTER(WHERE consolidation_failed_at IS NOT NULL) FROM {} WHERE fact_type IN ('world','experience') GROUP BY 1",s.qualify("memory_units")))).fetch_all(pool).await.map_err(db)?;
         for (bank, op, status, count) in ops {
             let mut labels = labels(&name, bank);
             labels.extend([("operation_type".into(), op), ("status".into(), status)]);

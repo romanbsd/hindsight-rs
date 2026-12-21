@@ -14,7 +14,7 @@ const EMBEDDING_DIMENSIONS: &str = "SELECT atttypmod FROM pg_catalog.pg_attribut
      WHERE attrelid = $1::regclass AND attname = 'embedding' AND NOT attisdropped";
 
 pub(crate) async fn supports_hnsw(conn: &mut PgConnection, s: &Schema<'_>) -> Result<bool> {
-    let dimensions: i32 = sqlx::query_scalar(EMBEDDING_DIMENSIONS)
+    let dimensions: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(EMBEDDING_DIMENSIONS))
         .bind(s.qualify("memory_units"))
         .fetch_one(conn)
         .await
@@ -55,7 +55,7 @@ pub(crate) async fn create_index(
     )
     .bind(parallel).bind(&index).bind(table).bind(fact.as_str()).bind(bank)
     .fetch_one(&mut *conn).await.map_err(db)?;
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
         .persistent(false)
         .execute(conn)
         .await
@@ -120,7 +120,7 @@ impl PgStore {
         } else {
             "$2::text IS NULL"
         };
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH target AS MATERIALIZED (
                 SELECT b.bank_id, b.internal_id FROM {banks} b WHERE {bank_filter}
                   AND ({EMBEDDING_DIMENSIONS}) BETWEEN 1 AND $3
@@ -143,7 +143,7 @@ impl PgStore {
                      LIMIT $9) eligible) >= $9
                END
              LIMIT $10",
-        ))
+        )))
         .bind(&table)
         .bind(bank)
         .bind(HNSW_MAX_DIMENSIONS)
@@ -235,10 +235,10 @@ impl PgStore {
 }
 
 async fn bank_uuid(conn: &mut PgConnection, s: &Schema<'_>, bank: &str) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT internal_id FROM {} WHERE bank_id = $1",
         s.qualify("banks")
-    ))
+    )))
     .bind(bank)
     .fetch_optional(conn)
     .await
@@ -246,10 +246,10 @@ async fn bank_uuid(conn: &mut PgConnection, s: &Schema<'_>, bank: &str) -> Resul
 }
 
 async fn drop_index(conn: &mut PgConnection, s: &Schema<'_>, name: &str) -> Result<()> {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP INDEX CONCURRENTLY IF EXISTS {}",
         s.qualify(name)
-    ))
+    )))
     .execute(conn)
     .await
     .map_err(db)?;

@@ -63,7 +63,7 @@ async fn operations_and_webhooks_are_scoped_and_payloads_redacted() {
     assert_eq!(list["operations"][0]["items_count"], 1);
     assert!(!list.to_string().contains("private text"));
     let table = schema.qualify("async_operations");
-    sqlx::query(&format!("UPDATE {table} SET result_metadata=jsonb_build_object('items_count',NULL::integer,'internal_unused','large metadata') WHERE operation_id=$1"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET result_metadata=jsonb_build_object('items_count',NULL::integer,'internal_unused','large metadata') WHERE operation_id=$1")))
         .bind(id).execute(fixture.store.pool()).await.unwrap();
     let (status, list, _) = fixture
         .request(Method::GET, &format!("{BANK}/operations?type=retain"), None)

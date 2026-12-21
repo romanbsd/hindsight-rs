@@ -63,13 +63,13 @@ async fn migration_resumes_and_guards_old_model() {
     }
     let mem = s.qualify("memory_units");
     let mm = s.qualify("mental_models");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {mem}(bank_id,text,embedding) VALUES('b','fact','[1,0,0]')"
-    ))
+    )))
     .execute(old.pool())
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {mm}(bank_id,id,name,source_query,content,embedding) VALUES('b','same','name','query','content','[1,0,0]'),('other','same','name','query','content','[1,0,0]')")).execute(old.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {mm}(bank_id,id,name,source_query,content,embedding) VALUES('b','same','name','query','content','[1,0,0]'),('other','same','name','query','content','[1,0,0]')"))).execute(old.pool()).await.unwrap();
     let mut conn = old.pool().acquire().await.unwrap();
     let model = NewModel::default();
     let id = model.describe().storage_model_id();
@@ -81,10 +81,12 @@ async fn migration_resumes_and_guards_old_model() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
-    sqlx::query(&format!("UPDATE {mem} SET text='edited'"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {mem} SET text='edited'"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     assert_eq!(
         reembed::write_rows(
             &mut conn,
@@ -112,7 +114,7 @@ async fn migration_resumes_and_guards_old_model() {
     // traces retain each bank incarnation without splitting the provider call.
     assert_eq!(model.calls.load(Ordering::Relaxed), 2);
     old.flush_observability().await.unwrap();
-    let traces:Vec<(String,bool)>=sqlx::query_as(&format!("SELECT r.bank_id,r.metadata->>'bank_internal_id'=b.internal_id::text FROM {} r JOIN {} b USING(bank_id) WHERE r.operation='reembed' AND r.scope='embedding_document' ORDER BY r.bank_id",s.qualify("llm_requests"),s.qualify("banks"))).fetch_all(old.pool()).await.unwrap();
+    let traces:Vec<(String,bool)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT r.bank_id,r.metadata->>'bank_internal_id'=b.internal_id::text FROM {} r JOIN {} b USING(bank_id) WHERE r.operation='reembed' AND r.scope='embedding_document' ORDER BY r.bank_id",s.qualify("llm_requests"),s.qualify("banks")))).fetch_all(old.pool()).await.unwrap();
     assert_eq!(
         traces,
         [
@@ -121,9 +123,9 @@ async fn migration_resumes_and_guards_old_model() {
             (String::from("other"), true)
         ]
     );
-    let vectors: Vec<String> = sqlx::query_scalar(&format!(
+    let vectors: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT embedding::text FROM {mm} ORDER BY bank_id"
-    ))
+    )))
     .fetch_all(old.pool())
     .await
     .unwrap();
@@ -132,10 +134,12 @@ async fn migration_resumes_and_guards_old_model() {
         .await
         .unwrap();
     assert_eq!(again.rows_embedded, 0);
-    let err = sqlx::query(&format!("UPDATE {mem} SET embedding='[1,0,0,0]'"))
-        .execute(old.pool())
-        .await
-        .unwrap_err();
+    let err = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {mem} SET embedding='[1,0,0,0]'"
+    )))
+    .execute(old.pool())
+    .await
+    .unwrap_err();
     assert_eq!(
         err.as_database_error().unwrap().code().as_deref(),
         Some("HS503")
@@ -156,10 +160,12 @@ async fn migration_resumes_and_guards_old_model() {
         old.ensure_embedding_dimension(&s, 3).await,
         Err(Error::Conflict(_))
     ));
-    sqlx::query(&format!("UPDATE {mem} SET embedding='[1,0,0,0]'"))
-        .execute(fresh.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {mem} SET embedding='[1,0,0,0]'"
+    )))
+    .execute(fresh.pool())
+    .await
+    .unwrap();
     assert_eq!(
         reembed_schema(&fresh, &s, None, &TimeZone::UTC, options)
             .await
@@ -167,14 +173,16 @@ async fn migration_resumes_and_guards_old_model() {
             .status,
         "finished"
     );
-    sqlx::query(&format!("UPDATE {mem} SET embedding='[0,1,0,0]'"))
-        .execute(old.pool())
-        .await
-        .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {mem} SET embedding='[0,1,0,0]'"
+    )))
+    .execute(old.pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(&name)
-    ))
+    )))
     .execute(fresh.pool())
     .await
     .unwrap();

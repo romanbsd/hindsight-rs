@@ -142,11 +142,11 @@ async fn swap(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {},{} IN SHARE ROW EXCLUSIVE MODE",
         schema.qualify("memory_units"),
         schema.qualify("mental_models")
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .map_err(db)?;
@@ -241,11 +241,11 @@ pub async fn reembed_schema(
                 Err(error) => return Err(error),
             }
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ANALYZE {},{}",
             schema.qualify("memory_units"),
             schema.qualify("mental_models")
-        ))
+        )))
         .execute(&mut *conn)
         .await
         .map_err(db)?;

@@ -727,7 +727,7 @@ fn plan_fingerprint(
         digest.update(piece.item.to_le_bytes());
         digest.update(piece.hash.as_bytes());
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn document_row(
@@ -791,7 +791,7 @@ fn chunk_text_parsed(text: &str, item: &Item, parsed: Option<Value>) -> Result<V
 }
 
 pub(super) fn hash(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text))
+    hex::encode(Sha256::digest(text))
 }
 
 fn json_tail_of(chunk: &Value, body: &Value) -> bool {

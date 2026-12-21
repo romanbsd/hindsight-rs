@@ -889,10 +889,10 @@ mod tests {
             "fixed ranking 4 token budgets: independent {:?}, shared {:?}",
             times[0][3], times[1][3]
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             hs_store::quote_ident(&name)
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();

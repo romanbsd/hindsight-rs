@@ -258,10 +258,10 @@ async fn concurrent_appends_and_retention_preserve_sequences_and_unsaved_data() 
     )
     .await;
     let schema = Schema::new(&f.schema).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET created_at=now()-interval '9 days' WHERE bank_id='live'",
         schema.qualify("session_turns")
-    ))
+    )))
     .execute(f.store.pool())
     .await
     .unwrap();

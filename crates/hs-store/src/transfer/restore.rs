@@ -332,10 +332,10 @@ impl PgStore {
     /// # Errors
     /// Returns missing-bank or storage errors.
     pub async fn require_transfer_bank_in(tx: &mut PgTx, s: &Schema<'_>, bank: &str) -> Result<()> {
-        let kind: Option<String> = sqlx::query_scalar(&format!(
+        let kind: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT kind FROM {} WHERE bank_id=$1 FOR KEY SHARE",
             s.qualify("banks")
-        ))
+        )))
         .bind(bank)
         .fetch_optional(&mut **tx)
         .await
@@ -362,7 +362,7 @@ impl PgStore {
             .and_then(Value::as_str)
             .map(|name| if name == source { bank } else { name });
         let table = s.qualify("banks");
-        sqlx::query(&format!("UPDATE {table} SET name=coalesce($2,name),disposition=coalesce($3,disposition),mission=$4,config=coalesce($5,config),created_at=coalesce($6::timestamptz,created_at),updated_at=coalesce($7::timestamptz,updated_at),last_consolidated_at=$8::timestamptz,mission_changed_at=$9::timestamptz WHERE bank_id=$1"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET name=coalesce($2,name),disposition=coalesce($3,disposition),mission=$4,config=coalesce($5,config),created_at=coalesce($6::timestamptz,created_at),updated_at=coalesce($7::timestamptz,updated_at),last_consolidated_at=$8::timestamptz,mission_changed_at=$9::timestamptz WHERE bank_id=$1")))
             .bind(bank).bind(name).bind(row.get("disposition").filter(|value|!value.is_null()).map(Json))
             .bind(row.get("mission").and_then(Value::as_str)).bind(row.get("config").filter(|value|!value.is_null()).map(Json))
             .bind(row.get("created_at").and_then(Value::as_str)).bind(row.get("updated_at").and_then(Value::as_str))
@@ -406,10 +406,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {} WHERE bank_id=$1 AND id=ANY($2)",
             s.qualify("documents")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(conn)
@@ -453,10 +453,10 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {} WHERE bank_id=$1 AND id=ANY($2)",
             s.qualify("mental_models")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(conn)
@@ -534,7 +534,7 @@ impl PgStore {
     ) -> Result<()> {
         Self::require_worker_claim_in(tx, s, operation_bank, ctx.worker_claim.as_ref()).await?;
         if let Some(claim) = &ctx.worker_claim {
-            sqlx::query(&format!("UPDATE {} SET result_metadata=result_metadata||jsonb_build_object('transfer_commit',$3::jsonb) WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=result_metadata||jsonb_build_object('transfer_commit',$3::jsonb) WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))))
                 .bind(operation_bank).bind(claim.operation_id).bind(Json(result)).execute(&mut **tx).await.map_err(db)?;
         }
         Ok(())
@@ -552,10 +552,10 @@ impl PgStore {
         if names.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let rows: Vec<(String, Uuid)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT canonical_name,id FROM {} WHERE bank_id=$1 AND canonical_name=ANY($2) ORDER BY canonical_name,id",
             s.qualify("entities")
-        )).bind(bank).bind(names).fetch_all(&mut **tx).await.map_err(db)?;
+        ))).bind(bank).bind(names).fetch_all(&mut **tx).await.map_err(db)?;
         let mut ids: std::collections::HashMap<String, Vec<Uuid>> =
             std::collections::HashMap::new();
         for (name, id) in rows {
@@ -605,7 +605,7 @@ impl PgStore {
                 .into_iter()
                 .filter(|kind| fact_types.contains(kind))
             {
-                sqlx::query(&semantic)
+                sqlx::query(sqlx::AssertSqlSafe(semantic.clone()))
                     .bind(bank)
                     .bind(batch)
                     .bind(kind.as_str())
@@ -615,7 +615,7 @@ impl PgStore {
                     .await
                     .map_err(db)?;
             }
-            sqlx::query(&temporal)
+            sqlx::query(sqlx::AssertSqlSafe(temporal.clone()))
                 .bind(bank)
                 .bind(batch)
                 .execute(&mut **tx)
@@ -634,10 +634,10 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<std::collections::HashSet<String>> {
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {} WHERE bank_id<>$1 AND id=ANY($2)",
             s.qualify("knowledge_pages")
-        ))
+        )))
         .bind(bank)
         .bind(ids)
         .fetch_all(&mut **tx)
@@ -657,7 +657,7 @@ impl PgStore {
         bank: &str,
         ids: &[Uuid],
     ) -> Result<()> {
-        sqlx::query(&format!("UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1 AND id=ANY($2) AND fact_type IN ('world','experience') AND consolidated_at IS NULL AND consolidation_failed_at IS NULL",s.qualify("memory_units")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1 AND id=ANY($2) AND fact_type IN ('world','experience') AND consolidated_at IS NULL AND consolidation_failed_at IS NULL",s.qualify("memory_units"))))
             .bind(bank).bind(ids).execute(&mut **tx).await.map_err(db)?;
         Ok(())
     }
@@ -677,8 +677,8 @@ async fn write_transfer_batch(
         .map(|(_, name)| crate::quote_ident(name))
         .collect::<Vec<_>>()
         .join(",");
-    let count = sqlx::query(&format!(
+    let count = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} ({columns}) SELECT {columns} FROM jsonb_populate_recordset(NULL::{table},$1) ON CONFLICT DO NOTHING"
-    )).bind(Json(rows)).execute(&mut **tx).await.map_err(db)?.rows_affected();
+    ))).bind(Json(rows)).execute(&mut **tx).await.map_err(db)?.rows_affected();
     Ok(count)
 }

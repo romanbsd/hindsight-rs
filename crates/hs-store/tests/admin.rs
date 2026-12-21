@@ -21,16 +21,19 @@ async fn create_schema(store: &PgStore, name: &str) {
     store.ensure_embedding_dimension(&s, 3).await.unwrap();
 }
 async fn clean(store: &PgStore, s: &Schema<'_>) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {} CASCADE",
         hs_store::quote_ident(s.as_str())
-    ))
+    )))
     .execute(store.pool())
     .await
     .unwrap();
 }
 async fn exec(store: &PgStore, sql: &str) {
-    sqlx::query(sql).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(store.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -64,14 +67,16 @@ async fn backup_and_restore_with_evolving_columns_and_sequence() {
     let restored = store.restore_schema(&t, &path).await.unwrap();
     assert_eq!(restored.schema, source);
     assert_eq!(store.admin_bank_ids(&t).await.unwrap(), ["source"]);
-    let row: (i64, String, String) = sqlx::query_as(&format!("SELECT id,keep,added FROM {dest}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let row: (i64, String, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id,keep,added FROM {dest}"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(row, (12, "first".into(), "new".into()));
-    let next: i64 = sqlx::query_scalar(&format!(
+    let next: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {dest}(keep) VALUES('second') RETURNING id"
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -82,10 +87,11 @@ async fn backup_and_restore_with_evolving_columns_and_sequence() {
     )
     .await;
     assert!(store.restore_schema(&t, &path).await.is_err());
-    let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {dest}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {dest}")))
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
     assert_eq!(count, 2);
     clean(&store, &s).await;
     clean(&store, &t).await;
@@ -130,11 +136,11 @@ async fn rename_worker_decommission_and_repair() {
     .await;
     let key = format!("{}documents/doc/file", file_key_prefix(&s, "old"));
     let documents = s.qualify("documents");
-    sqlx::query(&format!("INSERT INTO {documents}(id,bank_id,original_text,file_storage_key) VALUES('doc','old','kept',$1)")).bind(&key).execute(store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {documents}(id,bank_id,original_text,file_storage_key) VALUES('doc','old','kept',$1)"))).bind(&key).execute(store.pool()).await.unwrap();
     let file = s.qualify("file_storage");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {file}(storage_key,data) VALUES($1,'abc')"
-    ))
+    )))
     .bind(&key)
     .execute(store.pool())
     .await
@@ -154,22 +160,25 @@ async fn rename_worker_decommission_and_repair() {
     assert_eq!(result.native_files, 1);
     assert_eq!(store.admin_bank_ids(&s).await.unwrap(), ["new"]);
     let moved = format!("{}documents/doc/file", file_key_prefix(&s, "new"));
-    let key: String = sqlx::query_scalar(&format!("SELECT file_storage_key FROM {documents}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let key: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT file_storage_key FROM {documents}"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(key, moved);
     assert_eq!(store.get_file(&s, &moved).await.unwrap().unwrap(), b"abc");
-    let payload: String =
-        sqlx::query_scalar(&format!("SELECT task_payload->>'bank_id' FROM {ops}"))
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let payload: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT task_payload->>'bank_id' FROM {ops}"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(payload, "new");
-    let alias_count: i64 = sqlx::query_scalar(&format!(
+    let alias_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {}",
         s.qualify("bank_aliases")
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -206,15 +215,17 @@ async fn repair_knowledge_lexical_state_preserves_embeddings() {
     )
     .await;
     assert_eq!(store.admin_repair_knowledge(&s, true).await.unwrap(), 1);
-    let vector: String = sqlx::query_scalar(&format!("SELECT search_vector::text FROM {passages}"))
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let vector: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT search_vector::text FROM {passages}"
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(vector, "'stale':1");
     assert_eq!(store.admin_repair_knowledge(&s, false).await.unwrap(), 1);
-    let row: (String, String) = sqlx::query_as(&format!(
+    let row: (String, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT search_vector::text,embedding::text FROM {passages}"
-    ))
+    )))
     .fetch_one(store.pool())
     .await
     .unwrap();

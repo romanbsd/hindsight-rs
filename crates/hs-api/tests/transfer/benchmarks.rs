@@ -82,7 +82,7 @@ async fn observation_run(
     }
     let elapsed = start.elapsed();
     let table = s.qualify("memory_units");
-    let actual: Vec<(String,Option<i32>,Vec<Uuid>)>=sqlx::query_as(&format!("SELECT text,proof_count,source_memory_ids FROM {table} WHERE bank_id=$1 AND fact_type='observation' ORDER BY text"))
+    let actual: Vec<(String,Option<i32>,Vec<Uuid>)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT text,proof_count,source_memory_ids FROM {table} WHERE bank_id=$1 AND fact_type='observation' ORDER BY text")))
         .bind(bank).fetch_all(&mut *tx).await.unwrap();
     let mut expected: Vec<_> = units
         .iter()
@@ -90,7 +90,7 @@ async fn observation_run(
         .collect();
     expected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(actual, expected);
-    let marked: i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE bank_id=$1 AND fact_type='world' AND consolidated_at IS NOT NULL")).bind(bank).fetch_one(&mut *tx).await.unwrap();
+    let marked: i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE bank_id=$1 AND fact_type='world' AND consolidated_at IS NOT NULL"))).bind(bank).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(marked, 2);
     tx.rollback().await.unwrap();
     elapsed
@@ -116,7 +116,7 @@ async fn legacy_restore_fact_lifecycle_in(
     if rows.is_empty() {
         return Ok(());
     }
-    sqlx::query(&format!("UPDATE {} m SET created_at=coalesce(r.created_at,m.created_at),consolidated_at=r.consolidated_at,consolidation_failed_at=CASE WHEN r.consolidated_at IS NULL THEN r.consolidation_failed_at END,proof_count=coalesce(r.proof_count,m.proof_count) FROM jsonb_to_recordset($2) r(id uuid,created_at timestamptz,consolidated_at timestamptz,consolidation_failed_at timestamptz,proof_count integer) WHERE m.bank_id=$1 AND m.id=r.id",s.qualify("memory_units")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} m SET created_at=coalesce(r.created_at,m.created_at),consolidated_at=r.consolidated_at,consolidation_failed_at=CASE WHEN r.consolidated_at IS NULL THEN r.consolidation_failed_at END,proof_count=coalesce(r.proof_count,m.proof_count) FROM jsonb_to_recordset($2) r(id uuid,created_at timestamptz,consolidated_at timestamptz,consolidation_failed_at timestamptz,proof_count integer) WHERE m.bank_id=$1 AND m.id=r.id",s.qualify("memory_units"))))
             .bind(bank).bind(Json(rows)).execute(&mut **tx).await.map_err(anyhow::Error::from)?;
     Ok(())
 }
@@ -156,9 +156,9 @@ async fn section_run(
     let elapsed = start.elapsed();
     assert_eq!(count, 1000);
     let directives = s.qualify("directives");
-    let actual: Vec<(String, i32)> = sqlx::query_as(&format!(
+    let actual: Vec<(String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name,priority FROM {directives} WHERE bank_id=$1 ORDER BY name"
-    ))
+    )))
     .bind(bank)
     .fetch_all(&mut *tx)
     .await
@@ -187,7 +187,7 @@ async fn baseline_directive_rows(
         } else {
             "bank_id,id,name,content"
         };
-        count+=sqlx::query(&format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM jsonb_populate_record(NULL::{table},$1) ON CONFLICT DO NOTHING"))
+        count+=sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table} ({columns}) SELECT {columns} FROM jsonb_populate_record(NULL::{table},$1) ON CONFLICT DO NOTHING")))
             .bind(Json(row)).execute(&mut **tx).await.unwrap().rows_affected();
     }
     count
@@ -259,26 +259,26 @@ async fn benchmark_transfer_selected_edges_and_observations() {
     let docs = s.qualify("documents");
     let units = s.qualify("memory_units");
     let links = s.qualify("memory_links");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {docs}(bank_id,id) SELECT $1,'doc-'||i FROM generate_series(1,2000) i"
-    ))
+    )))
     .bind(bank)
     .execute(f.store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,document_id,text,fact_type) SELECT $1,'doc-'||i,'fact-'||j,'world' FROM generate_series(1,2000) i CROSS JOIN generate_series(1,10) j"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,document_id,text,fact_type) SELECT $1,'doc-'||i,'fact-'||j,'world' FROM generate_series(1,2000) i CROSS JOIN generate_series(1,10) j")))
         .bind(bank).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type) SELECT $1,id,destination,'caused_by' FROM (SELECT id,lead(id) OVER(PARTITION BY document_id ORDER BY id) destination FROM {units} WHERE bank_id=$1) t WHERE destination IS NOT NULL"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {links}(bank_id,from_unit_id,to_unit_id,link_type) SELECT $1,id,destination,'caused_by' FROM (SELECT id,lead(id) OVER(PARTITION BY document_id ORDER BY id) destination FROM {units} WHERE bank_id=$1) t WHERE destination IS NOT NULL")))
         .bind(bank).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'observation','observation',array_agg(id ORDER BY id) FROM {units} WHERE bank_id=$1 AND fact_type='world' GROUP BY document_id"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'observation','observation',array_agg(id ORDER BY id) FROM {units} WHERE bank_id=$1 AND fact_type='world' GROUP BY document_id")))
         .bind(bank).execute(f.store.pool()).await.unwrap();
     // Add a cross-document observation which overlaps the selected set but cannot travel.
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'mixed','observation',array_agg(id) FROM (SELECT DISTINCT ON(document_id) id FROM {units} WHERE bank_id=$1 AND document_id IN ('doc-1','doc-2000') ORDER BY document_id,id) a"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,source_memory_ids) SELECT $1,'mixed','observation',array_agg(id) FROM (SELECT DISTINCT ON(document_id) id FROM {units} WHERE bank_id=$1 AND document_id IN ('doc-1','doc-2000') ORDER BY document_id,id) a")))
         .bind(bank).execute(f.store.pool()).await.unwrap();
     let selected: Vec<_> = (1..=10).map(|i| format!("doc-{i}")).collect();
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {units} WHERE bank_id=$1 AND document_id=ANY($2)"
-    ))
+    )))
     .bind(bank)
     .bind(selected)
     .fetch_all(f.store.pool())
@@ -307,35 +307,37 @@ async fn benchmark_transfer_selected_edges_and_observations() {
         for filtered in [round % 2 == 0, round % 2 != 0] {
             let start = Instant::now();
             let edges: Vec<(Uuid, Uuid, String)> = if filtered {
-                sqlx::query_as(&new_edges)
+                sqlx::query_as(sqlx::AssertSqlSafe(new_edges.clone()))
                     .bind(bank)
                     .bind(&ids)
                     .fetch_all(f.store.pool())
                     .await
                     .unwrap()
             } else {
-                let all: Vec<(Uuid, Uuid, String)> = sqlx::query_as(&old_edges)
-                    .bind(bank)
-                    .fetch_all(f.store.pool())
-                    .await
-                    .unwrap();
+                let all: Vec<(Uuid, Uuid, String)> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(old_edges.clone()))
+                        .bind(bank)
+                        .fetch_all(f.store.pool())
+                        .await
+                        .unwrap();
                 all.into_iter()
                     .filter(|(from, to, _)| filter.contains(from) && filter.contains(to))
                     .collect()
             };
             let observations: Vec<(Uuid, Vec<Uuid>)> = if filtered {
-                sqlx::query_as(&new_obs)
+                sqlx::query_as(sqlx::AssertSqlSafe(new_obs.clone()))
                     .bind(bank)
                     .bind(&ids)
                     .fetch_all(f.store.pool())
                     .await
                     .unwrap()
             } else {
-                let rows: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(&old_obs)
-                    .bind(bank)
-                    .fetch_all(f.store.pool())
-                    .await
-                    .unwrap();
+                let rows: Vec<(Uuid, Vec<Uuid>)> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(old_obs.clone()))
+                        .bind(bank)
+                        .fetch_all(f.store.pool())
+                        .await
+                        .unwrap();
                 rows.into_iter()
                     .filter(|(_, sources)| {
                         !sources.is_empty() && sources.iter().all(|id| filter.contains(id))
@@ -378,9 +380,9 @@ async fn benchmark_transfer_pass2_bulk_conflicts() {
         .await
         .unwrap();
     let table = s.qualify("documents");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table}(bank_id,id) SELECT $1,'doc-'||i FROM generate_series(0,998,2) i"
-    ))
+    )))
     .bind(bank)
     .execute(f.store.pool())
     .await
@@ -401,7 +403,7 @@ async fn benchmark_transfer_pass2_bulk_conflicts() {
                         );
                         let mut found = HashSet::new();
                         for id in &ids {
-                            if sqlx::query_scalar(&query)
+                            if sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
                                 .bind(bank)
                                 .bind(id)
                                 .fetch_one(&mut **tx)
@@ -461,13 +463,13 @@ async fn benchmark_transfer_pass3_replay_and_export() {
     let postings = s.qualify("unit_entities");
     let models = s.qualify("mental_models");
     let webhooks = s.qualify("webhooks");
-    sqlx::query(&format!("INSERT INTO {docs}(bank_id,id,original_text,tags,created_at) SELECT $1,'doc-'||i,'document '||i,ARRAY['a'],'2025-01-01' FROM generate_series(1,160)i")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {chunks}(bank_id,document_id,chunk_id,chunk_index,chunk_text) SELECT $1,id,$1||'_'||id||'_0',0,original_text FROM {docs} WHERE bank_id=$1")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,created_at,consolidated_at,metadata,tags) SELECT $1,d.id,c.chunk_id,'fact '||d.id||'-'||i,'world','2025-01-02','2025-01-03',jsonb_build_object('k',i),ARRAY['a'] FROM {docs} d JOIN {chunks} c ON c.bank_id=d.bank_id AND c.document_id=d.id CROSS JOIN generate_series(1,4)i WHERE d.bank_id=$1")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {entities}(bank_id,canonical_name) SELECT $1,'entity-'||i FROM generate_series(1,4)i")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {postings}(unit_id,entity_id) SELECT m.id,e.id FROM {units} m CROSS JOIN {entities} e WHERE m.bank_id=$1 AND e.bank_id=$1")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {units}(bank_id,text,fact_type,created_at,proof_count,source_memory_ids) SELECT $1,'obs '||document_id,'observation','2025-01-04',4,array_agg(id ORDER BY id) FROM {units} WHERE bank_id=$1 GROUP BY document_id")).bind(source).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {models}(bank_id,id,name,source_query,content,subtype,created_at) SELECT $1,'model-'||i,'model '||i,'query','content','pinned','2025-01-05' FROM generate_series(1,96)i")).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {docs}(bank_id,id,original_text,tags,created_at) SELECT $1,'doc-'||i,'document '||i,ARRAY['a'],'2025-01-01' FROM generate_series(1,160)i"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {chunks}(bank_id,document_id,chunk_id,chunk_index,chunk_text) SELECT $1,id,$1||'_'||id||'_0',0,original_text FROM {docs} WHERE bank_id=$1"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,document_id,chunk_id,text,fact_type,created_at,consolidated_at,metadata,tags) SELECT $1,d.id,c.chunk_id,'fact '||d.id||'-'||i,'world','2025-01-02','2025-01-03',jsonb_build_object('k',i),ARRAY['a'] FROM {docs} d JOIN {chunks} c ON c.bank_id=d.bank_id AND c.document_id=d.id CROSS JOIN generate_series(1,4)i WHERE d.bank_id=$1"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {entities}(bank_id,canonical_name) SELECT $1,'entity-'||i FROM generate_series(1,4)i"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {postings}(unit_id,entity_id) SELECT m.id,e.id FROM {units} m CROSS JOIN {entities} e WHERE m.bank_id=$1 AND e.bank_id=$1"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {units}(bank_id,text,fact_type,created_at,proof_count,source_memory_ids) SELECT $1,'obs '||document_id,'observation','2025-01-04',4,array_agg(id ORDER BY id) FROM {units} WHERE bank_id=$1 GROUP BY document_id"))).bind(source).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {models}(bank_id,id,name,source_query,content,subtype,created_at) SELECT $1,'model-'||i,'model '||i,'query','content','pinned','2025-01-05' FROM generate_series(1,96)i"))).bind(source).execute(f.store.pool()).await.unwrap();
     let selection = ExportSelection {
         document_ids: None,
         scope: None,
@@ -538,7 +540,7 @@ async fn benchmark_transfer_pass3_replay_and_export() {
                     .ensure_bank(&s, &target, &hs_store::BankDefaults::default())
                     .await
                     .unwrap();
-                sqlx::query(&format!("INSERT INTO {webhooks}(bank_id,url,event_types) VALUES($1,'https://example.invalid',ARRAY['retain.completed','retain.extract_and_embed'])")).bind(&target).execute(f.store.pool()).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {webhooks}(bank_id,url,event_types) VALUES($1,'https://example.invalid',ARRAY['retain.completed','retain.extract_and_embed'])"))).bind(&target).execute(f.store.pool()).await.unwrap();
             }
             let (status, sub) =
                 submit_zip(&f, &format!("{BASE}/{target}/document-transfer"), &archive).await;
@@ -557,10 +559,10 @@ async fn benchmark_transfer_pass3_replay_and_export() {
                 assert_eq!(result["observations_imported"], 160);
                 assert_eq!(result["mental_models_imported"], 96);
             }
-            let counts:(i64,i64,i64)=sqlx::query_as(&format!("SELECT count(*) FILTER(WHERE fact_type='world' AND created_at='2025-01-02' AND consolidated_at='2025-01-03'),count(*) FILTER(WHERE fact_type='observation' AND created_at='2025-01-04' AND proof_count=4),(SELECT count(*) FROM {models} WHERE bank_id=$1 AND created_at='2025-01-05') FROM {units} WHERE bank_id=$1")).bind(&target).fetch_one(f.store.pool()).await.unwrap();
+            let counts:(i64,i64,i64)=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*) FILTER(WHERE fact_type='world' AND created_at='2025-01-02' AND consolidated_at='2025-01-03'),count(*) FILTER(WHERE fact_type='observation' AND created_at='2025-01-04' AND proof_count=4),(SELECT count(*) FROM {models} WHERE bank_id=$1 AND created_at='2025-01-05') FROM {units} WHERE bank_id=$1"))).bind(&target).fetch_one(f.store.pool()).await.unwrap();
             assert_eq!(counts, (640, 160, 96));
             if variant == 1 {
-                let deliveries:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND operation_type='webhook_delivery'",s.qualify("async_operations"))).bind(&target).fetch_one(f.store.pool()).await.unwrap();
+                let deliveries:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {} WHERE bank_id=$1 AND operation_type='webhook_delivery'",s.qualify("async_operations")))).bind(&target).fetch_one(f.store.pool()).await.unwrap();
                 assert_eq!(deliveries, 320);
             }
             if i > 0 {
@@ -592,15 +594,15 @@ async fn benchmark_pass3_transfer_subpaths() {
     let documents = s.qualify("documents");
     let webhook_table = s.qualify("webhooks");
     let model_table = s.qualify("mental_models");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {documents}(id,bank_id) SELECT 'doc-'||i,$1 FROM generate_series(1,200)i"
-    ))
+    )))
     .bind(bank)
     .execute(f.store.pool())
     .await
     .unwrap();
-    sqlx::query(&format!("INSERT INTO {webhook_table}(bank_id,url,event_types) VALUES($1,'https://example.invalid',ARRAY['retain.completed','retain.extract_and_embed'])")).bind(bank).execute(f.store.pool()).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {model_table}(id,bank_id,name,source_query,content,subtype,created_at) VALUES('template',$1,'template','query','content','pinned','2025-01-01')")).bind(bank).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {webhook_table}(bank_id,url,event_types) VALUES($1,'https://example.invalid',ARRAY['retain.completed','retain.extract_and_embed'])"))).bind(bank).execute(f.store.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {model_table}(id,bank_id,name,source_query,content,subtype,created_at) VALUES('template',$1,'template','query','content','pinned','2025-01-01')"))).bind(bank).execute(f.store.pool()).await.unwrap();
     let model = f
         .store
         .get_mental_model(&s, bank, "template")
@@ -671,7 +673,7 @@ async fn benchmark_pass3_transfer_subpaths() {
                     .unwrap()
             };
             let elapsed = start.elapsed();
-            let count:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {units_table} WHERE id=ANY($1) AND created_at='2025-01-01' AND consolidation_failed_at='2025-01-02' AND proof_count=5")).bind(&ids).fetch_one(&mut *tx).await.unwrap();
+            let count:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {units_table} WHERE id=ANY($1) AND created_at='2025-01-01' AND consolidation_failed_at='2025-01-02' AND proof_count=5"))).bind(&ids).fetch_one(&mut *tx).await.unwrap();
             assert_eq!(count, 500);
             tx.rollback().await.unwrap();
             if round > 0 {
@@ -697,7 +699,7 @@ async fn benchmark_pass3_transfer_subpaths() {
                 );
             }
             let elapsed = start.elapsed();
-            let count:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {model_table} WHERE bank_id=$1 AND id LIKE 'new-%' AND created_at='2025-01-01' AND embedding='[1,0,0]'::public.vector")).bind(bank).fetch_one(&mut *tx).await.unwrap();
+            let count:i64=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {model_table} WHERE bank_id=$1 AND id LIKE 'new-%' AND created_at='2025-01-01' AND embedding='[1,0,0]'::public.vector"))).bind(bank).fetch_one(&mut *tx).await.unwrap();
             assert_eq!(count, 200);
             tx.rollback().await.unwrap();
             if round > 0 {
@@ -719,7 +721,7 @@ async fn benchmark_pass3_transfer_subpaths() {
                     .unwrap();
             }
             let elapsed = start.elapsed();
-            let rows:Vec<(String,String,i64)>=sqlx::query_as(&format!("SELECT task_payload->>'event', task_payload->'data'->>'document_id',(task_payload->'data'->>'memory_unit_count')::bigint FROM {} WHERE bank_id=$1 AND operation_type='webhook_delivery' ORDER BY 1,2",s.qualify("async_operations"))).bind(bank).fetch_all(&mut *tx).await.unwrap();
+            let rows:Vec<(String,String,i64)>=sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT task_payload->>'event', task_payload->'data'->>'document_id',(task_payload->'data'->>'memory_unit_count')::bigint FROM {} WHERE bank_id=$1 AND operation_type='webhook_delivery' ORDER BY 1,2",s.qualify("async_operations")))).bind(bank).fetch_all(&mut *tx).await.unwrap();
             let mut expected: Vec<_> = events
                 .iter()
                 .flat_map(|(id, _)| {
