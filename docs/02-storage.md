@@ -62,7 +62,7 @@ foreign key to `banks`; bank deletion handles them explicitly. Summary:
 | `memory_links` | `from_unit_id`,`to_unit_id`,`link_type` CHECK, `entity_id`, `weight` ∈ [0,1] | graph arm |
 | `graph_maintenance_queue`, `entity_maintenance_queue` | work queues after deletes | doc 10 |
 | `observation_history` | observation versions | doc 08 |
-| `observation_sources` | Oracle-only evidence junction, absent from the pinned PostgreSQL dump. Preserve any pre-existing copy without consulting it. Evidence lives in `memory_units.source_memory_ids` (doc 18 A14). | |
+| `observation_sources` | Oracle-only evidence junction, absent from the pinned PostgreSQL dump. Preserve any pre-existing copy without consulting it. Evidence lives in `memory_units.source_memory_ids` (doc 18 A14, D-057). | |
 | `mental_models` | standing documents (+ pages). `subtype` ∈ structural/emergent/pinned/learned, `trigger` jsonb, `structured_content` jsonb, generated `search_vector` | doc 09 |
 | `mental_model_history` | content history | |
 | `knowledge_pages` | folder/page tree (`kind` folder\|page, `mental_model_id`) | doc 09 |
@@ -129,7 +129,7 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   The migration transaction uses the Python `_get_schema_lock_id` key and a
   schema-qualified SQLx ledger. The optional migration URL bypasses poolers.
 - `migrations/0001_baseline.sql` = `reference/schema.sql` with: extension creation moved to
-  a bootstrap step (`CREATE EXTENSION IF NOT EXISTS vector; pg_trgm; btree_gin` in `public`),
+  a bootstrap step (`CREATE EXTENSION IF NOT EXISTS vector; pg_trgm; btree_gin` in `public`, D-039),
   `public.` qualifiers removed (so it can run per tenant schema with `search_path` set
   **inside the migration transaction only**), cross-schema functions applied only when the
   target schema is `public`.
@@ -170,7 +170,7 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
 
 ## 5. Store API (concrete `PgStore`)
 
-One concrete `PgStore` (doc 18 A8 — no storage trait layer, no dialect abstraction).
+One concrete `PgStore` (doc 18 A8, D-050).
 The groups below are **modules** (`hs-store/src/{banks,documents,units,…}.rs`, each an
 `impl PgStore` block) so agents work in separate files; the `trait` blocks below only
 document the W0-frozen signatures. All methods are `async`, take `&Schema` for tenant-scoped

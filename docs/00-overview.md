@@ -1,6 +1,9 @@
 # Hindsight-RS: Rust Reimplementation — High-Level Design
 
-Status: draft v1 (2026-12-16). Source of truth for behaviour: the Python implementation in
+Status: implemented v1 baseline. Verification and performance results are recorded in
+[doc 17](17-testing.md) and [doc 18](18-architecture-review.md), with deferred and
+unsupported behaviour recorded in [doc 19](19-deviations.md). Source of truth for
+behaviour: the Python implementation in
 `hindsight/hindsight-api-slim/hindsight_api/` (≈210k LOC, OpenAPI 1.3.2, DB head
 `d8f3b1a6c2e9`).
 
@@ -96,7 +99,7 @@ in `hindsight-system-tests/` as our acceptance test.
 | Python-dynamic extension loading (`module:Class`) | Compile-time Rust traits + feature flags (doc 13). |
 | `dateparser` / T5 query analyzers | Only `text2date` (ported, doc 04). |
 | `jina-mlx`, `flashrank`, sentence-transformers torch paths | `fastembed`/ONNX Runtime covers local inference. |
-| Python event-loop workarounds (`_cross_loop`, `_thread_limits`, `loop_lag`, `loop_watchdog`, `gzip_offload`, `metrics_multiworker`, `background_writes`, `permit_wait`, `profiling`) | Tokio multi-threaded runtime + `spawn_blocking` (doc 18 A11). |
+| Python event-loop workarounds (`_cross_loop`, `_thread_limits`, `loop_lag`, `loop_watchdog`, `gzip_offload`, `metrics_multiworker`, `background_writes`, `permit_wait`, `profiling`) | Tokio multi-threaded runtime + `spawn_blocking` (doc 18 A11, D-051). |
 | Embedded pg0 auto-start | P2: optional via `postgresql_embedded`; default requires `HINDSIGHT_API_DATABASE_URL`. |
 
 ### 2.3 Scope tiers
@@ -124,7 +127,7 @@ in `hindsight-system-tests/` as our acceptance test.
 ```
                 ┌──────────────── hindsight (bin crate: hindsight-api / -worker / -admin) ─────────┐
                 │                                                                                   │
- HTTP :8888 ──► │  hs-api ── axum Router ── /v1/default/... handlers ── DTOs (utoipa) ──┐          │
+ HTTP :8888 ──► │  hs-api ── axum Router ── /v1/default/... handlers ── DTOs (Serde)  ──┐          │
  MCP  /mcp  ──► │         └─ rmcp StreamableHttpService (tools) ─────────────────────────┤          │
                 │                                                                         ▼          │
                 │  hs-engine  MemoryEngine (Arc)                                                     │
@@ -176,14 +179,14 @@ allowed to name those tables"). Engine code calls typed repository methods.
 
 ## 4. Crate selection (summary)
 
-Full rationale lives in each spec. Versions are the latest seen during research
-(Dec 2026); confirm on crates.io when adding.
+Full rationale lives in each spec. The selected crates and version constraints
+reflect the workspace manifests, with resolved versions pinned in `Cargo.lock`.
 
 | Concern | Crate(s) | Notes |
 |---|---|---|
-| Async runtime | `tokio`, `tokio-util` (CancellationToken), `futures` | |
+| Async runtime | `tokio`, `tokio-util` (CancellationToken), `futures-util` | |
 | HTTP server | `axum` 0.8, `tower`, `tower-http` (trace, cors, compression-gzip, request-id, limit) | |
-| OpenAPI | `utoipa` 5, `utoipa-axum` 0.2 | Must reproduce `reference/openapi.json`. |
+| OpenAPI | Registered Axum route catalog and `serde_json` | Canonical operation metadata from `reference/openapi.json`, checked against all registered operations (D-093). |
 | MCP | `rmcp` 3.16.x (`server`, `transport-streamable-http-server`, `transport-io`) | Official SDK. |
 | Postgres | `sqlx` 0.8 (`postgres`, `uuid`, `time`, `json`, `migrate`, `runtime-tokio`, `tls-rustls`) | Raw SQL with `query_as!` where practical. Convert SQLx timestamps to Jiff at the store boundary. |
 | Vectors | `pgvector` 0.4 (`sqlx`, `halfvec` features) | PostgreSQL vector binding. |
@@ -196,17 +199,17 @@ Full rationale lives in each spec. Versions are the latest seen during research
 | Date parsing in queries | `text2date` 0.1.3 port with `safetensors`, `ndarray`, and Jiff | Install checksum-pinned hs-date-1 weights in the model cache (doc 04). |
 | Dates/timezones | `jiff` 1.1 (`serde`, `tzdb-bundle-always`) | `Timestamp` for UTC instants, `civil::DateTime` and `TimeZone` for bank-local dates. |
 | Cron | `croner` 5 (`std`, `jiff`, default features disabled) | Mental-model refresh schedules. |
-| Glob/fnmatch | `globset` | Consolidation strategy tag patterns, writable-tag patterns. |
+| Glob/fnmatch | `glob` 0.3 | Consolidation strategy tag patterns, writable-tag patterns. |
 | Object storage | `object_store` (aws, gcp, azure) | Same engine Python's `obstore` wraps. |
-| File→markdown | `kreuzberg` (pdf, office, excel, html features) | Replaces markitdown; verify crates.io publication status first, else sidecar. |
-| Caching | `moka` (future) | Bank config, stats, aliases. |
+| File→markdown | `lopdf` 0.48, `zip` 9.9 and `roxmltree`, `calamine` 0.40, `mdream` 2.3 | Native `markitdown`-selected conversions and configured VLM OCR (D-037, D-105). |
+| Caching | `moka` 0.12 | Resolved bank configuration, structured schemas, and bounded engine caches. |
 | Config | `figment` (Env provider) + `dotenvy` | Flat `HINDSIGHT_API_*` → struct fields. |
 | Errors | `thiserror` (libs), `anyhow` (bins) | |
-| Telemetry | `tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `opentelemetry-otlp`; `prometheus-client` for `/metrics` | `opentelemetry-prometheus` is discontinued. |
-| Webhook signing / auth | `hmac`, `sha2`, `hex`, `subtle`; `jsonwebtoken` (P2) | Compiled default, API-key and static-key tenant extensions (doc 13). |
+| Telemetry | `tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `opentelemetry-otlp`; `metrics` and `metrics-exporter-prometheus` for `/metrics` | Per-server recorder and OpenTelemetry tracing (doc 16). |
+| Webhook signing / auth | `hmac`, `sha2`, `hex`, `subtle` | Compiled default, API-key and static-key tenant extensions. Supabase JWT extension remains deferred (D-101, doc 13). |
 | Memory defense | `fancy-regex` (existing dependency version), `regex` | Pinned reference patterns and Unicode decimal digits (doc 13). |
 | CLI | `clap` 4 (derive) | `hindsight-admin`. |
-| Tests | PostgreSQL 18 with pgvector, `wiremock`, `insta`, `rstest` | CI uses `pgvector/pgvector:pg18`. See the Python blackbox suite in doc 17. |
+| Tests | PostgreSQL 18 with pgvector, `wiremock`, native Rust tests and JSON goldens | CI uses `pgvector/pgvector:pg18`. See the Python blackbox suite in doc 17. |
 
 Anything not listed: prefer std / a few lines over a new dependency.
 

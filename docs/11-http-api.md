@@ -52,7 +52,7 @@ app factory/lifespan ~L4700–5300, routes after), `api/unknown_params.py`,
   offset (`+00:00` like Pydantic; verify exact formatting against Python responses in
   golden tests — clients parse it, but system tests may string-compare).
 
-## 3. Error mapping
+## 3. Error mapping (D-036)
 
 One `ApiError` newtype over `hs_core::Error` implements `IntoResponse` in the transport
 crate (required by Rust coherence). Body is always FastAPI-style

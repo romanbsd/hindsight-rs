@@ -101,7 +101,7 @@ then the UI never calls the missing routes. `api_version` = the Python version t
 is compatible with (`1.3.2` at the reference revision, doc 00), not the Rust crate version:
 the UI shows it in the sidebar and clients may compare it.
 
-## 7. Admin CLI (`hindsight-admin`, `clap` 4)
+## 7. Admin CLI (`hindsight-admin`, `clap` 4, D-011)
 
 | Command | Phase |
 |---|---|

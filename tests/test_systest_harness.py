@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from check_deviations import check_references, registered
 from systest import Exclusion, exclusions, selectors, shard_plan, validate_partition
 
 
@@ -74,6 +75,37 @@ class SelectionTests(unittest.TestCase):
             exclusion_register.write_text("tests/test_a.py::test_one\tdeviation\tD-999\ttrace\n")
             with self.assertRaisesRegex(ValueError, "Unknown deviation"):
                 exclusions(exclusion_register, deviation_register)
+
+
+    def test_deviation_register_rejects_duplicate_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deviations.md"
+            path.write_text("| D-080 | Trace | implemented |\n| D-080 | Other | planned |\n")
+            with self.assertRaisesRegex(ValueError, "Duplicate deviation ID: D-080"):
+                registered(path)
+            path.write_text("| D-80 | Invalid | implemented |\n")
+            with self.assertRaisesRegex(ValueError, "Invalid deviation ID: D-80"):
+                registered(path)
+
+    def test_deviation_citations_require_active_rows_and_reject_unknown_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "deviations.md"
+            path.write_text("| D-080 | Trace | implemented |\n| D-081 | Withdrawn | withdrawn |\n")
+            rows = registered(path)
+            references = root / "spec.md"
+            references.write_text("Trace D-080")
+            check_references(rows, [references])
+            references.write_text("Trace D-999")
+            with self.assertRaisesRegex(ValueError, "Unknown deviation references"):
+                check_references(rows, [references])
+            references.write_text("No citations")
+            with self.assertRaisesRegex(ValueError, "D-080"):
+                check_references(rows, [references])
+            excluded = root / "excluded.tsv"
+            excluded.write_text("tests/test_a.py::test_one\tdeviation\tD-081\told behavior\n")
+            with self.assertRaisesRegex(ValueError, "Withdrawn deviation cannot exclude"):
+                exclusions(excluded, path)
 
 
 if __name__ == "__main__":

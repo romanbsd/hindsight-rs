@@ -169,7 +169,7 @@ impl RequestContext {
   `ENV_` constants whose suffix ≠ field name in `config.py`); handle them with
   `#[serde(alias)]`.
 - Load order (D-022): process env > `.env` in CWD (`dotenvy`, non-overriding) > defaults.
-- **Single source per field (doc 18 A6).** Python defines a field in ~6 places (`ENV_*`,
+- **Single source per field (doc 18 A6, D-052).** Python defines a field in ~6 places (`ENV_*`,
   `DEFAULT_*`, dataclass, `from_env`, `_CONFIGURABLE_FIELDS`, docs, `.env.example`). Rust
   declares each field once in a `config_fields!` table:
   ```rust

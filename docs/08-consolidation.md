@@ -41,7 +41,7 @@ loop rounds (each ≤ consolidation_max_memories_per_round = 100 facts):
     group rows by write scope (§3.1) and by batch key (_consolidation_batch_key)
     for each group, up to consolidation_llm_parallelism (4) concurrently:
         groups whose write-scope sets intersect never run at the same time (in-process
-        scheduler; Python's per-scope advisory locks are replaced, doc 18 A3 — the job is
+        scheduler; D-033, doc 18 A3 — the job is
         already single per bank via its serialization key)
         split into LLM batches of consolidation_llm_batch_size (8)
         _process_memory_batch (§4)

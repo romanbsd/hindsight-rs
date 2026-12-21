@@ -38,7 +38,7 @@ All writes in this doc (deletes, bulk deletes, curation, imports) commit through
 - `GET /memories/{id}/history`.
 - Validator hook `validate_memory_update` (doc 13).
 
-## 3. Files → retain (P1)
+## 3. Files → retain (P1, D-037)
 
 `POST /files/retain` (multipart: files + JSON request): store bytes, enqueue
 `file_convert_retain` op per file (batch limits: ≤10 files, ≤100 MB). Worker: load bytes →

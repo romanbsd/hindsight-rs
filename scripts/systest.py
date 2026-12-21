@@ -6,16 +6,16 @@ from collections import defaultdict
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
+
+from check_deviations import LEDGER as DEVIATIONS, registered
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "hindsight"
 SELECTION = ROOT / "tests/systest-enabled.txt"
 EXCLUSIONS = ROOT / "tests/systest-excluded.tsv"
-DEVIATIONS = ROOT / "docs/19-deviations.md"
 PYTHON_VERSION = (REFERENCE / ".python-version").read_text().strip()
 
 
@@ -39,7 +39,7 @@ def selectors(path: Path) -> list[str]:
 
 
 def exclusions(path: Path, deviations: Path) -> list[Exclusion]:
-    known = set(re.findall(r"^\|\s*(D-\d+)\s*\|", deviations.read_text(), flags=re.M))
+    known = registered(deviations)
     entries = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
@@ -51,8 +51,10 @@ def exclusions(path: Path, deviations: Path) -> list[Exclusion]:
         references = tuple(ref.strip() for ref in refs.split(","))
         if category not in {"deviation", "optional-model"} or not reason.strip():
             raise ValueError(f"Missing or invalid exclusion category/reason for {node}")
-        if not references or set(references) - known:
+        if not references or set(references) - known.keys():
             raise ValueError(f"Unknown deviation for {node}: {refs}")
+        if any(known[reference] for reference in references):
+            raise ValueError(f"Withdrawn deviation cannot exclude {node}: {refs}")
         entries.append(Exclusion(node, category, references, reason))
     if len(entries) != len({entry.node for entry in entries}):
         raise ValueError(f"Duplicate excluded node in {path}")

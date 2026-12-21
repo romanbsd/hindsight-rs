@@ -229,7 +229,7 @@ Per mention (text, nearby entities in the same fact, event date, `resolve` flag)
    names probe existing non-label entities with pg_trgm `similarity ≥
    entity_trgm_similarity_threshold (0.3)` (store A4): one batched query,
    `unnest($names) CROSS JOIN LATERAL (… ORDER BY similarity(...) DESC, id LIMIT k)`.
-   `pg_trgm` is required (baseline migration); Python's `full` fallback that loads the
+   `pg_trgm` is required (storage bootstrap, D-010); Python's `full` fallback that loads the
    whole bank's entities is not ported (doc 18 A13). Score each candidate:
    - skip if trigram-set similarity `< merge_min_similarity (0.3)` or words incompatible
      (`_tokens_are_compatible`: word-by-word match, abbreviations, numbers must agree);
@@ -351,8 +351,9 @@ arrays merged by `merge_json_array_parts`), guarded by `assert_append_extends_st
 chunk texts. If these do not establish a trustworthy tail boundary, re-chunk the
 combined body (D-066). Concurrent appends: two appends to one document serialize at
 the commit lock (§5.4); the second sees the first's `content_hash`, re-plans its body from
-the new stored text and commits. No deferral. Keep the `ConcurrentAppendConflict` deferral
-(doc 10) only as the `Replan`-budget-exhausted fallback.
+the new stored text and commits. A queued operation that exhausts the bounded re-plan
+budget defers with capped jittered backoff and a separate deferral counter, preserving
+its ordinary retry allowance (doc 10, D-031).
 
 ## 7. Outputs & side effects
 

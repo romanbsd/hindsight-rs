@@ -31,7 +31,7 @@ identity. Enqueue of the retain append, saved cursor and optional saved-turn
 removal share a claim-fenced transaction (D-107). Session retention purges moment
 and safe-to-delete turn rows in bounded batches and leaves the session summary.
 
-## B. Knowledge banks
+## B. Knowledge banks (D-012)
 
 Python references: `hindsight-docs/docs/developer/knowledge-banks.mdx`,
 `hindsight_api/knowledge/*` (store, ingest, splitters, search), tables `kb_documents`,
