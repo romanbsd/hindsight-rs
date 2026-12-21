@@ -62,3 +62,7 @@ uuid.workspace = true
 blake2 = "0.10.6"
 moka = { workspace = true, features = ["sync"] }
 wiremock.workspace = true
+
+[[bench]]
+name = "architecture"
+harness = false

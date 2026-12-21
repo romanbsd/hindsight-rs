@@ -1,0 +1,82 @@
+name: Architecture benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: hindsight
+          POSTGRES_PASSWORD: benchmark
+          POSTGRES_DB: architecture
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hindsight"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      HINDSIGHT_ARCH_BENCH_DATABASE_URL: postgresql://hindsight:benchmark@127.0.0.1:5432/architecture
+      HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:benchmark@127.0.0.1:5432/architecture
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: hindsight/.python-version
+      - uses: astral-sh/setup-uv@v6
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install pinned reference ONNX environment
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/architecture-venv
+        run: |
+          uv sync --project hindsight --frozen --package hindsight-api-slim \
+            --no-default-groups --no-dev --extra local-onnx --python "$(cat hindsight/.python-version)"
+          echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
+      - name: Verify benchmark model assets
+        run: |
+          model="$(python scripts/fetch-architecture-reranker.py --output "${RUNNER_TEMP}/hs-rerank-1")"
+          echo "HINDSIGHT_ARCH_RERANK_MODEL=$model" >> "$GITHUB_ENV"
+          runtime="$(python -c 'from pathlib import Path; import onnxruntime; print(next((Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so.*")))')"
+          echo "ORT_DYLIB_PATH=$runtime" >> "$GITHUB_ENV"
+      - name: Build the isolated int8 candidate
+        run: |
+          uv pip install --target "${RUNNER_TEMP}/quantization-deps" --python "$(command -v python)" 'onnx==1.21.0'
+          candidate="${RUNNER_TEMP}/quantized-reranker"
+          PYTHONPATH="${RUNNER_TEMP}/quantization-deps" python scripts/benchmark-quantize-reranker.py --model "$HINDSIGHT_ARCH_RERANK_MODEL" --output "$candidate" | tee "${RUNNER_TEMP}/architecture-quantize.log"
+          echo "HINDSIGHT_ARCH_QUANT_RERANK_MODEL=$candidate" >> "$GITHUB_ENV"
+      - name: Build before timing
+        run: |
+          cargo build --locked --release --bin hindsight-admin
+          cargo bench --locked -p hs-engine --bench architecture --no-run
+      - name: Create isolated benchmark fixture
+        env:
+          PG18_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          target/release/hindsight-admin run-db-migration
+          docker exec -i "$PG18_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U hindsight -d architecture < scripts/benchmark-architecture-seed.sql | tee "${RUNNER_TEMP}/architecture-seed.log"
+      - name: Measure write-index overhead, temporal links and fixture size
+        run: python -u scripts/benchmark-architecture-db.py before-index | tee "${RUNNER_TEMP}/architecture-before.log"
+      - name: Measure native retain, recall, HNSW and local reranking
+        run: cargo bench --locked -p hs-engine --bench architecture | tee "${RUNNER_TEMP}/architecture-engine.log"
+      - name: Measure semantic links, cutover and planner scaling
+        run: python -u scripts/benchmark-architecture-db.py after-index | tee "${RUNNER_TEMP}/architecture-after.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: architecture-measurements
+          path: ${{ runner.temp }}/architecture-*.log
+          retention-days: 14

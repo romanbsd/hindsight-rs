@@ -1,20 +1,20 @@
 # 18 — Architecture review: what to improve in the port
 
-Status: draft (2026-12-16). Three review passes over the full Python system. Adopted items
+Status: architecture review and measured gate. Three initial review passes over the full Python system. Adopted items
 that change visible behaviour are registered in [doc 19](19-deviations.md). The Python
 server grew incrementally; this records where that left waste, and what the Rust port
 does about it. Items are tagged:
 
 - **A — adopt.** Keeps the database, the HTTP/MCP contract and the rollback path to Python.
   Already folded into the spec named in the item.
-- **B — measure first.** Promising, but changes cost/quality trade-offs. Benchmark at the
-  W2 gate (§5) before adopting.
+- **B — measure first.** Promising, with cost/quality trade-offs. The W2 gate (§5)
+  records the measured decisions.
 - **C — breaks compatibility.** Needs an explicit decision; not before the Python rollback
   path is retired.
 
-Every claim below was checked against the Python source or the dumped schema
-(`reference/schema.sql`). Numbers marked *measured* come from running the Python code;
-all latency/throughput gains are **unmeasured estimates**.
+The initial architecture findings were checked against the Python source or the dumped
+schema (`reference/schema.sql`). Section 5 records actual Rust, PostgreSQL, and
+model measurements; qualitative gains elsewhere remain design expectations.
 
 ## 1. Summary
 
@@ -54,10 +54,10 @@ Each bank gets three partial HNSW indexes on the shared `memory_units` table
 and tests each partial-index predicate on every query against `memory_units`, so planning
 cost grows linearly with bank count; bank creation also runs DDL.
 
-**Change:** default `VECTOR_INDEX_MIN_ROWS` to ~10 000 (tunable). Below it, semantic
+**Change:** default `VECTOR_INDEX_MIN_ROWS` to 10 000 rows per bank and fact type (tunable, D-020). Below it, semantic
 search is an exact scan through `idx_memory_units_bank_fact_type` (bank_id, fact_type) —
-exact recall and faster than HNSW at that size. The `vector_index_maintenance` task builds
-the partial index `CONCURRENTLY` when a bank crosses the threshold. Python already
+exact nearest-neighbor results with no per-bank HNSW planning overhead. The `vector_index_maintenance` task builds
+the affected partial index `CONCURRENTLY` when a fact type crosses the threshold. Python already
 supports this mode, so the DB stays compatible. Verify the cut-over point with the W2
 benchmark (§5).
 
@@ -161,7 +161,7 @@ steps. **Change:** one hydration query per recall using `LATERAL`/`array_agg` ov
 final id list (bounded by the token budget, so small), returning everything the response
 needs.
 
-### B5. Retain pays a large fixed prompt per chunk (*measured*)
+### B5. Retain pays a large fixed prompt per chunk (*measured*, D-074)
 
 With default config, the extraction call carries a 2 289-token system prompt plus a
 915-token JSON schema (o200k, `_build_extraction_prompt_and_schema`), against a chunk of
@@ -176,7 +176,7 @@ model sees (cross-item causal relations, shared context), so evaluate with the A
 benchmarks (`hindsight-system-evals`) before adopting. Cheaper variant: raise the default
 chunk size and compare extraction quality.
 
-### B6. Reflect structured output costs an extra LLM call
+### B6. Reflect structured output costs an extra LLM call (D-075)
 
 With `response_schema`, reflect finishes the text answer and then runs
 `_generate_structured_output` — a second LLM call over the answer. **Option:** extend the
@@ -210,8 +210,8 @@ path: trigram. Startup fails with a clear message if the extension can't be crea
 
 `PostgreSQLOps.uses_observation_sources_table` returns `False`: on PG, evidence lives in
 `memory_units.source_memory_ids` (GIN-indexed array) and the junction table is
-Oracle-only. **Change:** the Rust server never reads or writes it; the table stays in the
-baseline schema for compatibility.
+Oracle-only. **Change:** the Rust server never reads or writes it; the table is absent from the pinned PostgreSQL dump. Any pre-existing copy is left
+untouched for compatibility (D-057).
 
 ### C3 (extended). Refresh storms under steady traffic
 
@@ -225,19 +225,19 @@ default change: both are visible behaviour.
 
 ## 4. Measure-first details
 
-- **B1 indexes.** `memory_units` has 18 secondary indexes plus HNSW. Candidates:
+- **B1 indexes (D-070).** `memory_units` has 18 secondary indexes plus HNSW. Candidates:
   `idx_memory_units_bank_id` (prefix of 9 composites), `idx_memory_units_fact_type`
   (4 values, cross-bank), `idx_memory_units_event_date` (cross-bank, no `bank_id`). Check
   `pg_stat_user_indexes.idx_scan` on a production database; dropping is safe for Python.
-- **B2 temporal links.** Up to 20 per unit, both directions, a pure function of dates;
+- **B2 temporal links (D-071).** Up to 20 per unit, both directions, a pure function of dates;
   used by temporal spreading (`recall.py` L649). Equivalent range query over
   `(bank_id, fact_type, COALESCE(occurred_start, mentioned_at, occurred_end))`. Python did
   the same for entity links. Rollback impact: Python sees fewer temporal links for units
   written by Rust — degraded spreading, no errors.
-- **B3 semantic links.** Retain runs two ANN passes per unit (Phase 1 and Phase 3) to store
+- **B3 semantic links (D-072).** Retain runs two ANN passes per unit (Phase 1 and Phase 3) to store
   20–50 neighbours. Alternative: ANN probes from ≤20 seeds at query time. Trades retain
   cost and `memory_links` size against recall latency.
-- **B4 rerank.** Up to 300 pairs per recall through the local cross-encoder. Batch
+- **B4 rerank (D-073).** Up to 300 pairs per recall through the local cross-encoder. Batch
   concurrent requests into one ONNX run (collect ≤5 ms), try an int8 export, cap
   candidates per budget. Gate on ranking parity (Spearman vs Python on the golden set).
 
@@ -275,17 +275,338 @@ runs with JIT disabled.
 The ordered IDs and scores matched in all six cases. The split uses the existing
 indexes on start, mention, and end, and adds under 0.05 ms in the two wider
 windows on the small bank. Adopt the split for its benefit on large banks.
-These are local SQL timings. The end-to-end W2 benchmark remains pending.
+These are local SQL timings. The end-to-end gate below measures the full retrieval and retain paths.
+
+
+### Reproducible architecture gate
+
+The manual `Architecture benchmark` CI workflow uses a disposable PostgreSQL 18
+instance, the frozen Python reference environment, Rust 1.100.1, and verified
+public model assets. The same steps run locally. Start with an empty migrated
+benchmark database, distinct from any production or acceptance database.
+
+```sh
+export HINDSIGHT_ARCH_BENCH_DATABASE_URL=postgresql://localhost/architecture_benchmark
+HINDSIGHT_API_DATABASE_URL="$HINDSIGHT_ARCH_BENCH_DATABASE_URL" \
+  cargo run --locked --release --bin hindsight-admin -- run-db-migration
+psql "$HINDSIGHT_ARCH_BENCH_DATABASE_URL" -X -v ON_ERROR_STOP=1 \
+  -f scripts/benchmark-architecture-seed.sql
+python scripts/benchmark-architecture-db.py before-index
+cargo bench --locked -p hs-engine --bench architecture
+python scripts/benchmark-architecture-db.py after-index
+```
+
+Install `asyncpg` from the frozen Python reference environment. For local CPU
+reranker measurements, use the reference `local-onnx` extra, the checksum-verified
+model from `scripts/fetch-architecture-reranker.py`, and set
+`HINDSIGHT_ARCH_RERANK_MODEL` and `ORT_DYLIB_PATH` as described in Doc 04.
+`HINDSIGHT_ARCH_BENCH_SAMPLES` defaults to 15 recall samples per budget; the
+`HINDSIGHT_ARCH_LOCAL_ONLY=1` mode runs just the model measurements. To compare a
+further int8 graph, install `onnx==1.21.0` into a temporary Python environment,
+run `scripts/benchmark-quantize-reranker.py --model <base-dir> --output <candidate-dir>`,
+and set `HINDSIGHT_ARCH_QUANT_RERANK_MODEL` to the separate candidate directory.
+The candidate applies dynamic weight quantization to MatMul operations. [ONNX Runtime quantization guide](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html).
+
+The fixture is deliberately deterministic: 1,000 banks × 1,000 facts and ten banks ×
+100,000 facts. It uses 384-dimensional dense vectors, recurring topical text,
+three cyclical fact types, dates throughout a year, and four outgoing edges per
+fact (two temporal and two semantic). The end-to-end benchmark calls the actual
+`MemoryEngine` with a deterministic embedding implementation and local HTTP
+fixtures for extraction and reranking. This isolates retrieval, serialization,
+commit and indexing costs from remote provider latency. Real CPU models run in
+the separate reranking portion.
+
+Local measurements used macOS on an Apple Mac17,9 with 15 logical CPUs and
+48 GiB RAM, Rust 1.100.1, PostgreSQL 18.7, pgvector 1.0.0, 128 MiB shared buffers,
+and 64 MiB default maintenance memory. The seed and paired SQL helper use 256 MiB
+maintenance memory for fixture/index construction. The full seed was committed,
+all link endpoints and banks validated, and both tables analyzed before timing.
+
+| Relation | Rows | Allocated bytes | Bytes per 1,000 facts |
+|---|---:|---:|---:|
+| `memory_units` | 2,000,000 | 5,222,555,648 | 2,611,278 |
+| `memory_links` | 8,000,000 | 3,187,613,696 | 1,593,807 |
+
+Sizes include indexes and PostgreSQL allocation, including space left by an
+aborted early attempt at the larger link insert. These figures describe the
+actual seeded database; a clean compacted fixture can use less disk space.
+
+### Native recall and retain at the requested bank sizes (A1, D-020)
+
+Each recall workload used eight topical queries, an explicit one-month temporal
+window, a fixed 4,096-token response allowance, three warmups per budget and 15
+measured requests. The large bank initially had no HNSW indexes. The native
+maintenance entry point then built all three fact-type indexes on the same bank
+before repeating the queries with unchanged data.
+
+| Bank and retrieval mode | Low p50 / p95 | Mid p50 / p95 | High p50 / p95 |
+|---|---:|---:|---:|
+| 1,000 facts, exact | 22.256 / 33.791 ms | 21.444 / 26.622 ms | 21.332 / 22.136 ms |
+| 100,000 facts, exact | 1,612.064 / 3,511.496 ms | 2,747.609 / 8,611.877 ms | 1,918.578 / 4,764.325 ms |
+| 100,000 facts, HNSW | 1,578.427 / 3,239.682 ms | 1,755.668 / 3,802.667 ms | 2,822.719 / 7,071.113 ms |
+
+The native semantic `ORDER BY embedding <=> query LIMIT 100` statement was also
+measured independently with nine samples after warmup:
+
+| Bank and retrieval mode | Planning p50 / p95 | Execution p50 / p95 |
+|---|---:|---:|
+| 1,000 facts, exact | 0.026 / 0.036 ms | 0.171 / 0.211 ms |
+| 100,000 facts, exact | 0.125 / 0.372 ms | 93.052 / 95.819 ms |
+| 100,000 facts, HNSW | 0.100 / 0.649 ms | 5.354 / 8.953 ms |
+
+The isolated semantic query benefits substantially from HNSW. End-to-end gains
+vary by budget because keyword, temporal, graph, reranking and response assembly
+still run; PostgreSQL reported data-read and asynchronous-I/O waits during the
+large-bank queries. Under the synthetic embedding distribution and stub reranker,
+97 of the 240 exact top-ten results were also present after HNSW indexing across
+24 topic/budget comparisons (minimum two of ten for an individual comparison).
+This is an overlap observation on these artificial fixtures, not an AMB quality
+score. In particular, a faster semantic statement is insufficient to infer a
+uniform end-to-end latency or quality improvement.
+
+Retain used one warmup followed by five timed batches of five documents/facts,
+through the real streaming retain path including stored semantic and temporal
+links. The large bank already had its three HNSW indexes.
+
+| Bank | p50 batch | p95 batch | Facts per second |
+|---|---:|---:|---:|
+| 1,000 facts, exact | 67.033 ms | 88.884 ms | 71.057 |
+| 100,000 facts, HNSW | 160.005 ms | 234.479 ms | 28.791 |
+
+### A1. Partial-index planning cost
+
+For the planner-scaling test, an isolated temporary relation contains one vector
+per fact type and bank, plus one independent target bank. Only the number of
+partial HNSW predicates changes. The fixture uses three existing corpus vectors;
+it avoids repeatedly scanning or building indexes against the two-million-row
+relation. Median over nine measured runs after warmup:
+
+| Partial HNSW indexes | Planning | Execution |
+|---:|---:|---:|
+| 0 | 0.029 ms | 0.010 ms |
+| 30 | 0.138 ms | 0.013 ms |
+| 300 | 0.864 ms | 0.009 ms |
+| 3,000 | 123.703 ms | 0.043 ms |
+
+The predicate checks dominate planning at high index counts even with only a
+few rows per bank and an unchanged btree target lookup. The three actual HNSW
+indexes for the 100,000-fact benchmark bank occupied 204,873,728 bytes in total,
+about 2,048,737 bytes per 1,000 facts in the indexed bank.
+
+The cutoff experiment then inserted temporary single-fact-type banks of four
+sizes in transactions that were rolled back. Each size shared the same query
+vector, `LIMIT 100` and HNSW `ef_search=100`; both plans were verified. Median of
+nine alternating measured queries per mode:
+
+| Facts of one type | Exact execution | HNSW execution | HNSW build | Top-100 overlap |
+|---:|---:|---:|---:|---:|
+| 1,000 | 0.443 ms | 0.628 ms | 2.222 s | 100/100 |
+| 10,000 | 7.616 ms | 3.517 ms | 8.182 s | 74/100 |
+| 20,000 | 19.998 ms | 2.853 ms | 15.249 s | 58/100 |
+| 30,000 | 18.205 ms | 2.564 ms | 25.905 s | 52/100 |
+
+The cutover lies between the 1,000- and 10,000-row samples for these dense
+vectors. The single-build times include scanning the shared relation. To check
+whether increasing `ef_search` improved the trade-off, the existing large bank
+was probed with one fixed query at four settings. Five runs per setting after
+warmup produced the following median execution times:
+
+| Search depth | Execution | Exact top-100 overlap |
+|---|---:|---:|
+| Exact (index scan disabled) | 177.709 ms | 100/100 |
+| 100 | 2.877 ms | 100/100 |
+| 200 | 6.199 ms | 100/100 |
+| 400 | 10.399 ms | 100/100 |
+| 1,000 | 22.104 ms | 100/100 |
+
+Neighbor overlap varies materially by query and index construction (compare the
+24-query native recall run, cutover samples and B3). More search depth had no
+quality gain for the fixed query and increased latency. **Keep D-020's existing
+10,000-row default per bank and fact type**, with the configured cutoff available
+for deployments that need more exact results or different latency. Keep the
+reference-aligned budget-specific HNSW search depth. The evidence supports lazy index creation. AMB evaluation remains the broader
+quality gate for any universal search-depth change.
+
+### B1. Secondary indexes (D-070)
+
+Paired inserts of the same 20,000 rows from 20 banks into temporary copies of the
+complete table, alternating write order and excluding one warm-up. One copy has
+all existing indexes; the other omits the standalone `bank_id`, `fact_type` and
+`event_date` indexes. Exact read counts and row IDs match. Median of five measured
+write iterations and nine measured reads per predicate:
+
+| Test | Current indexes | Without three indexes |
+|---|---:|---:|
+| Insert 20,000 rows | 555.629 ms | 525.485 ms |
+| Allocated bytes | 56,729,600 | 56,156,160 |
+| One bank count | 2.175 ms | 2.091 ms |
+| Cross-bank fact-type count | 10.705 ms | 10.793 ms |
+| Cross-bank event date range | 1.800 ms | 1.946 ms |
+
+The reduced index set saves 5.4% on this paired write sample. PostgreSQL used the
+standalone bank index in the current table and a composite index in the reduced
+table; the event-date scan touched 729 vs 782 blocks. **Keep all three production
+indexes.** The local synthetic result is insufficient to remove indexes with
+unknown production `pg_stat_user_indexes.idx_scan` and cross-bank access patterns.
+
+### B2. Query-time temporal links (D-071)
+
+For 20 world-fact seeds in a large bank, compare the current indexed stored-edge
+read, a temporary materialized snapshot of equivalent nearest-20 neighbors, and
+the indexed two-direction date-range merge (all seed dates have an occurred start).
+Nine alternating measured executions after warm-up give these medians:
+
+| Query | Execution | Blocks touched | Returned edges |
+|---|---:|---:|---:|
+| Current stored fixture links | 0.074 ms | 102 | 40 |
+| Matched materialized snapshot | 0.076 ms | 5 | 400 |
+| Current-date range computation | 1.645 ms | 986 | 400 |
+
+The matched snapshot and computed result have identical 400 seed-neighbor pairs;
+all 40 seeded temporal edges are among them. Query-time computation changes the
+stored-neighbor set on this fixture and costs substantially more to read. **Keep
+stored temporal edges** and the existing indexed range optimization for retain.
+
+
+### B3. Query-time semantic links (D-072)
+
+For 20 world-fact seeds in the indexed 100,000-fact bank, the reference edge
+snapshot was populated from exact nearest-20 neighbor queries with index scans
+disabled. The competing query used the actual partial HNSW index and `ef_search`
+100. Both returned 400 pairs:
+
+| Query | Planning | Execution | Blocks touched | Exact pair overlap |
+|---|---:|---:|---:|---:|
+| Read stored exact snapshot | 0.077 ms | 0.082 ms | 8 | 400/400 |
+| Query-time ANN from seeds | 0.171 ms | 84.209 ms | 64,384 | 169/400 |
+
+The ANN probes substantially increase read latency and recover only 42.25% of
+the matched exact neighbor pairs on the seeded dense vectors. The benchmark used
+a snapshot of actual exact neighbors so the comparison does not conflate nearest
+neighbor quality with the synthetic fixture's arbitrary semantic edges.
+**Keep stored semantic links.** Eliminating their writes would also change
+Python rollback's graph behavior.
+
+### B4. Candidate caps, int8 export and batching (D-073)
+
+The base model is the published `hindsight-ai/hs-rerank-1` revision
+`6bc7caf42bfcd5873ed76309cd0785cb1f550f51`, already containing a quantized
+vocabulary table. [Model card](https://huggingface.co/hindsight-ai/hs-rerank-1). The additionally quantized graph applies signed, per-channel
+int8 weights to MatMul operators using ONNX Runtime 1.32.0 and ONNX 1.21.0. Its
+size fell from 160,582,339 to 114,345,155 bytes (28.8% smaller). Two independent
+exports produced identical SHA-256 hashes. The 50-pair golden scores were
+regenerated with the pinned reference `OnnxCrossEncoder`; reproducing that golden
+on this host yielded exactly the same scores.
+
+The Rust CPU provider used two inference threads and an internal batch size of
+32. Native base Spearman correlation versus the Python golden was **1.000000**;
+the additional int8 graph measured **0.991933**, both above the 0.99 gate. For the
+latency comparison, models alternated on the same documents after warmup and
+seven samples were taken per count. The 300-document pool uses deterministic
+permutations of variants of the shared 50-document corpus.
+
+| Candidate count | Base p50 / p95 | Further int8 p50 / p95 | Base top-ten overlap | Int8 top-ten overlap |
+|---|---:|---:|---:|---:|
+| 50 | 66.150 / 70.695 ms | 61.698 / 77.825 ms | 1/10 | 1/10 |
+| 100 | 137.058 / 146.573 ms | 137.090 / 146.523 ms | 3/10 | 3/10 |
+| 300 | 443.303 / 461.148 ms | 447.253 / 456.005 ms | 10/10 | 9/10 |
+
+Top-ten overlap is relative to the full base pool. The additional int8 graph is smaller and passes the golden rank-correlation
+gate, with similar latency and one changed item in the full-pool top ten. Keep the public base
+model as the default; deployments can supply the experimental graph through the
+existing explicit ONNX path after their own quality validation. Keep the existing
+candidate limit because both smaller pools lose most of the full-pool top ten.
+
+Four sequential 75-pair calls vs one 300-pair call for the same query measured
+470.466 vs 457.513 ms median over five alternating trials; their scores were
+identical. The existing local reranker already batches each query; the maintained
+FastEmbed API takes one query and a list of documents, so arbitrary concurrent
+queries cannot share this call without an alternate inference interface. The measured same-query saving is small relative to the interface and scheduling
+changes required for heterogeneous queries. Keep the current batching path.
+
+### B5 and B6. Prompt consolidation (D-074, D-075)
+
+The local Ollama `qwen4:35b-a3b-dflash2-nvfp4` experiment used three independent
+synthetic items with individual contexts and timestamps. The pinned Python
+extraction prompt and JSON schema were reused; a second version contained all
+three items with explicit per-item delimiters and a numbered result schema.
+
+| Extraction mode | Reference token count | Local wall time |
+|---|---:|---:|
+| Three independent requests | 9,848 | 149.929 s |
+| One packed request | 3,536 | 33.731 s |
+
+The packed request attributed Bob's teaching job to Alice, despite explicit
+independence instructions. Keep independent extraction turns. This failure was
+sufficient to reject the candidate before a larger AMB evaluation. The Doc 07
+combined answer/schema experiment also failed prose parity in three of four
+cases; keep the separate structured extraction call. The local packing experiment
+can be reproduced with `scripts/benchmark-prompt-packing.py` against an installed
+Ollama model and the pinned Python reference environment.
+
+
+
+### Five implementation review rounds
+
+1. Precompute shared synthetic corpus vectors, text, dates and search vectors
+   once before copying them into the simulated banks. The matched 50,000-row
+   fixture setup took 275.485 ms for repeated search-vector computation and
+   22.933 ms with reuse, including cache construction; all rows matched.
+2. Bulk-build the migrated link indexes once instead of maintaining them during
+   every synthetic insert. A matched 50,000-link load took 178.511 ms with
+   incremental indexes and 107.555 ms with a bulk build. The disposable loader
+   restores the exact catalog index definitions in the transaction, then verifies
+   all link endpoints and bank membership before commit. A 3,000-fact / 12,000-link
+   smoke fixture matched the full fixture's 1,000-fact corpus checksum and link
+   index definitions.
+3. Isolate planner overhead with three representative vectors per bank. Reusing
+   vectors instead of scanning the million small-bank facts changed the matched
+   setup query median from 1,847.714 ms to 4.904 ms; all 3,000 bank/fact-type
+   keys matched. Scoped temporary tables and rollback keep the SQL experiments
+   reproducible without changing the seeded benchmark's normal corpus.
+4. Use the native retain, recall, index-maintenance and reranker entry points,
+   one shared 50-pair reference corpus, alternating comparison order, checked
+   model assets and inspected SQL plans. The B1–B4 decisions follow the measured
+   latency and quality evidence. The B5–B6 output-quality failures retain the
+   existing independent model calls. A repeat `before-index` run now rejects an
+   already-indexed or altered fixture before writes.
+5. Repeat the cutoff experiment at four sizes with the same query vector and
+   measure the actual HNSW search-depth trade-off. Retain the 10,000-row cutoff
+   and existing recall tuning. The manual CI workflow runs the end-to-end
+   measurements, paired SQL comparisons and candidate model checks without adding
+   a production dependency or scheduled service.
+
 
 ## 6. Compatibility-breaking items (C)
 
-- **C1 generated `search_vector`.** Removes six writers (insert, edit, restore,
+- **C1 generated `search_vector` (D-076).** Removes six writers (insert, edit, restore,
   consolidation, import, sessions). Python writes the column explicitly and would fail
   against a generated column → only after rollback support ends.
-- **C2 row-level tenancy.** `tenant_id` + RLS would remove per-schema migrations, schema
+- **C2 row-level tenancy (D-077).** `tenant_id` + RLS would remove per-schema migrations, schema
   scans and cross-schema helper functions. Large break; changes the tenant-extension
   contract. Not for v1.
-- **C3 defaults.** `llm_trace_detail = metadata` (no prompt bodies stored) and mental-model
+- **C3 defaults (D-078).** `llm_trace_detail = metadata` (no prompt bodies stored) and mental-model
   `trigger.mode = delta` would cut DB writes and LLM cost, but both are visible behaviour
   (the `/llm-requests` API, OpenAPI default `mode=full`). Recommend them in deployment docs
   instead of changing defaults.
+
+## 7. Verification
+
+The actual full fixture and native release benchmark completed, including all
+three fact-type HNSW indexes, 135 measured native recall requests, ten measured
+five-document retain batches, real CPU base and int8 reranking, all four cutoff
+sizes, four additional ANN search depths, and the 3,000-index planning experiment.
+Reranker quality and candidate overlap reproduced in a separate native local-only
+run after the final source formatting. In that repeat the latency ordering
+varied slightly, including the same-query batching result. The original and
+formatted prompt-packing experiments generated identical four prompt, user-message
+and schema payloads in a deterministic comparison. Both the SQL and native
+benchmarks rejected repetition against the already-mutated fixture.
+
+Rust workspace formatting, all-target/all-feature Clippy with `-D warnings`,
+326 default and 326 all-feature tests, no-default-feature check, warning-denied
+rustdoc, dependency/advisory/license checks, Python syntax and workflow YAML
+validation passed. The production code is the tested Doc 17 baseline with its
+77.97% combined ordinary/live line coverage; the new benchmark harness ran in
+release mode against the full disposable database. The manual hosted CI workflow
+is supplied for reproduction; the measurements above are the completed local runs.

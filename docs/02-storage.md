@@ -112,8 +112,8 @@ query, so eager creation makes planning cost grow with bank count. Below the thr
 semantic search is an exact scan over `idx_memory_units_bank_fact_type`; at or above it the
 `vector_index_maintenance` task (doc 10) builds the indexes with `CREATE INDEX
 CONCURRENTLY`. Banks that already have indexes (Python-created) keep them. The semantic
-SQL is identical in both modes — the planner picks the index when it exists. Tune the
-threshold at the W2 benchmark gate (doc 18 §5).
+SQL is identical in both modes — the planner picks the index when it exists. The W2 benchmark retained the 10,000-row default per bank and fact type (doc 18 §5).
+The cutoff remains configurable for deployments with different retrieval requirements.
 One eligibility query checks the affected fact types and any in-flight maintenance
 for the bank. The shared operation enqueue sends the notification on commit.
 ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and

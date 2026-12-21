@@ -50,7 +50,7 @@ here, the Rust server is expected to behave like Python, and any difference is a
 
 | Id | Setting | Python default | Rust default | Visible to | Why | Spec | Status |
 |---|---|---|---|---|---|---|---|
-| D-020 | `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `0` (3 partial HNSW indexes per bank at creation) | `10000` (exact scan below; indexes built lazily). Vectors wider than 2,000 dimensions always use exact search | Config, DB, Ops | Planning cost grows with index count (doc 18 A1); pgvector's vector HNSW operator class has a dimension limit. Threshold remains subject to the W2 benchmark | 01 §5.1, 02 §3.2 | implemented |
+| D-020 | `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `0` (3 partial HNSW indexes per bank at creation) | `10000` rows per bank and fact type (exact scan below; indexes built lazily). Vectors wider than 2,000 dimensions always use exact search | Config, DB, Ops | Planning cost grows with index count (doc 18 A1); pgvector's vector HNSW operator class has a dimension limit. The W2 benchmark retained the default of 10,000 per bank and fact type: 1,000-row exact scans were faster and 10,000-row HNSW probes reduced median query time. Partial-index planning costs increase with index count (doc 18 §5). | 01 §5.1, 02 §3.2 | implemented |
 | D-021 | `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `500` | `5000` fallback poll; wake-up via `LISTEN/NOTIFY` | Config, Ops | Idle scans of every tenant schema (doc 18 A2). Python-enqueued rows wait up to 5 s. The config default, database notification and periodic fallback are implemented | 01 §5.1, 10 §2 | implemented |
 | D-022 | `.env` precedence | The standalone entry point gives discovered `.env` values priority over process env | Process env takes priority over the optional `.env` in the working directory | Config | Explicit deployment values take precedence | 01 §5.1 | implemented |
 | D-023 | Database command timeout | Separate asyncpg command and PostgreSQL statement timeouts | PostgreSQL cancels a query at the lower nonzero configured timeout | Ops | One timeout cancels the work at its source | 02 §2 | implemented |
@@ -151,12 +151,12 @@ release-note entry.
 
 | Id | Proposal | Would affect | Decision point | Status |
 |---|---|---|---|---|
-| D-070 | Drop 3 redundant `memory_units` indexes (doc 18 B1) | DB | W2 benchmark gate | proposed |
-| D-071 | Temporal links computed at query time; stop writing them (B2) | DB (rollback: Python sees fewer temporal links for Rust-written units) | W2 benchmark gate | proposed |
-| D-072 | Semantic links via query-time ANN; stop writing them (B3) | DB, LLM-free recall results | W2 benchmark gate | proposed |
-| D-073 | Rerank batching / int8 model / per-budget caps (B4) | API (result order within parity bounds) | W2 benchmark gate | proposed |
-| D-074 | Pack small retain items into one extraction call (B5) | LLM (extraction quality) | AMB eval | proposed |
+| D-070 | Drop 3 redundant `memory_units` indexes (doc 18 B1) | DB | Paired PG18 writes and reads; production index usage still unknown | measured, deferred (read trade-off) |
+| D-071 | Temporal links computed at query time; stop writing them (B2) | DB (rollback: Python sees fewer temporal links for Rust-written units) | Paired stored and range-query neighbor snapshots | measured, deferred (read latency and graph difference) |
+| D-072 | Semantic links via query-time ANN; stop writing them (B3) | DB, LLM-free recall results | Matched exact stored snapshot vs query-time HNSW | measured, deferred (neighbor overlap and read latency) |
+| D-073 | Rerank batching / int8 model / per-budget caps (B4) | API (result order within parity bounds) | Native model latency, golden Spearman, full-pool top-ten overlap | measured, deferred (caps lose results; int8 and batching show little latency gain) |
+| D-074 | Pack small retain items into one extraction call (B5) | LLM (extraction quality) | Local Qwen4 extraction comparison; AMB for a future candidate | measured, deferred (cross-item attribution) |
 | D-075 | Structured output inside reflect's `done` call (B6) | LLM, API (`structured_output`) | Structured-output stories and local Qwen4 comparison | measured, deferred (prose parity failed) |
-| D-076 | `search_vector` as a generated column (C1) | DB (breaks Python writes) | After rollback support ends | proposed |
-| D-077 | Row-level tenancy (C2) | DB, Ops, extensions | Not before v2 | proposed |
-| D-078 | Defaults `llm_trace_detail=metadata`, `trigger.mode=delta`, refresh floor 300 s (C3) | API, Config | Kept as deployment recommendations | proposed |
+| D-076 | `search_vector` as a generated column (C1) | DB (breaks Python writes) | After rollback support ends | deferred (rollback compatibility) |
+| D-077 | Row-level tenancy (C2) | DB, Ops, extensions | Not before v2 | deferred (tenant contract) |
+| D-078 | Defaults `llm_trace_detail=metadata`, `trigger.mode=delta`, refresh floor 300 s (C3) | API, Config | Kept as deployment recommendations | deferred (reference defaults retained) |
