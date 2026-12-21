@@ -398,6 +398,7 @@ impl PgStore {
                 "entity_maintenance_queue",
                 "graph_maintenance_queue",
                 "observation_history",
+                "llm_requests",
             ] {
                 let countable = matches!(table, "memory_units" | "entities" | "documents");
                 let table = s.qualify(table);
@@ -760,7 +761,11 @@ impl PgStore {
 // Name claims always follow the caller-held bank commit lock. The two-int
 // advisory key namespace is disjoint from the single-int bank commit keys,
 // so two concurrent name claims never invert the order of those locks.
-async fn lock_bank_name(conn: &mut PgConnection, s: &Schema<'_>, name: &str) -> Result<()> {
+pub(crate) async fn lock_bank_name(
+    conn: &mut PgConnection,
+    s: &Schema<'_>,
+    name: &str,
+) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
         .bind(s.as_str())
         .bind(name)

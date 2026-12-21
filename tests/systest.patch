@@ -1,17 +1,29 @@
 --- a/hindsight-system-tests/hindsight_system_tests/server.py
 +++ b/hindsight-system-tests/hindsight_system_tests/server.py
-@@ -364,9 +364,13 @@
+@@ -264,7 +264,7 @@
      run_dir.mkdir(parents=True, exist_ok=True)
      (run_dir / ".env").write_text("# intentionally empty: see start_hindsight_server\n")
- 
+     result = subprocess.run(
+-        ["uv", "run", "--project", str(API_DIR), "hindsight-admin", *args],
++        _launcher(["hindsight-admin", *args]),
+         cwd=run_dir,
+         env=_server_env(stub_url, extra_env),
+         capture_output=True,
+@@ -356,3 +356,9 @@
++def _launcher(command: list[str]) -> list[str]:
 +    if binary_dir := os.environ.get("HINDSIGHT_SYSTEST_SERVER_CMD"):
-+        launcher = [str(Path(binary_dir) / command[0]), *command[1:]]
-+    else:
-+        launcher = ["uv", "run", "--project", str(API_DIR), *command]
++        return [str(Path(binary_dir) / command[0]), *command[1:]]
++    return ["uv", "run", "--project", str(API_DIR), *command]
++
++
+ def _start(command: list[str], *, env: dict[str, str], url: str, log_path: Path) -> HindsightServer:
+     # `hindsight-api` calls load_dotenv(find_dotenv(usecwd=True), override=True) at
+     # startup, and a discovered .env deliberately wins over the ambient environment
+@@ -367,6 +373,6 @@
      log_file = log_path.open("w")
      process = subprocess.Popen(
 -        ["uv", "run", "--project", str(API_DIR), *command],
-+        launcher,
++        _launcher(command),
          cwd=run_dir,
          env=env,
          stdout=log_file,

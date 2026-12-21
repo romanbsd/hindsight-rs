@@ -80,7 +80,7 @@ impl Calls<'_> {
             }
             let reply = tokio::select! {()=self.context.cancel.cancelled()=>return Err(BatchError::Fatal(Error::Cancelled)),result=async{
                 let _permit=self.permits.acquire().await.map_err(|_|Error::Cancelled)?;
-                Ok::<_,Error>(model.call(request).await)
+                Ok::<_,Error>(hs_models::llm::model_call(model, "consolidation", request).await)
             }=>result?};
             match reply {
                 Ok(reply) => {

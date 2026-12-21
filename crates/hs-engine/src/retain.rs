@@ -273,6 +273,7 @@ impl MemoryEngine {
         .await
     }
 
+    #[allow(clippy::too_many_lines)] // Document commit attribution must stay inside the original retain transaction planning flow.
     async fn retain(
         &self,
         bank: &str,
@@ -282,102 +283,123 @@ impl MemoryEngine {
         reprocess: Option<Timestamp>,
         config: Option<&Arc<HindsightConfig>>,
     ) -> Result<RetainOutcome> {
-        ctx.check_cancelled()?;
-        validate_bank(bank)?;
-        let mut result = RetainOutcome {
-            unit_ids: vec![Vec::new(); items.len()],
-            processed_content_tokens: Some(0),
-            ..Default::default()
-        };
-        if items.is_empty() {
-            return Ok(result);
-        }
-        let scoped = self.context(ctx);
-        let schema = self.schema(&scoped)?;
-        let operation = opts.operation_id.or(ctx.operation_id);
-        let request = RetainRequestScope {
-            schema: &schema,
-            bank,
-            operation,
-            ctx: &scoped,
-        };
-        let groups = group_items(items)?;
-        let (existing_bank, checkpoint) = self
-            .retain_bank_state(&request, reprocess.is_some())
-            .await?;
-        if self
-            .try_replay_completed(&request, &groups, checkpoint.as_ref(), &mut result)
-            .await?
-        {
-            return Ok(result);
-        }
-        let bank_config = self.retain_config(bank, &scoped, config).await?;
-        let (groups, attachments) = self
-            .canonicalize_and_screen_groups(groups, &request, &bank_config)
-            .await?;
-        let document_tags = opts
-            .document_tags
-            .as_ref()
-            .map_or_else(Vec::new, |tags| tags.iter().cloned().map(clean).collect());
-        let now = Timestamp::now();
-        let prepared = prepare_items(
-            groups,
-            &bank_config,
-            now,
-            &document_tags,
-            operation.is_some(),
-        )?;
-        Self::validate_prepared_tags(&prepared, &scoped)?;
-        let bank_identity = if let Some(identity) = existing_bank {
-            identity
-        } else {
-            self.store
-                .ensure_bank(&schema, bank, &BankDefaults::default())
-                .await?
-                .0
-                .internal_id
-        };
-        let mut position = 0;
-        let embedding = self.embedder.describe();
-        for (id, items) in &prepared {
-            scoped.check_cancelled()?;
-            let input = DocumentInput {
-                bank,
-                id,
-                items,
-                document_tags: &document_tags,
-                embedding: &embedding,
-                reprocess,
-                now,
-            };
-            let scope = CommitScope {
-                schema: &schema,
-                input: &input,
-                bank_identity,
-                operation,
-                ctx: &scoped,
-                attachments: attachments.get(id).map_or(&[][..], Vec::as_slice),
-            };
-            if let Some(progress) = &checkpoint
-                && progress.facts_committed_document_ids.contains(id)
-            {
-                position += self
-                    .recover_completed(&scope, progress, &mut result)
-                    .await?;
-                continue;
-            }
-            let complete = self.retain_document(&scope, position).await?;
-            position += complete.written + complete.recovered;
-            merge_usage(&mut result.usage, complete.usage);
-            result.processed_content_tokens = result
-                .processed_content_tokens
-                .zip(complete.tokens)
-                .map(|(prior, current)| prior.saturating_add(current));
-            for (item, ids) in items.iter().zip(complete.unit_ids) {
-                result.unit_ids[item.index].extend(ids);
-            }
-        }
-        Ok(result)
+        let telemetry_context = self.context(ctx);
+        self.operation_trace(bank, "retain", &telemetry_context)
+            .run(
+                &telemetry_context,
+                Box::pin(async {
+                    ctx.check_cancelled()?;
+                    validate_bank(bank)?;
+                    let mut result = RetainOutcome {
+                        unit_ids: vec![Vec::new(); items.len()],
+                        processed_content_tokens: Some(0),
+                        ..Default::default()
+                    };
+                    if items.is_empty() {
+                        return Ok(result);
+                    }
+                    let scoped = self.context(ctx);
+                    let schema = self.schema(&scoped)?;
+                    let operation = opts.operation_id.or(ctx.operation_id);
+                    let request = RetainRequestScope {
+                        schema: &schema,
+                        bank,
+                        operation,
+                        ctx: &scoped,
+                    };
+                    let groups = group_items(items)?;
+                    let (existing_bank, checkpoint) = self
+                        .retain_bank_state(&request, reprocess.is_some())
+                        .await?;
+                    if self
+                        .try_replay_completed(&request, &groups, checkpoint.as_ref(), &mut result)
+                        .await?
+                    {
+                        return Ok(result);
+                    }
+                    let bank_config = self.retain_config(bank, &scoped, config).await?;
+                    let (groups, attachments) = self
+                        .canonicalize_and_screen_groups(groups, &request, &bank_config)
+                        .await?;
+                    let document_tags = opts
+                        .document_tags
+                        .as_ref()
+                        .map_or_else(Vec::new, |tags| tags.iter().cloned().map(clean).collect());
+                    let now = Timestamp::now();
+                    let prepared = prepare_items(
+                        groups,
+                        &bank_config,
+                        now,
+                        &document_tags,
+                        operation.is_some(),
+                    )?;
+                    Self::validate_prepared_tags(&prepared, &scoped)?;
+                    let bank_identity = if let Some(identity) = existing_bank {
+                        identity
+                    } else {
+                        self.store
+                            .ensure_bank(&schema, bank, &BankDefaults::default())
+                            .await?
+                            .0
+                            .internal_id
+                    };
+                    let mut position = 0;
+                    let embedding = self.embedder.describe();
+                    for (id, items) in &prepared {
+                        scoped.check_cancelled()?;
+                        let input = DocumentInput {
+                            bank,
+                            id,
+                            items,
+                            document_tags: &document_tags,
+                            embedding: &embedding,
+                            reprocess,
+                            now,
+                        };
+                        let scope = CommitScope {
+                            schema: &schema,
+                            input: &input,
+                            bank_identity,
+                            operation,
+                            ctx: &scoped,
+                            attachments: attachments.get(id).map_or(&[][..], Vec::as_slice),
+                        };
+                        if let Some(progress) = &checkpoint
+                            && progress.facts_committed_document_ids.contains(id)
+                        {
+                            position += self
+                                .recover_completed(&scope, progress, &mut result)
+                                .await?;
+                            continue;
+                        }
+                        let complete = hs_core::telemetry::OperationTrace::document(
+                            Some(id),
+                            Box::pin(hs_core::telemetry::OperationTrace::identified(
+                                bank_identity,
+                                Box::pin(self.retain_document(&scope, position)),
+                            )),
+                        )
+                        .await?;
+                        let memory_ids: Vec<_> =
+                            complete.unit_ids.iter().flatten().copied().collect();
+                        hs_core::telemetry::OperationTrace::created_memories(id, &memory_ids);
+                        self.store
+                            .telemetry()
+                            .retained_document(bank, &scoped, memory_ids.len());
+                        position += complete.written + complete.recovered;
+                        merge_usage(&mut result.usage, complete.usage);
+                        result.processed_content_tokens = result
+                            .processed_content_tokens
+                            .zip(complete.tokens)
+                            .map(|(prior, current)| prior.saturating_add(current));
+                        for (item, ids) in items.iter().zip(complete.unit_ids) {
+                            result.unit_ids[item.index].extend(ids);
+                        }
+                    }
+                    Ok(result)
+                }),
+            )
+            .await
     }
 
     async fn retain_bank_state(
@@ -700,6 +722,7 @@ impl MemoryEngine {
             .await
     }
 
+    #[allow(clippy::too_many_lines)] // Embedding phase timing belongs to the same bounded extraction window.
     async fn prepare(
         &self,
         scope: &CommitScope<'_>,
@@ -795,10 +818,15 @@ impl MemoryEngine {
                 }
             }
             if !embed_texts.is_empty() {
+                let embed_started = std::time::Instant::now();
                 let vectors = tokio::select! {
                     () = scope.ctx.cancel.cancelled() => return Err(Error::Cancelled),
                     result = self.embedder.embed_documents_owned(embed_texts) => result?,
                 };
+                hs_core::telemetry::OperationTrace::phase(
+                    "embed",
+                    embed_started.elapsed().as_secs_f64(),
+                );
                 for (fact, vector) in prepared.facts[start..].iter_mut().zip(vectors) {
                     fact.vector = Vector::from(vector);
                 }
@@ -2066,6 +2094,20 @@ fn augment(fact: &Fact, dates: &FactDates, zone: &TimeZone) -> String {
         &fact.text,
         fact.entities.iter().map(|entity| entity.text.as_str()),
         dates,
+        zone,
+    )
+}
+
+pub(crate) fn reembed_fact_text(row: &hs_store::reembed::ReembedRow, zone: &TimeZone) -> String {
+    augment_text(
+        &row.text,
+        row.entities.iter().map(String::as_str),
+        &FactDates {
+            at: None,
+            mentioned: row.mentioned_at,
+            start: row.occurred_start,
+            end: row.occurred_end,
+        },
         zone,
     )
 }

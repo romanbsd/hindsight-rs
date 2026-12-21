@@ -38,7 +38,10 @@ impl Job {
                     .max(1)
             }
             Self::Cron | Self::Graph => 60,
-            Self::Retention | Self::StaleWorkers => 300,
+            Self::Retention => u64::try_from(engine.config.retention_sweep_interval_seconds)
+                .unwrap_or(3600)
+                .max(1),
+            Self::StaleWorkers => 300,
             Self::Vector => 3600,
         })
     }
@@ -58,6 +61,9 @@ pub(super) async fn run(
         Job::Vector,
         Job::StaleWorkers,
     ] {
+        if matches!(job, Job::Retention) && engine.config.retention_sweep_interval_seconds == 0 {
+            continue;
+        }
         let engine = engine.clone();
         let schemas = schemas.clone();
         let stop = stop.child_token();

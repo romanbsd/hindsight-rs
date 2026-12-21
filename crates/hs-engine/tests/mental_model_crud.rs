@@ -1638,6 +1638,7 @@ async fn export_tree_and_documents_share_the_snapshot() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 + pgvector"]
+#[allow(clippy::too_many_lines)] // Keep successive callers, trace identity, and reauthorization in one scenario.
 async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_requests() {
     use hs_core::types::{TagGroup, TagResolution};
     let (engine, store, ctx) = fixture().await;
@@ -1646,6 +1647,7 @@ async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_reques
     let caller = ctx.derive(|ctx| {
         ctx.tenant_id = Some("first-user".into());
         ctx.api_key_id = Some("first-key".into());
+        ctx.traceparent = Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into());
         ctx.tag_scope = vec![TagGroup::Leaf {
             tags: scope.tags.clone(),
             r#match: scope.mode,
@@ -1662,8 +1664,17 @@ async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_reques
         .create_mental_model("scoped", request("Scoped", "private:a"), &trusted, &caller)
         .await
         .unwrap();
+    let bank_identity = store
+        .get_bank_identity(&s, "scoped")
+        .await
+        .unwrap()
+        .unwrap();
+    let later = caller.derive(|ctx| {
+        ctx.traceparent = Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01".into());
+        ctx.trace_bank_identity = Some(("scoped".into(), bank_identity));
+    });
     let folded = engine
-        .submit_mental_model_refresh("scoped", &created.model.id, None, &trusted, &caller)
+        .submit_mental_model_refresh("scoped", &created.model.id, None, &trusted, &later)
         .await
         .unwrap();
     assert_eq!(folded, created.operation_id);
@@ -1705,6 +1716,10 @@ async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_reques
     assert_eq!(
         first.task_payload.as_ref().unwrap()["_write_tag_scope"],
         json!(["private:a"])
+    );
+    assert_eq!(
+        first.task_payload.as_ref().unwrap()["_traceparent"],
+        json!(caller.traceparent)
     );
     // A model can change before the worker obtains its claim. Persisted
     // authorization must be checked against the freshly loaded plan.

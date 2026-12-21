@@ -506,6 +506,9 @@ impl PgStore {
         if ids.is_empty() {
             return Ok((0, Vec::new(), Vec::new()));
         }
+        if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument {
+            self.flush_observability().await?;
+        }
         let (deleted, affected, keys) = self
             .with_bank_commit(s, bank, async |tx| {
                 if let Some(ctx) = ctx {
@@ -522,6 +525,11 @@ impl PgStore {
                     Vec::new()
                 };
                 let deleted = Self::delete_document_ids_in(tx, s, bank, ids, &affected).await?;
+                if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
+                    && deleted > 0
+                {
+                    Self::delete_document_traces_in(tx, s, bank, ids, &affected).await?;
+                }
                 Ok((deleted, affected, keys))
             })
             .await?;

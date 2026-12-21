@@ -315,7 +315,15 @@ impl MemoryEngine {
             operation,
             ctx,
         };
-        let (groups, writable) = validator.resolve_scopes(access).await?;
+        let started = std::time::Instant::now();
+        let scopes = validator.resolve_scopes(access).await;
+        self.store.telemetry().validator_phase(
+            ctx,
+            operation,
+            "pre",
+            started.elapsed().as_secs_f64(),
+        );
+        let (groups, writable) = scopes?;
         let groups = groups.unwrap_or_default();
         TagGroup::validate_trusted_groups(&groups)?;
         // Explicit child operations in the same bank inherit the parent

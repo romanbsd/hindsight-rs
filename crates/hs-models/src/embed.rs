@@ -6,9 +6,10 @@ mod remote;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hs_core::telemetry::ModelUsage;
 use hs_core::{Error, Result, config::HindsightConfig};
 
-pub use coalesce::CoalescingEmbedder;
+pub use coalesce::{CoalescingEmbedder, embedding_call};
 
 /// Document embedding model used to identify a stored vector space.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,6 +17,28 @@ pub struct ProviderInfo {
     pub provider: &'static str,
     pub model: String,
     pub dimension: usize,
+}
+
+/// Embeddings together with counts reported by the provider.
+pub struct EmbeddingBatch {
+    pub vectors: Vec<Vec<f32>>,
+    pub usage: ModelUsage,
+}
+impl EmbeddingBatch {
+    pub(crate) fn unmetered(vectors: Vec<Vec<f32>>) -> Self {
+        Self {
+            vectors,
+            usage: ModelUsage::default(),
+        }
+    }
+}
+
+impl ProviderInfo {
+    /// Stable identity of the passage model, matching Python's re-embed guard.
+    #[must_use]
+    pub fn storage_model_id(&self) -> String {
+        format!("{}:{}:{}", self.provider, self.model, self.dimension)
+    }
 }
 
 /// A single vector space shared by indexed documents and search queries.
@@ -33,7 +56,25 @@ pub trait Embedder: Send + Sync {
         self.embed_documents(&texts).await
     }
 
+    /// Preserve provider usage when available without requiring it from custom backends.
+    /// # Errors
+    /// Propagates embedding failures.
+    async fn embed_documents_metered(&self, texts: Vec<String>) -> Result<EmbeddingBatch> {
+        self.embed_documents_owned(texts)
+            .await
+            .map(EmbeddingBatch::unmetered)
+    }
+
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
+
+    /// Single metered query; custom providers can keep their existing implementation.
+    /// # Errors
+    /// Propagates embedding failures.
+    async fn embed_query_metered(&self, text: &str) -> Result<EmbeddingBatch> {
+        self.embed_query(text)
+            .await
+            .map(|vector| EmbeddingBatch::unmetered(vec![vector]))
+    }
 
     /// Embed a batch using the query role, preserving input order.
     /// # Errors
@@ -55,7 +96,19 @@ pub trait Embedder: Send + Sync {
         Ok(vectors)
     }
 
+    /// Metered query batch, including provider-reported usage where available.
+    /// # Errors
+    /// Propagates embedding failures.
+    async fn embed_queries_metered(&self, texts: &[String]) -> Result<EmbeddingBatch> {
+        self.embed_queries(texts)
+            .await
+            .map(EmbeddingBatch::unmetered)
+    }
+
     fn describe(&self) -> ProviderInfo;
+    fn describe_query(&self) -> ProviderInfo {
+        self.describe()
+    }
 }
 
 pub(crate) fn normalize_vector(vector: &mut [f32]) {

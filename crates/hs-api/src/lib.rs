@@ -1,5 +1,6 @@
 //! HTTP transport for Hindsight.
 
+mod audit;
 mod banks;
 mod contract;
 mod dry_run;
@@ -13,6 +14,7 @@ pub mod mcp;
 mod memory;
 mod metrics;
 mod models;
+mod observability;
 mod operations;
 mod preview;
 mod query;

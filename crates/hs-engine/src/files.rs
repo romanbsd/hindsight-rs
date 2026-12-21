@@ -138,7 +138,7 @@ fn config_value<'a>(value: Option<&'a str>, setting: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::BadRequest(format!("{setting} is required")))
 }
 
-fn cloud_storage(config: &HindsightConfig) -> Result<Option<Arc<dyn ObjectStore>>> {
+pub(crate) fn cloud_storage(config: &HindsightConfig) -> Result<Option<Arc<dyn ObjectStore>>> {
     use object_store::{
         aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
     };
@@ -294,6 +294,55 @@ pub(crate) async fn delete_cloud_files(cloud: &dyn ObjectStore, keys: &[String])
     error.map_or(Ok(()), Err)
 }
 
+/// Load transfer attachments in order, deduplicating repeated scoped keys and
+/// bounding native batches and remote concurrency by committed object sizes.
+/// # Errors
+/// Rejects invalid keys, oversized content, missing or corrupt object bytes.
+pub(crate) async fn load_transfer_files(
+    store: &PgStore,
+    schema: &Schema<'_>,
+    cloud: Option<&dyn ObjectStore>,
+    bank: &str,
+    requests: &[(&str, usize)],
+    limit: usize,
+    ctx: &RequestContext,
+) -> Result<Vec<Bytes>> {
+    ctx.check_cancelled()?;
+    hs_store::validate_file_read_sizes(schema, bank, requests, limit)?;
+    let mut unique = BTreeMap::new();
+    for (key, size) in requests {
+        if unique
+            .insert(*key, *size)
+            .is_some_and(|prior| prior != *size)
+        {
+            return Err(Error::BadRequest(
+                "Invalid transfer archive: attachment bytes, document or metadata mismatch".into(),
+            ));
+        }
+    }
+    let unique = unique.into_iter().collect::<Vec<_>>();
+    let bytes = if let Some(cloud) = cloud {
+        load_cloud_files(cloud, &unique, ctx).await?
+    } else {
+        store
+            .get_bounded_files(schema, bank, &unique, limit)
+            .await?
+            .into_iter()
+            .map(Bytes::from)
+            .collect()
+    };
+    let by_key: BTreeMap<_, _> = unique.iter().map(|(key, _)| *key).zip(bytes).collect();
+    requests
+        .iter()
+        .map(|(key, _)| {
+            by_key
+                .get(key)
+                .cloned()
+                .ok_or_else(|| Error::NotFound("Attachment bytes are missing".into()))
+        })
+        .collect()
+}
+
 impl MemoryEngine {
     pub(crate) async fn cloud_files(&self) -> Result<Option<&Arc<dyn ObjectStore>>> {
         Ok(self
@@ -415,55 +464,6 @@ impl MemoryEngine {
                 .await?
                 .map(Bytes::from))
         }
-    }
-
-    /// Load transfer attachments in order, deduplicating repeated scoped keys and
-    /// bounding native batches and remote concurrency by committed object sizes.
-    /// # Errors
-    /// Rejects invalid keys, oversized content, missing or corrupt object bytes.
-    pub(crate) async fn load_transfer_files(
-        &self,
-        bank: &str,
-        requests: &[(&str, usize)],
-        limit: usize,
-        ctx: &RequestContext,
-    ) -> Result<Vec<Bytes>> {
-        ctx.check_cancelled()?;
-        let schema = self.schema(ctx)?;
-        hs_store::validate_file_read_sizes(&schema, bank, requests, limit)?;
-        let mut unique = BTreeMap::new();
-        for (key, size) in requests {
-            if unique
-                .insert(*key, *size)
-                .is_some_and(|prior| prior != *size)
-            {
-                return Err(Error::BadRequest(
-                    "Invalid transfer archive: attachment bytes, document or metadata mismatch"
-                        .into(),
-                ));
-            }
-        }
-        let unique = unique.into_iter().collect::<Vec<_>>();
-        let bytes = if let Some(cloud) = self.cloud_files().await? {
-            load_cloud_files(cloud.as_ref(), &unique, ctx).await?
-        } else {
-            self.store
-                .get_bounded_files(&schema, bank, &unique, limit)
-                .await?
-                .into_iter()
-                .map(Bytes::from)
-                .collect()
-        };
-        let by_key: BTreeMap<_, _> = unique.iter().map(|(key, _)| *key).zip(bytes).collect();
-        requests
-            .iter()
-            .map(|(key, _)| {
-                by_key
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| Error::NotFound("Attachment bytes are missing".into()))
-            })
-            .collect()
     }
 
     /// Delete a bank-scoped blob.
@@ -715,6 +715,7 @@ impl MemoryEngine {
             .ok_or_else(|| Error::BadRequest("Missing file task payload".into()))?;
         let task: FileTask = FileTask::deserialize(payload).map_err(anyhow::Error::from)?;
         let ctx = QueuedAuthorization::worker_context(Some(payload), ctx, op.operation_id, true)?;
+        self.operation_trace(bank,"retain",&ctx).scope(Box::pin(async {
         let s = self.schema(&ctx)?;
         // Conversion and retain can be replayed from the source until committed.
         // Once retain completed, no subsequent retry needs to download deleted bytes.
@@ -743,9 +744,7 @@ impl MemoryEngine {
                     .map(str::to_owned),
             )
         } else {
-            let (content, parser) = self
-                .file_conversion_content(bank, op, &task, &ctx, complete)
-                .await?;
+            let (content,parser)=hs_core::telemetry::OperationTrace::document(Some(&task.document_id),Box::pin(self.file_conversion_content(bank,op,&task,&ctx,complete))).await?;
             item.content = Content::Text(content);
             (
                 self.retain_batch(bank, vec![item], opts, &ctx).await?,
@@ -772,6 +771,7 @@ impl MemoryEngine {
         Ok(
             json!({"document_id":task.document_id,"original_filename":task.original_filename,"content_type":task.content_type,"parser":parser_used,"items_count":1,"unit_ids_count":result.unit_ids.iter().map(Vec::len).sum::<usize>()}),
         )
+        })).await
     }
 }
 

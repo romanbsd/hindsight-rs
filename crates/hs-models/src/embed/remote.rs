@@ -3,6 +3,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use hs_core::telemetry::ModelUsage;
 use hs_core::{
     Error, Result,
     config::{GEMINI_API_BASE_URL, HindsightConfig, OPENAI_API_BASE_URL},
@@ -15,7 +16,9 @@ use serde_json::{Value, json};
 
 use crate::http::{ModelHttp, RetryBudget, positive_size, required};
 
-use super::{Embedder, ProviderInfo, check_vectors, normalize_vector, single_vector};
+use super::{
+    Embedder, EmbeddingBatch, ProviderInfo, check_vectors, normalize_vector, single_vector,
+};
 
 enum Wire {
     Tei,
@@ -324,9 +327,9 @@ impl RemoteEmbedder {
         let probe = embedder
             .send(&inputs, InputRole::Document, budget.as_ref())
             .await?;
-        let observed = probe.first().map_or(0, Vec::len);
+        let observed = probe.vectors.first().map_or(0, Vec::len);
         let dimension = configured_dim.unwrap_or(observed);
-        check_vectors(&probe, inputs.len(), dimension)?;
+        check_vectors(&probe.vectors, inputs.len(), dimension)?;
         embedder.info.dimension = dimension;
         if embedder
             .query_model
@@ -338,18 +341,20 @@ impl RemoteEmbedder {
         Ok(embedder)
     }
 
+    #[allow(clippy::too_many_lines)] // Wire-specific response decoders and provider usage stay paired.
     async fn send(
         &self,
         inputs: &[&str],
         role: InputRole,
         budget: Option<&RetryBudget>,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingBatch> {
         let model = match role {
             InputRole::Document => &self.info.model,
             InputRole::Query => self.query_model.as_ref().unwrap_or(&self.info.model),
         };
         let dim = self.configured_dim;
-        Ok(match &self.wire {
+        let mut usage = ModelUsage::default();
+        let vectors = match &self.wire {
             Wire::Tei => {
                 self.endpoint
                     .post("/embed", &json!({"inputs": inputs}), budget)
@@ -366,6 +371,14 @@ impl RemoteEmbedder {
                     .endpoint
                     .post("/embeddings", &Value::Object(body), budget)
                     .await?;
+                usage = response
+                    .usage
+                    .as_ref()
+                    .map_or_else(ModelUsage::default, |usage| ModelUsage {
+                        input: usage.prompt_tokens.or(usage.total_tokens),
+                        total: usage.total_tokens,
+                        ..Default::default()
+                    });
                 response.in_order()?
             }
             Wire::Nvidia => {
@@ -374,6 +387,14 @@ impl RemoteEmbedder {
                     "encoding_format": "float", "truncate": "END"});
                 let response: IndexedResponse =
                     self.endpoint.post("/embeddings", &body, budget).await?;
+                usage = response
+                    .usage
+                    .as_ref()
+                    .map_or_else(ModelUsage::default, |usage| ModelUsage {
+                        input: usage.prompt_tokens.or(usage.total_tokens),
+                        total: usage.total_tokens,
+                        ..Default::default()
+                    });
                 response.in_order()?
             }
             Wire::Cohere => {
@@ -426,10 +447,11 @@ impl RemoteEmbedder {
                     .map(|embedding| embedding.embedding.decode())
                     .collect::<Result<_>>()?
             }
-        })
+        };
+        Ok(EmbeddingBatch { vectors, usage })
     }
 
-    async fn embed(&self, texts: &[String], role: InputRole) -> Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String], role: InputRole) -> Result<EmbeddingBatch> {
         let prefix = role.asymmetric(&self.passage_prefix, &self.query_prefix);
         let budget = self.retry_budget.map(RetryBudget::new);
         let budget = budget.as_ref();
@@ -453,11 +475,18 @@ impl RemoteEmbedder {
                     })
                     .collect::<Vec<_>>();
                 let vectors = self.send(&inputs, role, budget).await?;
-                check_vectors(&vectors, inputs.len(), self.dimension())?;
+                check_vectors(&vectors.vectors, inputs.len(), self.dimension())?;
                 Ok(vectors)
             })
             .buffered(self.max_in_flight)
-            .try_concat()
+            .try_fold(
+                EmbeddingBatch::unmetered(Vec::new()),
+                |mut all, batch| async move {
+                    all.vectors.extend(batch.vectors);
+                    all.usage.merge(batch.usage);
+                    Ok(all)
+                },
+            )
             .await
     }
 }
@@ -469,17 +498,42 @@ impl Embedder for RemoteEmbedder {
     }
 
     async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.embed(texts, InputRole::Document).await
+        self.embed(texts, InputRole::Document)
+            .await
+            .map(|batch| batch.vectors)
     }
 
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        single_vector(self.embed(&[text.to_owned()], InputRole::Query).await?)
+        single_vector(
+            self.embed(&[text.to_owned()], InputRole::Query)
+                .await?
+                .vectors,
+        )
     }
 
     async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(texts, InputRole::Query)
+            .await
+            .map(|batch| batch.vectors)
+    }
+
+    async fn embed_documents_metered(&self, texts: Vec<String>) -> Result<EmbeddingBatch> {
+        self.embed(&texts, InputRole::Document).await
+    }
+    async fn embed_query_metered(&self, text: &str) -> Result<EmbeddingBatch> {
+        self.embed(&[text.to_owned()], InputRole::Query).await
+    }
+    async fn embed_queries_metered(&self, texts: &[String]) -> Result<EmbeddingBatch> {
         self.embed(texts, InputRole::Query).await
     }
 
+    fn describe_query(&self) -> ProviderInfo {
+        let mut info = self.info.clone();
+        if let Some(model) = &self.query_model {
+            info.model.clone_from(model);
+        }
+        info
+    }
     fn describe(&self) -> ProviderInfo {
         self.info.clone()
     }
@@ -488,6 +542,8 @@ impl Embedder for RemoteEmbedder {
 #[derive(Deserialize)]
 struct IndexedResponse {
     data: Vec<IndexedEmbedding>,
+    #[serde(default)]
+    usage: Option<IndexedUsage>,
 }
 
 impl IndexedResponse {
@@ -508,6 +564,12 @@ impl IndexedResponse {
             .map(|item| item.embedding.decode())
             .collect()
     }
+}
+
+#[derive(Deserialize)]
+struct IndexedUsage {
+    prompt_tokens: Option<u64>,
+    total_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]

@@ -322,22 +322,74 @@ impl ServerHandler for Server {
         if !id.is_knowledge() && id != ToolId::ListBanks && target.is_knowledge() {
             return Ok(tool_error(id, "Expected a memory bank", structured).into());
         }
-        let result = Box::pin(self.dispatch(
-            id,
-            CallScope {
-                bank: target,
-                config,
-                ctx: scope.ctx,
-            },
-            arguments.body,
-            structured,
-        ))
-        .await;
+        let started = std::time::Instant::now();
+        let audit_bank = target.bank.clone();
+        let scope = CallScope {
+            bank: target,
+            config,
+            ctx: scope.ctx,
+        };
+        let audit = begin_tool_audit(&self.state, &scope, name, &arguments.body);
+        let result = Box::pin(self.dispatch(id, scope, arguments.body, structured)).await;
+        let status = if result.is_ok() { "ok" } else { "error" };
+        finish_tool_audit(audit, &result, status);
+        tracing::info!(tool=name,bank=%audit_bank,status,duration_ms=started.elapsed().as_millis(),"mcp tool");
         Ok(match result {
             Ok(value) => value.into_result(false),
             Err(error) => tool_error(id, &error_message(&error.0), structured),
         }
         .into())
+    }
+}
+
+fn begin_tool_audit(
+    state: &AppState,
+    scope: &CallScope,
+    name: &str,
+    arguments: &hs_core::types::JsonObject,
+) -> Option<hs_engine::audit::Event> {
+    if !crate::audit::mcp_audited(name) {
+        return None;
+    }
+    let schema = state.schema(&scope.ctx).ok()?;
+    let mut event = hs_engine::audit::Event::begin(
+        &state.store,
+        &schema,
+        &scope.config,
+        &scope.bank.bank,
+        name,
+        "mcp",
+        &scope.ctx,
+    )?;
+    if let Some((identity, _)) = &scope.bank.identity {
+        event.metadata("bank_internal_id", json!(identity));
+    }
+    event.request_object(arguments);
+    Some(event)
+}
+
+fn finish_tool_audit(
+    audit: Option<hs_engine::audit::Event>,
+    result: &ApiResult<ToolOutput>,
+    status: &str,
+) {
+    if let Some(mut event) = audit {
+        if event.recording()
+            && let Ok(output) = result
+        {
+            // Preserve the bounded textual MCP response summary, scrubbing structured payloads first.
+            let redacted = serde_json::from_str::<Value>(&output.text)
+                .ok()
+                .map(|value| hs_engine::audit::capture(&value).to_string());
+            let text = redacted
+                .as_deref()
+                .unwrap_or(&output.text)
+                .chars()
+                .take(4096)
+                .collect::<String>();
+            event.response(&json!({"result":text}));
+        }
+        event.finish(status);
     }
 }
 

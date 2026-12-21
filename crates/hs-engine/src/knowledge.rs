@@ -263,13 +263,21 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<RequestContext> {
         self.knowledge_enabled(ctx)?;
-        let ctx = self
+        let mut ctx = self
             .authorize_knowledge_bank(bank, operation, write, creates, ctx)
             .await?;
         if !creates {
             let existing = self.store.get_bank(&self.schema(&ctx)?, bank).await?;
             match existing {
-                Some(row) if row.kind == "knowledge" => {}
+                Some(row) if row.kind == "knowledge" => {
+                    if ctx
+                        .trace_bank_identity
+                        .as_ref()
+                        .is_none_or(|(resolved, _)| resolved != bank)
+                    {
+                        ctx.trace_bank_identity = Some((bank.to_owned(), row.internal_id));
+                    }
+                }
                 Some(_) => return Err(Error::BadRequest(format!("'{bank}' is a memory bank"))),
                 None => {
                     return Err(Error::NotFound(format!(
@@ -648,67 +656,91 @@ impl MemoryEngine {
         settings: &Settings,
         ctx: &RequestContext,
     ) -> Result<()> {
-        let mut failed = Vec::new();
-        let s = self.schema(ctx)?;
-        for source in sources {
-            ctx.check_cancelled()?;
-            let current = self
-                .store
-                .knowledge_document(&s, bank, &source.document_id)
-                .await?;
-            if !current.as_ref().is_some_and(|doc| {
-                doc.storage_key.as_deref() == Some(source.storage_key.as_str())
-                    && doc.content_hash == source.content_hash
-                    && doc.status != "ready"
-            }) {
-                continue;
+        let mut telemetry_context = self.context(ctx);
+        if telemetry_context.trace_bank_identity.is_none() {
+            let schema = self.schema(&telemetry_context)?;
+            if let Some(id) = self.store.get_bank_identity(&schema, bank).await? {
+                telemetry_context.trace_bank_identity = Some((bank.to_owned(), id));
             }
-            let result = self.prepare_and_publish(bank, source, settings, ctx).await;
-            if let Err(error) = result {
-                if matches!(error, Error::Cancelled) {
-                    return Err(error);
-                }
-                if ctx.worker_claim.is_some()
-                    && i64::from(ctx.retry_count) < self.config.worker_max_retries
-                    && !matches!(
-                        error,
-                        Error::BadRequest(_)
-                            | Error::Validation(_)
-                            | Error::NotFound(_)
-                            | Error::Forbidden(_)
-                            | Error::Unauthorized(_, _)
-                            | Error::Gone(_)
-                    )
-                {
-                    return Err(error);
-                }
+        }
+        self.operation_trace(bank, "knowledge_ingest", &telemetry_context)
+            .run(
+                &telemetry_context,
+                Box::pin(async {
+                    let mut failed = Vec::new();
+                    let s = self.schema(ctx)?;
+                    for source in sources {
+                        ctx.check_cancelled()?;
+                        let current = self
+                            .store
+                            .knowledge_document(&s, bank, &source.document_id)
+                            .await?;
+                        if !current.as_ref().is_some_and(|doc| {
+                            doc.storage_key.as_deref() == Some(source.storage_key.as_str())
+                                && doc.content_hash == source.content_hash
+                                && doc.status != "ready"
+                        }) {
+                            continue;
+                        }
+                        let result = hs_core::telemetry::OperationTrace::document(
+                            Some(&source.document_id),
+                            Box::pin(self.prepare_and_publish(bank, source, settings, ctx)),
+                        )
+                        .await;
+                        if let Err(error) = result {
+                            if matches!(error, Error::Cancelled) {
+                                return Err(error);
+                            }
+                            if ctx.worker_claim.is_some()
+                                && i64::from(ctx.retry_count) < self.config.worker_max_retries
+                                && !matches!(
+                                    error,
+                                    Error::BadRequest(_)
+                                        | Error::Validation(_)
+                                        | Error::NotFound(_)
+                                        | Error::Forbidden(_)
+                                        | Error::Unauthorized(_, _)
+                                        | Error::Gone(_)
+                                )
+                            {
+                                return Err(error);
+                            }
 
-                let message = error.to_string();
-                if self
-                    .store
-                    .fail_knowledge_source(&s, bank, source, &message, ctx.worker_claim.as_ref())
-                    .await?
-                {
-                    self.cleanup_knowledge_keys(
-                        bank,
-                        std::slice::from_ref(&source.storage_key),
-                        ctx,
-                    )
-                    .await;
-                    failed.push(format!("'{}': {message}", source.document_id));
-                }
-            }
-        }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::BadRequest(format!(
-                "{} of {} documents failed; {}",
-                failed.len(),
-                sources.len(),
-                failed.join("; ")
-            )))
-        }
+                            let message = error.to_string();
+                            if self
+                                .store
+                                .fail_knowledge_source(
+                                    &s,
+                                    bank,
+                                    source,
+                                    &message,
+                                    ctx.worker_claim.as_ref(),
+                                )
+                                .await?
+                            {
+                                self.cleanup_knowledge_keys(
+                                    bank,
+                                    std::slice::from_ref(&source.storage_key),
+                                    ctx,
+                                )
+                                .await;
+                                failed.push(format!("'{}': {message}", source.document_id));
+                            }
+                        }
+                    }
+                    if failed.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(Error::BadRequest(format!(
+                            "{} of {} documents failed; {}",
+                            failed.len(),
+                            sources.len(),
+                            failed.join("; ")
+                        )))
+                    }
+                }),
+            )
+            .await
     }
     async fn split_source(
         &self,
@@ -888,7 +920,9 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<()> {
         let is_pdf = source.content_type == "application/pdf";
+        let split_started = std::time::Instant::now();
         let mut split = self.split_source(bank, source, settings, ctx).await?;
+        hs_core::telemetry::OperationTrace::phase("split", split_started.elapsed().as_secs_f64());
         let title = passages::title(source, &split);
         let title = title.as_deref();
         let mut window_vectors = if source.media_type == "text" {
@@ -908,9 +942,14 @@ impl MemoryEngine {
                 .min(128);
             for chunk in split.chunks_mut(batch) {
                 ctx.check_cancelled()?;
+                let embed_started = std::time::Instant::now();
                 let vectors = self
                     .embed_knowledge_passages(chunk, title, &source.tags, ctx)
                     .await?;
+                hs_core::telemetry::OperationTrace::phase(
+                    "embed",
+                    embed_started.elapsed().as_secs_f64(),
+                );
                 for (p, embedding) in chunk.iter_mut().zip(vectors) {
                     let mut extra = Vec::new();
                     if let Some(vector) = window_vectors
@@ -1200,6 +1239,8 @@ impl MemoryEngine {
         let ctx = self
             .knowledge_access(bank, "search_knowledge_bank", false, false, ctx)
             .await?;
+        let telemetry_context = self.context(&ctx);
+        self.operation_trace(bank,"knowledge_search",&telemetry_context).run(&telemetry_context,Box::pin(async {
         if ![
             self.config.kb_keyword_weight,
             self.config.kb_pdf_text_weight,
@@ -1220,6 +1261,7 @@ impl MemoryEngine {
         let embed_started = std::time::Instant::now();
         let vector = self.embed_knowledge_query(&request, &ctx).await?;
         let embed_ms = embed_started.elapsed().as_secs_f64() * 1000.0;
+        hs_core::telemetry::OperationTrace::phase("embed",embed_ms/1000.);
         let terms = passages::keyword_terms(query);
         let limit = match request.budget {
             Budget::Low => 30,
@@ -1256,6 +1298,7 @@ impl MemoryEngine {
             )
             .await?;
         let store_ms = store_started.elapsed().as_secs_f64() * 1000.0;
+        hs_core::telemetry::OperationTrace::phase("store.search",store_ms/1000.);
         let rerank_started = std::time::Instant::now();
         if request
             .enable_reranking
@@ -1276,6 +1319,7 @@ impl MemoryEngine {
             tracing::warn!(%error,"Knowledge reranking failed; retaining retrieval order");
         }
         let rerank_ms = rerank_started.elapsed().as_secs_f64() * 1000.0;
+        hs_core::telemetry::OperationTrace::phase("rerank",rerank_ms/1000.);
         let context_started = std::time::Instant::now();
         let (docs, indices): (Vec<_>, Vec<_>) = candidates
             .iter()
@@ -1303,6 +1347,7 @@ impl MemoryEngine {
             output["trace"]["timings_ms"] = json!({"embed":embed_ms,"store.search":store_ms,"rerank":rerank_ms,"context":context_started.elapsed().as_secs_f64()*1000.0});
         }
         Ok(output)
+        })).await
     }
 }
 

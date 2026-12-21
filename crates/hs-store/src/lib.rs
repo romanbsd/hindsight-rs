@@ -1,5 +1,6 @@
 //! PostgreSQL storage for Hindsight.
 
+pub mod admin;
 mod banks;
 mod consolidation;
 mod curation;
@@ -14,11 +15,13 @@ pub mod knowledge;
 mod mental_models;
 mod migrations;
 mod observability;
+pub mod observability_reads;
 mod observations;
 mod operations;
 mod pages;
 mod pool;
 pub mod recall;
+pub mod reembed;
 mod reflect;
 mod retain;
 mod schema;
@@ -96,6 +99,20 @@ pub use vectors::bank_index_name;
 pub use webhooks::{WebhookDeliveryView, WebhookDestination, WebhookPatch};
 
 fn db(error: sqlx::Error) -> hs_core::Error {
+    // D-111: pgvector can reject an old model's dimensions before the
+    // re-embedding write guard runs. Both cases are retryable backpressure.
+    if let sqlx::Error::Database(ref source) = error {
+        let message = source.message();
+        if source.code().as_deref() == Some("HS503")
+            || (source.code().as_deref() == Some("22000")
+                && (message.contains("different vector dimensions")
+                    || (message.contains("expected ") && message.contains(" dimensions, not "))))
+        {
+            return hs_core::Error::Overloaded(
+                "Embedding model changed; restart with the configured model".into(),
+            );
+        }
+    }
     hs_core::Error::Db(Box::new(error))
 }
 

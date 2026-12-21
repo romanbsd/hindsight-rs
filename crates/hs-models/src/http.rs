@@ -49,6 +49,10 @@ pub(crate) struct ModelHttp {
 }
 
 impl ModelHttp {
+    pub(crate) const fn provider(&self) -> &'static str {
+        self.provider
+    }
+
     pub(crate) fn new(
         provider: &'static str,
         base: &str,

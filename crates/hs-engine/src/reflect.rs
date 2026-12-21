@@ -190,6 +190,10 @@ impl MemoryEngine {
         ctx: &RequestContext,
         inputs: ReflectInputs<'_>,
     ) -> Result<ReflectResponse> {
+        let telemetry_context = self.context(ctx);
+        self.operation_trace(bank, "reflect", &telemetry_context)
+            .with_budget(request.budget,None)
+            .run(&telemetry_context, Box::pin(async {
         let mut ctx = self.context(ctx);
         self.resolve_access(bank, "reflect", &mut ctx).await?;
         if let Some(validator) = self.validator()
@@ -260,6 +264,7 @@ impl MemoryEngine {
             .await;
         }
         result
+            })).await
     }
 
     #[allow(clippy::too_many_lines)] // Shared resolved inputs and the single Reflect execution flow.
@@ -1831,7 +1836,7 @@ async fn complete_turn(
 ) -> (CompletionRecord, Result<CompletionResponse>) {
     let started = Instant::now();
     let started_at_ms = now_ms();
-    let reply = model.call(request).await;
+    let reply = hs_models::llm::model_call(model, &scope, request).await;
     let duration_ms = elapsed_ms(started);
     let reply = reply
         .map_err(|err| {

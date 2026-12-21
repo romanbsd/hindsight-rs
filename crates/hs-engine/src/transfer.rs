@@ -122,6 +122,90 @@ fn bank_selection(scope: TransferScope) -> ExportSelection {
         knowledge_base: false,
     }
 }
+async fn build_archive(
+    store: &hs_store::PgStore,
+    schema: &hs_store::Schema<'_>,
+    cloud: Option<&dyn object_store::ObjectStore>,
+    cpu_slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    bank: &str,
+    selection: ExportSelection,
+    ctx: &RequestContext,
+) -> Result<archive::Archive> {
+    ctx.check_cancelled()?;
+    let mut rows = store.export_transfer(schema, bank, &selection).await?;
+    let mut blobs = std::collections::BTreeMap::new();
+    if let Some(attachments) = rows.sections.get_mut("attachments") {
+        let requests = attachments
+            .iter()
+            .map(|attachment| {
+                let key = attachment["storage_key"]
+                    .as_str()
+                    .ok_or_else(|| Error::BadRequest("Attachment has no storage key".into()))?;
+                let size = attachment["byte_size"]
+                    .as_u64()
+                    .and_then(|size| usize::try_from(size).ok())
+                    .ok_or_else(|| Error::BadRequest("Invalid attachment byte size".into()))?;
+                Ok((key, size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes = crate::files::load_transfer_files(
+            store,
+            schema,
+            cloud,
+            bank,
+            &requests,
+            MAX_TRANSFER_BYTES,
+            ctx,
+        )
+        .await?;
+        for (index, (attachment, bytes)) in attachments.iter_mut().zip(bytes).enumerate() {
+            let name = format!("blobs/{index:06}.bin");
+            let object = attachment
+                .as_object_mut()
+                .ok_or_else(|| Error::BadRequest("Invalid attachment row".into()))?;
+            object.remove("storage_key");
+            object.insert("entry".into(), json!(name));
+            blobs.insert(name, bytes);
+        }
+    }
+    let bank = bank.to_owned();
+    crate::engine::bounded_cpu(cpu_slots, move || {
+        archive::validate_rows(&rows, &blobs)?;
+        let manifest = archive::manifest(&bank, &selection, &rows);
+        Ok(archive::Archive {
+            manifest,
+            rows,
+            blobs,
+        })
+    })
+    .await?
+}
+
+/// Export a whole bank locally without opening an embedding or language model.
+/// # Errors
+/// Propagates database, missing blob and archive encoding failures.
+pub async fn admin_export_bank(
+    store: &hs_store::PgStore,
+    config: &hs_core::config::HindsightConfig,
+    schema: &hs_store::Schema<'_>,
+    bank: &str,
+    scope: TransferScope,
+) -> Result<Vec<u8>> {
+    let ctx = RequestContext::internal(schema.as_str());
+    let cloud = crate::files::cloud_storage(config)?;
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let archive = build_archive(
+        store,
+        schema,
+        cloud.as_deref(),
+        &slots,
+        bank,
+        bank_selection(scope),
+        &ctx,
+    )
+    .await?;
+    crate::engine::bounded_cpu(&slots, move || archive::encode(&archive, &ctx.cancel)).await?
+}
 impl MemoryEngine {
     /// Embed a bounded batch of owned document inputs and validate every vector.
     pub(crate) async fn checked_document_embeddings(
@@ -456,50 +540,43 @@ impl MemoryEngine {
         selection: ExportSelection,
         ctx: &RequestContext,
     ) -> Result<archive::Archive> {
-        ctx.check_cancelled()?;
-        let mut rows = self
-            .store
-            .export_transfer(&self.schema(ctx)?, bank, &selection)
-            .await?;
-        let mut blobs = std::collections::BTreeMap::new();
-        if let Some(attachments) = rows.sections.get_mut("attachments") {
-            let requests = attachments
-                .iter()
-                .map(|attachment| {
-                    let key = attachment["storage_key"]
-                        .as_str()
-                        .ok_or_else(|| Error::BadRequest("Attachment has no storage key".into()))?;
-                    let size = attachment["byte_size"]
-                        .as_u64()
-                        .and_then(|size| usize::try_from(size).ok())
-                        .ok_or_else(|| Error::BadRequest("Invalid attachment byte size".into()))?;
-                    Ok((key, size))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let bytes = self
-                .load_transfer_files(bank, &requests, MAX_TRANSFER_BYTES, ctx)
-                .await?;
-            for (index, (attachment, bytes)) in attachments.iter_mut().zip(bytes).enumerate() {
-                let name = format!("blobs/{index:06}.bin");
-                let object = attachment
-                    .as_object_mut()
-                    .ok_or_else(|| Error::BadRequest("Invalid attachment row".into()))?;
-                object.remove("storage_key");
-                object.insert("entry".into(), json!(name));
-                blobs.insert(name, bytes);
-            }
-        }
-        let bank = bank.to_owned();
-        crate::engine::bounded_cpu(&self.cpu_slots, move || {
-            archive::validate_rows(&rows, &blobs)?;
-            let manifest = archive::manifest(&bank, &selection, &rows);
-            Ok(archive::Archive {
-                manifest,
-                rows,
-                blobs,
-            })
-        })
-        .await?
+        build_archive(
+            &self.store,
+            &self.schema(ctx)?,
+            self.cloud_files().await?.map(AsRef::as_ref),
+            &self.cpu_slots,
+            bank,
+            selection,
+            ctx,
+        )
+        .await
+    }
+
+    /// Import a whole-bank archive directly from an administrative command.
+    /// # Errors
+    /// Propagates invalid archive, provider and database failures.
+    pub async fn admin_import_bank(
+        &self,
+        bytes: Vec<u8>,
+        target: Option<String>,
+        scope: TransferScope,
+        ctx: &RequestContext,
+    ) -> Result<JsonObject> {
+        let cancel = ctx.cancel.clone();
+        let archive =
+            crate::engine::bounded_cpu(&self.cpu_slots, move || archive::decode(&bytes, &cancel))
+                .await??;
+        let bank = target
+            .clone()
+            .unwrap_or_else(|| archive.manifest.source_bank_id.clone());
+        self.replay_archive(
+            &bank,
+            archive,
+            ImportMode::Restore { target, scope },
+            None,
+            ctx,
+        )
+        .await
     }
     async fn run_transfer_export(
         &self,

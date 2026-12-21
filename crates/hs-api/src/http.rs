@@ -117,6 +117,8 @@ impl AppState {
             .ok()
             .filter(|limit| *limit > 0)
             .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
+        store.start_runtime_monitor(&config)?;
+        let metrics = HttpMetrics::shared(store.telemetry().recorder());
         Ok(Self {
             store,
             engine,
@@ -124,7 +126,7 @@ impl AppState {
             resolver,
             started: Instant::now(),
             admission,
-            metrics: HttpMetrics::new(),
+            metrics,
             local_executor: LocalExecutor::new()?,
             worker_status: None,
             timeout,
@@ -146,7 +148,8 @@ impl AppState {
         self.stop_mcp();
         let result = self.local_executor.stop().await;
         self.engine.drain_extensions().await;
-        result
+        let telemetry = self.store.shutdown_observability().await;
+        result.and(telemetry)
     }
 
     /// Close MCP streams before the HTTP server begins draining.
@@ -258,6 +261,7 @@ fn routes() -> Routes {
     crate::memory::register(&mut routes);
     crate::models::register(&mut routes);
     crate::operations::register(&mut routes);
+    crate::observability::register(&mut routes);
     crate::preview::register(&mut routes);
     routes
 }
@@ -337,7 +341,10 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
                     .get("x-request-id")
                     .and_then(|header| header.to_str().ok())
                     .unwrap_or_default();
-                tracing::info_span!("http.request",method=%request.method(),route,request_id)
+                let span = tracing::info_span!("hindsight.http.request",method=%request.method(),route,request_id);
+                let ctx = RequestContext { traceparent: request.headers().get("traceparent").and_then(|header|header.to_str().ok()).and_then(hs_core::telemetry::parse_traceparent), ..Default::default() };
+                hs_core::telemetry::trace_span(&span,&ctx);
+                span
             }),
         )
         .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid)))
@@ -430,6 +437,14 @@ pub(crate) fn context_with_key(
         schema: Some(config.database_schema.clone()),
         user_initiated: true,
         api_key: api_key.map(Into::into),
+        request_id: headers
+            .get("x-request-id")
+            .and_then(|header| header.to_str().ok())
+            .map(Arc::from),
+        traceparent: headers
+            .get("traceparent")
+            .and_then(|header| header.to_str().ok())
+            .and_then(hs_core::telemetry::parse_traceparent),
         cancel,
         ..RequestContext::default()
     };
@@ -493,6 +508,10 @@ async fn request_context(
     let guard = ctx.cancel.clone().drop_guard();
     let (mut parts, body) = request.into_parts();
     let operation = crate::extract::operation(&parts);
+    let audit = crate::audit::Capture::new(&state.config, operation);
+    if let Some(capture) = &audit {
+        parts.extensions.insert(capture.clone());
+    }
     let ignored = operation
         .filter(|op| parts.uri.query().is_some() || op.body_fields.is_some())
         .map(|_| Ignored::default());
@@ -501,7 +520,14 @@ async fn request_context(
         .extensions
         .get::<MatchedPath>()
         .map_or("unmatched", MatchedPath::as_str);
-    let mut metric = state.metrics.request(parts.method.as_str(), endpoint);
+    let mut metric = state.metrics.request_scoped(
+        parts.method.as_str(),
+        endpoint,
+        state
+            .config
+            .metrics_include_tenant
+            .then(|| ctx.schema.as_deref().unwrap_or("public")),
+    );
     let mut request = Request::from_parts(parts, body);
     if let Some(ignored) = &ignored {
         request.extensions_mut().insert(ignored.clone());
@@ -534,7 +560,11 @@ async fn request_context(
         }
     }
     drop(guard);
-    response
+    if let Some(capture) = audit {
+        capture.finish(response)
+    } else {
+        response
+    }
 }
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     if state
@@ -550,7 +580,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     }
     match tokio::time::timeout(Duration::from_secs(2),state.store.ping_acquire_time()).await {
         Ok(Ok(acquire_time)) => (StatusCode::OK,Json(json!({
-            "status":"healthy","database":"connected","db_acquire_ms":acquire_time.as_secs_f64()*1000.0,
+            "status":"healthy","database":"connected","db_acquire_ms":(acquire_time.as_secs_f64()*10_000.0).round()/10.0,"db_pool_waiting":state.store.telemetry().pool_waiting(),
             "db_pool_max":state.config.db_pool_max_size,"db_pool_idle":state.store.pool().num_idle(),
             "db_pool_in_use":u64::from(state.store.pool().size()).saturating_sub(state.store.pool().num_idle() as u64)
         }))).into_response(),
@@ -562,19 +592,19 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 }
 async fn live(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(
-        json!({"status":"alive","version":env!("CARGO_PKG_VERSION"),"uptime_seconds":state.started.elapsed().as_secs_f64()}),
+        json!({"status":"alive","version":"1.3.2","uptime_seconds":state.started.elapsed().as_secs_f64()}),
     )
 }
 async fn version(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({"api_version":env!("CARGO_PKG_VERSION"),"features":{
-        "audit_log":false,"bank_config_api":state.config.enable_bank_config_api,"bank_llm_health":state.config.enable_bank_llm_health,
-        "document_export_api":false,"document_import_api":false,"file_upload_api":false,
-        "knowledge_banks":state.config.enable_kb,"sessions":state.config.enable_sessions,"llm_trace":false,"mcp":false,"observations":state.config.enable_observations,
+    Json(json!({"api_version":"1.3.2","features":{
+        "audit_log":state.config.audit_log_enabled,"bank_config_api":state.config.enable_bank_config_api,"bank_llm_health":state.config.enable_bank_llm_health,
+        "document_export_api":state.config.enable_document_export_api,"document_import_api":state.config.enable_document_import_api,"file_upload_api":state.config.enable_file_upload_api,
+        "knowledge_banks":state.config.enable_kb,"sessions":state.config.enable_sessions,"llm_trace":state.config.llm_trace_enabled,"mcp":state.config.mcp_enabled,"observations":state.config.enable_observations,
         "store_document_text":state.config.store_document_text,"worker":state.config.worker_enabled
     }}))
 }
 async fn metrics(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
-    let body = tokio::task::spawn_blocking(move || state.metrics.render())
+    let body = tokio::task::spawn_blocking(move || state.store.render_metrics())
         .await
         .map_err(|err| Error::Other(err.into()))?;
     Ok((

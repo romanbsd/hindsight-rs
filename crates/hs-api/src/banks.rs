@@ -684,6 +684,6 @@ async fn llm_health(State(state): State<Arc<AppState>>, path: BankPath) -> ApiRe
     if !state.config.enable_bank_llm_health {
         return Err(Error::NotFound("Bank LLM health check is disabled. Set HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH=true to enable.".into()).into());
     }
-    let operations = state.engine.check_bank_llm(&path.ctx).await?;
+    let operations = state.engine.check_bank_llm(&path.bank, &path.ctx).await?;
     Ok(Json(json!({"bank_id":path.bank,"operations":operations})))
 }

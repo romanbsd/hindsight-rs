@@ -26,33 +26,45 @@ impl MemoryEngine {
     /// Probe each distinct configured model once and return status only.
     /// # Errors
     /// Returns cancellation if the caller disconnects during a provider request.
-    pub async fn check_bank_llm(&self, ctx: &RequestContext) -> Result<Vec<LlmOperationHealth>> {
-        use LlmOperation::{Consolidation, Reflect, Retain};
-        let mut outcomes: Vec<(LlmOperation, LlmOperationHealth)> = Vec::with_capacity(3);
-        for (operation, model) in [
-            (Retain, &self.models.retain),
-            (Consolidation, &self.models.consolidation),
-            (Reflect, &self.models.reflect),
-        ] {
-            let slot = self.config.llm_slot(operation);
-            let reused = outcomes.iter().find(|(previous, _)| {
-                let previous = self.config.llm_slot(*previous);
-                slot.provider == previous.provider
-                    && slot.model == previous.model
-                    && slot.base_url == previous.base_url
-                    && slot.api_key == previous.api_key
-            });
-            let outcome = if let Some((_, outcome)) = reused {
-                LlmOperationHealth {
-                    operation: operation.name(),
-                    ..outcome.clone()
+    pub async fn check_bank_llm(
+        &self,
+        bank: &str,
+        ctx: &RequestContext,
+    ) -> Result<Vec<LlmOperationHealth>> {
+        self.model_scope(
+            bank,
+            "llm_health",
+            ctx,
+            Box::pin(async {
+                use LlmOperation::{Consolidation, Reflect, Retain};
+                let mut outcomes: Vec<(LlmOperation, LlmOperationHealth)> = Vec::with_capacity(3);
+                for (operation, model) in [
+                    (Retain, &self.models.retain),
+                    (Consolidation, &self.models.consolidation),
+                    (Reflect, &self.models.reflect),
+                ] {
+                    let slot = self.config.llm_slot(operation);
+                    let reused = outcomes.iter().find(|(previous, _)| {
+                        let previous = self.config.llm_slot(*previous);
+                        slot.provider == previous.provider
+                            && slot.model == previous.model
+                            && slot.base_url == previous.base_url
+                            && slot.api_key == previous.api_key
+                    });
+                    let outcome = if let Some((_, outcome)) = reused {
+                        LlmOperationHealth {
+                            operation: operation.name(),
+                            ..outcome.clone()
+                        }
+                    } else {
+                        probe(operation, model, &self.llm_slots, ctx).await?
+                    };
+                    outcomes.push((operation, outcome));
                 }
-            } else {
-                probe(operation, model, &self.llm_slots, ctx).await?
-            };
-            outcomes.push((operation, outcome));
-        }
-        Ok(outcomes.into_iter().map(|(_, result)| result).collect())
+                Ok(outcomes.into_iter().map(|(_, result)| result).collect())
+            }),
+        )
+        .await
     }
 }
 async fn probe(
@@ -82,7 +94,7 @@ async fn probe(
         ()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),
         result=tokio::time::timeout(Duration::from_secs(10),async {
             let _permit=capacity.acquire().await.map_err(|_|Error::Cancelled)?;
-            Ok::<_,Error>(model.call(request).await)
+            Ok::<_,Error>(hs_models::llm::model_call(model, "verification", request).await)
         })=>result,
     };
     let status = match outcome {

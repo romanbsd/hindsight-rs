@@ -838,7 +838,7 @@ pub(crate) fn chunk_attachment_matches(s: &Schema<'_>) -> String {
 }
 
 // D-105: a legacy full-hash fact reference is as durable and downloadable as a short ID.
-fn attachment_reference(s: &Schema<'_>, a: &str) -> String {
+pub(crate) fn attachment_reference(s: &Schema<'_>, a: &str) -> String {
     let docs = s.qualify("documents");
     let chunks = s.qualify("chunks");
     let memories = s.qualify("memory_units");

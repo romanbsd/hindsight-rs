@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use hs_core::telemetry::{ModelCall, ModelUsage};
 use hs_core::{Error, Result, config::HindsightConfig, tokens::Encoding, types::JsonObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -133,6 +134,44 @@ impl Reranker for FailoverReranker {
     fn is_passthrough(&self) -> bool {
         self.0.iter().all(|member| member.is_passthrough())
     }
+}
+
+pub(crate) async fn trace_rerank(
+    provider: &str,
+    model: &str,
+    query: &str,
+    docs: &[String],
+    future: impl std::future::Future<Output = Result<RerankResult>>,
+) -> Result<RerankResult> {
+    use tracing::Instrument as _;
+    let mut trace = ModelCall::start("rerank", provider, model, Some(docs.len()));
+    trace.capture_input(|limit| {
+        let mut remaining = limit.saturating_add(1);
+        let mut prefix = |text: &str| {
+            let end = text
+                .char_indices()
+                .nth(remaining)
+                .map_or(text.len(), |(end, _)| end);
+            remaining = remaining.saturating_sub(text[..end].chars().count());
+            text[..end].to_owned()
+        };
+        let query = prefix(query);
+        let docs = docs.iter().map(|doc| prefix(doc)).collect::<Vec<_>>();
+        json!({"queries":[query],"documents":docs})
+    });
+    let span = tracing::info_span!(
+        "hindsight.rerank",
+        "gen_ai.operation.name" = "rerank",
+        "gen_ai.provider.name" = provider,
+        "gen_ai.request.model" = model
+    );
+    let result = future.instrument(span).await;
+    trace.finish(result.is_ok(), ModelUsage::default(), |_| {
+        result
+            .as_ref()
+            .map_or(Value::Null, |result| json!({"scores":result.scores}))
+    });
+    result
 }
 
 struct RemoteReranker {
@@ -346,65 +385,73 @@ impl Reranker for RemoteReranker {
         if docs.is_empty() {
             return Ok(scored(self.provider, Vec::new()));
         }
-        let docs: Vec<_> = docs
-            .iter()
-            .map(|doc| {
-                self.max_tokens
-                    .map_or(doc.as_str(), |limit| self.encoding.truncate(doc, limit))
-            })
-            .collect();
-        let scores = match &self.wire {
-            &RemoteWire::Tei {
-                batch_size: size,
-                max_in_flight,
-            } => {
-                let docs = &docs;
-                stream::iter((0..docs.len()).step_by(size))
-                    .map(|start| async move {
-                        let end = start.saturating_add(size).min(docs.len());
-                        let texts = &docs[start..end];
-                        let data: Vec<Hit> = self
-                            .endpoint
-                            .post(
-                                "/rerank",
-                                &json!({"query": query, "texts": texts, "return_text": false}),
-                                None,
-                            )
-                            .await?;
-                        align_hits(data, texts.len(), true)
-                    })
-                    .buffered(max_in_flight)
-                    .try_concat()
-                    .await?
-            }
-            RemoteWire::Compatible {
-                path,
-                model,
-                top_n,
-                extra,
-            } => {
-                let mut body = extra.clone();
-                body.insert("model".into(), json!(model));
-                body.insert("query".into(), json!(query));
-                body.insert("documents".into(), json!(docs));
-                body.insert("return_documents".into(), json!(false));
-                if *top_n {
-                    body.insert("top_n".into(), json!(docs.len()));
-                }
-                let response: Hits = self.endpoint.post(path, &Value::Object(body), None).await?;
-                align_hits(response.results, docs.len(), false)?
-            }
+        let model = match &self.wire {
+            RemoteWire::Tei { .. } => "tei",
+            RemoteWire::Compatible { model, .. } => model.as_str(),
         };
-        let normalize = needs_sigmoid(scores.iter().flatten());
-        let scores = scores
-            .into_iter()
-            .map(|score| match score {
-                Some(score) if normalize => sigmoid(score),
-                Some(score) => score,
-                None => 0.0,
-            })
-            .collect();
-        Ok(normalized_result(self.provider, scores))
+        trace_rerank(self.provider, model, query, docs, async {
+            let docs: Vec<_> = docs
+                .iter()
+                .map(|doc| {
+                    self.max_tokens
+                        .map_or(doc.as_str(), |limit| self.encoding.truncate(doc, limit))
+                })
+                .collect();
+            let scores = match &self.wire {
+                &RemoteWire::Tei {
+                    batch_size: size,
+                    max_in_flight,
+                } => {
+                    let docs = &docs;
+                    stream::iter((0..docs.len()).step_by(size))
+                        .map(|start| async move {
+                            let end = start.saturating_add(size).min(docs.len());
+                            let texts = &docs[start..end];
+                            let data: Vec<Hit> = self
+                                .endpoint
+                                .post(
+                                    "/rerank",
+                                    &json!({"query": query, "texts": texts, "return_text": false}),
+                                    None,
+                                )
+                                .await?;
+                            align_hits(data, texts.len(), true)
+                        })
+                        .buffered(max_in_flight)
+                        .try_concat()
+                        .await?
+                }
+                RemoteWire::Compatible {
+                    path,
+                    model,
+                    top_n,
+                    extra,
+                } => {
+                    let mut body = extra.clone();
+                    body.insert("model".into(), json!(model));
+                    body.insert("query".into(), json!(query));
+                    body.insert("documents".into(), json!(docs));
+                    body.insert("return_documents".into(), json!(false));
+                    if *top_n {
+                        body.insert("top_n".into(), json!(docs.len()));
+                    }
+                    let response: Hits =
+                        self.endpoint.post(path, &Value::Object(body), None).await?;
+                    align_hits(response.results, docs.len(), false)?
+                }
+            };
+            let normalize = needs_sigmoid(scores.iter().flatten());
+            let scores = scores
+                .into_iter()
+                .map(|score| match score {
+                    Some(score) if normalize => sigmoid(score),
+                    Some(score) => score,
+                    None => 0.0,
+                })
+                .collect();
+            Ok(normalized_result(self.provider, scores))
+        })
+        .await
     }
 }
 

@@ -16,6 +16,10 @@ vertexai = ["hs-engine/vertexai", "hs-models/vertexai"]
 
 [dependencies]
 anyhow.workspace = true
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
+jiff.workspace = true
+tempfile = "3"
+
 hs-engine = { version = "0.1.0", path = "../hs-engine", default-features = false }
 hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
@@ -27,3 +31,7 @@ tokio.workspace = true
 hs-api = { version = "0.1.0", path = "../hs-api" }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }

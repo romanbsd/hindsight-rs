@@ -391,6 +391,29 @@ impl DecisionModel {
                 "Decision endpoint is cooling down after a failure".into(),
             ));
         }
+        let mut trace = hs_core::telemetry::ModelCall::start(
+            "decision_questions",
+            self.http.provider(),
+            &self.model,
+            Some(questions.len()),
+        );
+        trace.capture_input(|limit| {
+            let mut remaining = limit.saturating_add(1);
+            let mut prefix = |text: &str| {
+                let end = text
+                    .char_indices()
+                    .nth(remaining)
+                    .map_or(text.len(), |(end, _)| end);
+                remaining = remaining.saturating_sub(text[..end].chars().count());
+                text[..end].to_owned()
+            };
+            let state = prefix(state);
+            let questions = questions
+                .iter()
+                .map(|question| json!({"id":question.id,"question":prefix(question.body.get())}))
+                .collect::<Vec<_>>();
+            json!({"state":state,"questions":questions})
+        });
         let mut headers = HeaderMap::new();
         let assets = if assets.is_empty() {
             None
@@ -418,6 +441,15 @@ impl DecisionModel {
             .http
             .send::<DecisionResponse>(request, self.check_plugin.then_some(check_plugin), None)
             .await;
+        let usage = result.as_ref().map_or_else(
+            |_| hs_core::telemetry::ModelUsage::default(),
+            |reply| hs_core::telemetry::ModelUsage {
+                input: Some(reply.usage.input_tokens),
+                output: Some(reply.usage.output_tokens),
+                ..Default::default()
+            },
+        );
+        trace.finish(result.is_ok(),usage,|_|result.as_ref().map_or(serde_json::Value::Null,|reply|json!({"answers":reply.answers.iter().map(|(id,answer)|json!({"id":id,"choice":answer.choice,"score":answer.score,"probabilities":answer.probabilities,"noul":answer.noul})).collect::<Vec<_>>() })));
         let mut response = match result {
             Ok(reply) => reply,
             Err(error) => {

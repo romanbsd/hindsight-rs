@@ -210,7 +210,12 @@ impl MemoryEngine {
                 .ok_or_else(|| Error::NotFound("Memory unit not found".into()))?;
             prior.authorize(&ctx)?;
             let write = self
-                .plan_curation(bank, &prior, patch, &ctx, &config)
+                .model_scope(
+                    bank,
+                    "update_memory",
+                    &ctx,
+                    Box::pin(self.plan_curation(bank, &prior, patch, &ctx, &config)),
+                )
                 .await?;
             let retracts = write.retracts();
             let result = self

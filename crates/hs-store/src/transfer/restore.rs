@@ -309,7 +309,7 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
         fresh: bool,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         let (row, created) = self
             .ensure_bank_in(tx, s, bank, &BankDefaults::default())
             .await?;
@@ -321,7 +321,7 @@ impl PgStore {
                 "Target bank '{bank}' already exists"
             )));
         }
-        Ok(())
+        Ok(row.internal_id)
     }
 
     /// Verify the operation's bank is still present while committing a transfer submission.

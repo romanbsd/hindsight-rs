@@ -18,6 +18,7 @@ vertexai = ["hs-models/vertexai"]
 hs-core.workspace = true
 hs-models = { version = "0.1.0", path = "../hs-models", default-features = false }
 hs-store.workspace = true
+sqlx.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
@@ -46,7 +47,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 sha1 = "0.10"
 croner.workspace = true
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
@@ -59,5 +60,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 moka = { workspace = true, features = ["sync"] }
-sqlx.workspace = true
 wiremock.workspace = true

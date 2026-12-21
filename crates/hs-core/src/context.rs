@@ -72,6 +72,11 @@ pub struct RequestContext {
     pub sub_operation: bool,
     pub retry_count: u32,
     pub operation_id: Option<OperationId>,
+    /// Validated W3C caller trace parent, persisted for user-initiated async work.
+    pub traceparent: Option<String>,
+    pub request_id: Option<Arc<str>>,
+    /// Canonical bank and incarnation observed by the trusted transport.
+    pub trace_bank_identity: Option<(String, uuid::Uuid)>,
     pub worker_claim: Option<WorkerClaim>,
     /// Trusted AND-ed scope from the compiled validator, never from a request body.
     pub tag_scope: Arc<[crate::types::TagGroup]>,
@@ -140,6 +145,13 @@ pub struct QueuedAuthorization<'a> {
     read: Cow<'a, [crate::types::TagGroup]>,
     #[serde(rename = "_write_tag_scope")]
     write: Option<Cow<'a, [String]>>,
+    #[serde(rename = "_traceparent", skip_serializing_if = "Option::is_none")]
+    traceparent: Option<Cow<'a, str>>,
+    #[serde(
+        rename = "_trace_bank_identity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    bank_identity: Option<(Cow<'a, str>, uuid::Uuid)>,
 }
 
 impl<'a> From<&'a RequestContext> for QueuedAuthorization<'a> {
@@ -152,6 +164,11 @@ impl<'a> From<&'a RequestContext> for QueuedAuthorization<'a> {
                 .write_tag_scope
                 .as_ref()
                 .map(|scope| Cow::Borrowed(scope.patterns())),
+            traceparent: ctx.traceparent.as_deref().map(Cow::Borrowed),
+            bank_identity: ctx
+                .trace_bank_identity
+                .as_ref()
+                .map(|(bank, id)| (Cow::Borrowed(bank.as_str()), *id)),
         }
     }
 }
@@ -198,6 +215,13 @@ impl QueuedAuthorization<'_> {
         ctx.write_tag_scope = authorization
             .write
             .map(|patterns| patterns.into_owned().into());
+        ctx.traceparent = authorization
+            .traceparent
+            .as_deref()
+            .and_then(crate::telemetry::parse_traceparent);
+        ctx.trace_bank_identity = authorization
+            .bank_identity
+            .map(|(bank, id)| (bank.into_owned(), id));
         ctx.resolved_access = None;
         Ok(())
     }

@@ -401,6 +401,7 @@ pub(crate) async fn reranker(config: &HindsightConfig) -> Result<Arc<dyn Reranke
 
 struct LocalReranker {
     provider: &'static str,
+    model_name: String,
     model: Arc<Mutex<TextRerank>>,
     batch_size: usize,
     timeout: Duration,
@@ -467,10 +468,12 @@ impl LocalReranker {
             settings = settings.with_auto_device(AutoDevicePolicy::PreferCPU);
         }
         let graph = UserDefinedRerankingModel::new(graph, tokenizer);
+        let model_name = model.to_owned();
         let model = TextRerank::try_new_from_user_defined(graph, settings)
             .context("initializing ONNX reranker")?;
         Ok(Self {
             provider,
+            model_name,
             model: Arc::new(Mutex::new(model)),
             batch_size,
             timeout,
@@ -484,31 +487,36 @@ impl Reranker for LocalReranker {
         if docs.is_empty() {
             return Ok(scored(self.provider, Vec::new()));
         }
-        let inference = async {
-            let mut model = self.model.clone().lock_owned().await;
-            let query = query.to_owned();
-            let docs = docs.to_vec();
-            let count = docs.len();
-            let batch_size = self.batch_size;
-            tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
-                let hits = model
-                    .rerank(query, docs, false, Some(batch_size))
-                    .context("scoring rerank candidates")?;
-                let mut scores = vec![0.0; count];
-                for hit in hits {
-                    let score = scores.get_mut(hit.index).ok_or_else(|| {
-                        Error::Upstream("ONNX reranker returned an invalid document index".into())
-                    })?;
-                    *score = hit.score;
-                }
-                Ok(scores)
-            })
-            .await
-            .context("running ONNX reranker")?
-        };
-        let scores = tokio::time::timeout(self.timeout, inference)
-            .await
-            .map_err(|_| Error::Upstream("Local reranker timed out".into()))??;
-        Ok(scored(self.provider, scores))
+        crate::rerank::trace_rerank(self.provider, &self.model_name, query, docs, async {
+            let inference = async {
+                let mut model = self.model.clone().lock_owned().await;
+                let query = query.to_owned();
+                let docs = docs.to_vec();
+                let count = docs.len();
+                let batch_size = self.batch_size;
+                tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
+                    let hits = model
+                        .rerank(query, docs, false, Some(batch_size))
+                        .context("scoring rerank candidates")?;
+                    let mut scores = vec![0.0; count];
+                    for hit in hits {
+                        let score = scores.get_mut(hit.index).ok_or_else(|| {
+                            Error::Upstream(
+                                "ONNX reranker returned an invalid document index".into(),
+                            )
+                        })?;
+                        *score = hit.score;
+                    }
+                    Ok(scores)
+                })
+                .await
+                .context("running ONNX reranker")?
+            };
+            let scores = tokio::time::timeout(self.timeout, inference)
+                .await
+                .map_err(|_| Error::Upstream("Local reranker timed out".into()))??;
+            Ok(scored(self.provider, scores))
+        })
+        .await
     }
 }

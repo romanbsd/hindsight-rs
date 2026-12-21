@@ -318,15 +318,15 @@ async fn extraction_retries_shape_errors_and_writes_graph() {
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn queued_streaming_retain_resumes_after_a_committed_part() {
-    streaming_resume(false, RecoveryChange::None).await;
-    streaming_resume(true, RecoveryChange::None).await;
+    Box::pin(streaming_resume(false, RecoveryChange::None)).await;
+    Box::pin(streaming_resume(true, RecoveryChange::None)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn streaming_recovery_rejects_a_stale_document_version() {
-    streaming_resume(true, RecoveryChange::Version).await;
-    streaming_resume(true, RecoveryChange::Payload).await;
+    Box::pin(streaming_resume(true, RecoveryChange::Version)).await;
+    Box::pin(streaming_resume(true, RecoveryChange::Payload)).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -6,6 +6,7 @@ pub mod defense;
 pub mod error;
 pub mod prompt;
 pub mod scopes;
+pub mod telemetry;
 pub mod time;
 pub mod tokens;
 pub mod types;

@@ -295,6 +295,11 @@ impl Server {
             )
             .await?;
         }
+        scope.ctx.trace_bank_identity = scope
+            .bank
+            .identity
+            .as_ref()
+            .map(|(id, _)| (scope.bank.bank.clone(), *id));
         // child token belongs to this operation, including a cancelled waiter.
         let _cancel = scope.ctx.cancel.clone().drop_guard();
         let limit = self.state.body_limit();

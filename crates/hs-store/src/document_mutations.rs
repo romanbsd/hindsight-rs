@@ -723,6 +723,9 @@ impl PgStore {
                 "Invalid document-delete batch size".into(),
             ));
         }
+        if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument {
+            self.flush_observability().await?;
+        }
         self.with_bank_commit(s, bank, async |tx| {
             require_delete_operation(tx, s, bank, operation, ctx).await?;
             let (ids, initialized) =
@@ -770,6 +773,11 @@ impl PgStore {
                 .await?,
             )
             .map_err(anyhow::Error::from)?;
+            if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
+                && batch.documents > 0
+            {
+                Self::delete_document_traces_in(tx, s, bank, &ids, &batch.affected_ids).await?;
+            }
             let mut progress =
                 checkpoint_delete_batch(tx, s, bank, operation, &ids, &batch).await?;
             progress.retired_files = retired_files;

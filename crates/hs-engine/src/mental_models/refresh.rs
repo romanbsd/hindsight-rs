@@ -364,16 +364,18 @@ impl MemoryEngine {
         let model = self.refreshable(&schema, bank, id, scope).await?;
         self.validate_model_refresh(bank, Some(id), &ctx).await?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        Ok(self
-            .execute_refresh(
-                &schema,
-                &model,
-                &Options::resolve_authorized(&model, mode, true, &ctx)?,
-                &config,
-                &ctx,
+        let traced = ctx
+            .derive(|ctx| ctx.trace_bank_identity = Some((bank.to_owned(), model.bank_identity)));
+        let options = Options::resolve_authorized(&model, mode, true, &ctx)?;
+        let result = self
+            .model_scope(
+                bank,
+                "dry_run_refresh_mental_model",
+                &traced,
+                Box::pin(self.execute_refresh(&schema, &model, &options, &config, &ctx)),
             )
-            .await?
-            .report)
+            .await?;
+        Ok(result.report)
     }
 
     /// Refresh synchronously with the same executor used by queued work.
@@ -547,6 +549,11 @@ impl MemoryEngine {
         operation: Option<&AsyncOperation>,
         ctx: &RequestContext,
     ) -> Result<CommittedRefresh> {
+        let trace_bank = baseline.bank_id.clone();
+        let telemetry_context = self.context(ctx);
+        self.operation_trace(&trace_bank, "refresh_mental_model", &telemetry_context)
+            .with_identity(baseline.bank_identity)
+            .run(&telemetry_context, Box::pin(async {
         ctx.check_cancelled()?;
         let started = utc_now();
         let run = self
@@ -715,8 +722,7 @@ impl MemoryEngine {
         ctx.check_cancelled()?;
         let receipt = completion(&run.report);
         let outcome = serde_json::to_value(&receipt).map_err(anyhow::Error::from)?;
-        let audit = config
-            .audit_log_enabled
+        let audit = (config.audit_log_enabled && crate::audit::allowed(config,"mental_model_refresh"))
             .then(|| audit_record(&baseline, &outcome, ctx, started));
         let model = self
             .store
@@ -761,6 +767,7 @@ impl MemoryEngine {
             })),
             None => CommittedRefresh::Queued(receipt),
         })
+            })).await
     }
 
     #[allow(clippy::too_many_arguments)] // Failure persistence uses the same captured incarnation and audit context as success.
@@ -784,9 +791,9 @@ impl MemoryEngine {
             ..Default::default()
         };
         let outcome = json!({"mental_model_id":baseline.id,"outcome":outcome,"failure_reason":reason,"error_message":detail});
-        let audit = config
-            .audit_log_enabled
-            .then(|| audit_record(baseline, &outcome, ctx, started));
+        let audit = (config.audit_log_enabled
+            && crate::audit::allowed(config, "mental_model_refresh"))
+        .then(|| audit_record(baseline, &outcome, ctx, started));
         self.store
             .commit_mental_model_refresh(
                 s,
@@ -1243,7 +1250,7 @@ impl MemoryEngine {
         let timeout = Duration::from_secs(
             u64::try_from(config.reflect_wall_timeout).map_err(anyhow::Error::from)?,
         );
-        let result = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled), result=tokio::time::timeout(timeout,async{let _permit=self.llm_slots.acquire().await.map_err(|_|Error::Cancelled)?;model.call(request).await.map_err(|error|Error::Other(anyhow::Error::new(error)))})=>result.map_err(|_|Error::Overloaded("Mental model completion timed out".into()))??};
+        let result = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled), result=tokio::time::timeout(timeout,async{let _permit=self.llm_slots.acquire().await.map_err(|_|Error::Cancelled)?;hs_models::llm::model_call(model, scope, request).await.map_err(|error|Error::Other(anyhow::Error::new(error)))})=>result.map_err(|_|Error::Overloaded("Mental model completion timed out".into()))??};
         report.trace.llm_calls.push(ReflectLlmCall {
             scope: scope.into(),
             duration_ms: elapsed_ms(started),

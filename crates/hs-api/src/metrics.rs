@@ -5,41 +5,63 @@ use std::{
 };
 
 use metrics::{Counter, Gauge, Histogram, Key, Level, Metadata, Recorder};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
+#[cfg(test)]
+use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::PrometheusRecorder;
 
 const META: Metadata<'static> = Metadata::new("hs_api", Level::INFO, Some(module_path!()));
 
 type Routes = HashMap<String, HashMap<String, Arc<RouteMetrics>>>;
 
 pub(crate) struct HttpMetrics {
-    recorder: PrometheusRecorder,
+    recorder: Arc<PrometheusRecorder>,
     routes: RwLock<Routes>,
 }
 
 struct RouteMetrics {
     labels: Vec<(&'static str, String)>,
     gauge: Gauge,
+    canonical_gauge: Gauge,
     responses: RwLock<HashMap<u16, (Counter, Histogram)>>,
 }
 
 impl HttpMetrics {
+    #[cfg(test)]
     pub fn new() -> Self {
-        Self {
-            recorder: PrometheusBuilder::new()
+        Self::shared(Arc::new(
+            PrometheusBuilder::new()
                 .set_buckets(&[
                     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
                 ])
                 .expect("constant histogram buckets are valid")
                 .build_recorder(),
+        ))
+    }
+
+    pub fn shared(recorder: Arc<PrometheusRecorder>) -> Self {
+        Self {
+            recorder,
             routes: RwLock::new(HashMap::new()),
         }
     }
 
-    fn register_route(&self, method: &str, endpoint: &str) -> Arc<RouteMetrics> {
-        let labels = vec![
+    fn register_route(
+        &self,
+        method: &str,
+        endpoint: &str,
+        tenant: Option<&str>,
+    ) -> Arc<RouteMetrics> {
+        let mut labels = vec![
             ("method", method.to_owned()),
             ("endpoint", endpoint.to_owned()),
         ];
+        if let Some(tenant) = tenant {
+            labels.push(("tenant", tenant.to_owned()));
+        }
+        let canonical_gauge = self.recorder.register_gauge(
+            &Key::from_parts("hindsight_http_requests_in_progress_requests", &labels),
+            &META,
+        );
         let gauge = self.recorder.register_gauge(
             &Key::from_parts("hindsight_http_requests_in_progress", &labels),
             &META,
@@ -47,17 +69,27 @@ impl HttpMetrics {
         Arc::new(RouteMetrics {
             labels,
             gauge,
+            canonical_gauge,
             responses: RwLock::new(HashMap::new()),
         })
     }
 
     pub fn request(&self, method: &str, endpoint: &str) -> RequestMetric<'_> {
+        self.request_scoped(method, endpoint, None)
+    }
+    pub fn request_scoped(
+        &self,
+        method: &str,
+        endpoint: &str,
+        tenant: Option<&str>,
+    ) -> RequestMetric<'_> {
         // HTTP extensions may contain arbitrary method names. Only standard
         // methods use the cache, whose remaining keys are fixed route templates.
-        let route = if matches!(
-            method,
-            "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE" | "OPTIONS"
-        ) {
+        let route = if tenant.is_none()
+            && matches!(
+                method,
+                "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE" | "OPTIONS"
+            ) {
             let existing = self
                 .routes
                 .read()
@@ -72,13 +104,14 @@ impl HttpMetrics {
                     .entry(method.to_owned())
                     .or_default()
                     .entry(endpoint.to_owned())
-                    .or_insert_with(|| self.register_route(method, endpoint))
+                    .or_insert_with(|| self.register_route(method, endpoint, None))
                     .clone()
             })
         } else {
-            self.register_route(method, endpoint)
+            self.register_route(method, endpoint, tenant)
         };
         route.gauge.increment(1.0);
+        route.canonical_gauge.increment(1.0);
         RequestMetric {
             metrics: self,
             started: Instant::now(),
@@ -87,6 +120,7 @@ impl HttpMetrics {
         }
     }
 
+    #[cfg(test)]
     pub fn render(&self) -> String {
         self.recorder.handle().render()
     }
@@ -102,6 +136,7 @@ pub(crate) struct RequestMetric<'a> {
 impl Drop for RequestMetric<'_> {
     fn drop(&mut self) {
         self.route.gauge.decrement(1.0);
+        self.route.canonical_gauge.decrement(1.0);
         let existing = self
             .route
             .responses
@@ -194,6 +229,11 @@ mod tests {
         };
         assert_eq!(counts(metrics.render()), counts(baseline.render()));
         assert!(metrics.render().contains("status_code=\"499\""));
+        assert!(
+            metrics
+                .render()
+                .contains("hindsight_http_requests_in_progress_requests{")
+        );
     }
 
     #[test]
@@ -237,7 +277,7 @@ mod pass2_benchmarks {
     }
 
     struct MutexMetrics {
-        recorder: PrometheusRecorder,
+        recorder: Arc<PrometheusRecorder>,
         routes: Mutex<HashMap<String, HashMap<String, Arc<MutexRoute>>>>,
     }
 

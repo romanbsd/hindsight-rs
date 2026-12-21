@@ -130,6 +130,13 @@ impl MemoryEngine {
         {
             tracing::warn!(%error, "Memory defense webhooks could not be queued");
         }
+        if config.audit_log_enabled && crate::audit::allowed(config, "memory_defense") {
+            let now = jiff::Timestamp::now();
+            for (_, event) in &decisions.events {
+                let record=hs_store::AuditRecord {id:uuid::Uuid::new_v4(), action:"memory_defense".into(), transport:"system".into(), bank_id:Some(request.bank.into()),started_at:now,ended_at:Some(now),request:None,response:None,metadata:json!({"action":event.decision.action,"detector":event.decision.detector,"document_id":event.document_id,"matched_types":event.decision.matched_types,"message":event.decision.message}).as_object().cloned().unwrap_or_default()};
+                let _ = self.store.enqueue_audit(request.schema, &record);
+            }
+        }
         result?;
         decisions.finish(&mut groups)?;
         Ok(groups)

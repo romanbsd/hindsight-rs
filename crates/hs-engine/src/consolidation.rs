@@ -310,6 +310,13 @@ impl MemoryEngine {
         operation: OperationId,
         ctx: &RequestContext,
     ) -> Result<ConsolidationOutcome> {
+        let ctx = &ctx.derive(|ctx| {
+            ctx.traceparent = None;
+            ctx.operation_id = Some(operation);
+        });
+        let telemetry_context = self.context(ctx);
+        self.operation_trace(bank, "consolidation", &telemetry_context)
+            .run(&telemetry_context, Box::pin(async {
         let config = self.resolver.resolve(bank, ctx).await?;
         if !config.enable_observations
             || !config.enable_auto_consolidation && !task.caller_requested
@@ -368,6 +375,7 @@ impl MemoryEngine {
             .await;
         }
         result
+            })).await
     }
 }
 
@@ -438,9 +446,18 @@ impl Run<'_> {
             &json!({"bank_id":self.bank,"memories":considered}),
         )
         .await?;
-        let mut delta = self
-            .dispatch(groups, &settings, parallelism, batch_size)
-            .await?;
+        let source_ids: Vec<_> = groups
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|row| row.id))
+            .collect();
+        let mut delta = hs_core::telemetry::OperationTrace::source_memories(
+            &source_ids,
+            Box::pin(hs_core::telemetry::OperationTrace::identified(
+                self.identity,
+                Box::pin(self.dispatch(groups, &settings, parallelism, batch_size)),
+            )),
+        )
+        .await?;
         self.context.check_cancelled()?;
         delta.tags.extend(task.pending_refresh_tags);
         task.pending_refresh_tags = delta.tags.iter().cloned().collect();

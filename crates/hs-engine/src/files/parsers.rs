@@ -135,8 +135,7 @@ impl MemoryEngine {
                     UserContent::image_raw(data.to_vec(), Some(media), None),
                 ],
             });
-            let result = model
-                .call(request)
+            let result = hs_models::llm::model_call(model, "file_ocr", request)
                 .await
                 .map_err(|_| Error::Upstream("Image OCR completion failed".into()))?;
             return Ok(result.text());

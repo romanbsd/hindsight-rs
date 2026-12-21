@@ -465,26 +465,40 @@ impl MemoryEngine {
         crate::ext::check_write_tags(&ctx, &request.tags)?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let model = self
-            .build_mental_model(bank, request, scope, &config, false)
+        let (trace, deferred) = self.creation_trace(bank, "create_mental_model", &ctx).await;
+        let model = trace
+            .scope(Box::pin(
+                self.build_mental_model(bank, request, scope, &config, false),
+            ))
             .await?;
-        self.store
+        let (created, identity) = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                self.store
+                let identity = self
+                    .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?;
+                    .await?
+                    .0
+                    .internal_id;
                 let model = PgStore::insert_mental_model_in(tx, &schema, &model).await?;
                 let operation_id = PgStore::enqueue_authorized_mental_model_refresh_in(
                     tx, &schema, bank, &model.id, None, &ctx,
                 )
                 .await?;
-                Ok(CreatedMentalModel {
-                    model,
-                    operation_id,
-                })
+                Ok((
+                    CreatedMentalModel {
+                        model,
+                        operation_id,
+                    },
+                    identity,
+                ))
             })
-            .await
+            .await?;
+        if let Some(deferred) = deferred {
+            deferred.publish(identity);
+        }
+        Ok(created)
     }
 
     /// Get a visible mental model.
@@ -611,7 +625,17 @@ impl MemoryEngine {
             if let Some(tags) = &patch.tags {
                 crate::ext::check_write_tags(&ctx, tags)?;
             }
-            let model = self.plan_model_patch(&current, patch, scope, clear).await?;
+            let traced = ctx.derive(|ctx| {
+                ctx.trace_bank_identity = Some((bank.to_owned(), current.bank_identity));
+            });
+            let model = self
+                .model_scope(
+                    bank,
+                    "update_mental_model",
+                    &traced,
+                    Box::pin(self.plan_model_patch(&current, patch, scope, clear)),
+                )
+                .await?;
             let result = self
                 .store
                 .with_bank_commit(&schema, bank, async |tx| {
@@ -743,7 +767,18 @@ impl MemoryEngine {
             resolved = self.resolver.resolve(bank, &ctx).await?;
             &resolved
         };
-        let embedding = self.embedder.embed_query(query).await?;
+        let embedding = self
+            .model_scope(
+                bank,
+                if pages_only {
+                    "search_pages"
+                } else {
+                    "search_mental_models"
+                },
+                &ctx,
+                self.embedder.embed_query(query),
+            )
+            .await?;
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(50);
         let search = ReflectPageQuery {
             query,
@@ -1069,8 +1104,15 @@ impl MemoryEngine {
         crate::ext::check_write_tags(&ctx, &request.model.tags)?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let model = self
-            .build_mental_model(bank, request.model, scope, &config, true)
+        let (trace, deferred) = self.creation_trace(bank, "create_page", &ctx).await;
+        let model = trace
+            .scope(Box::pin(self.build_mental_model(
+                bank,
+                request.model,
+                scope,
+                &config,
+                true,
+            )))
             .await?;
         let node = new_node(
             bank,
@@ -1079,12 +1121,16 @@ impl MemoryEngine {
             request.managed,
             Some(model.id.clone()),
         );
-        self.store
+        let (created, identity) = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                self.store
+                let identity = self
+                    .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?;
+                    .await?
+                    .0
+                    .internal_id;
                 if let Some(parent) = node.parent_id.as_deref() {
                     let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[parent]).await?;
                     PageTreeIndex::new(&tree, scope).validate_parent(Some(parent))?;
@@ -1095,13 +1141,20 @@ impl MemoryEngine {
                     tx, &schema, bank, &model.id, None, &ctx,
                 )
                 .await?;
-                Ok(CreatedPage {
-                    node,
-                    model,
-                    operation_id,
-                })
+                Ok((
+                    CreatedPage {
+                        node,
+                        model,
+                        operation_id,
+                    },
+                    identity,
+                ))
             })
-            .await
+            .await?;
+        if let Some(deferred) = deferred {
+            deferred.publish(identity);
+        }
+        Ok(created)
     }
 
     /// Read a visible page and its backing document in one scoped statement.
@@ -1223,8 +1276,16 @@ impl MemoryEngine {
                 else {
                     return Ok(None);
                 };
+                let traced = ctx.derive(|ctx| {
+                    ctx.trace_bank_identity = Some((bank.to_owned(), current.bank_identity));
+                });
                 let revised = self
-                    .plan_model_patch(&current, &patch.model, scope, false)
+                    .model_scope(
+                        bank,
+                        "update_page",
+                        &traced,
+                        Box::pin(self.plan_model_patch(&current, &patch.model, scope, false)),
+                    )
                     .await?;
                 Some((current, revised))
             } else {

@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use hs_core::{Error, Result, config::HindsightConfig};
 use sqlx::{
@@ -15,6 +18,12 @@ pub type PgTx = Transaction<'static, Postgres>;
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
+    pub(crate) telemetry: Arc<hs_core::telemetry::Telemetry>,
+    pub(crate) observability: Arc<crate::observability::ObservabilityWriter>,
+    runtime_monitor: Arc<Mutex<Option<hs_core::telemetry::RuntimeMonitor>>>,
+    backlog_monitor: Arc<Mutex<Option<crate::observability::BacklogMonitor>>>,
+    pub(crate) llm_trace_delete_with_document: TraceDeletion,
+    pub(crate) embedding_model_id: Option<String>,
     pub(crate) native_file_storage: bool,
     pub(crate) vector_index_min_rows: i64,
     pub(crate) text_search_language: String,
@@ -29,6 +38,11 @@ pub struct PgStore {
     pub(crate) global_webhook_events: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceDeletion {
+    WithDocument,
+    Retention,
+}
 #[derive(Clone, Copy)]
 struct SessionSettings {
     statement_timeout_ms: i64,
@@ -37,18 +51,19 @@ struct SessionSettings {
 }
 
 impl SessionSettings {
-    async fn apply(self, conn: &mut PgConnection) -> sqlx::Result<()> {
+    async fn apply(self, conn: &mut PgConnection, model: Option<&str>) -> sqlx::Result<()> {
         sqlx::query(
             "SELECT set_config('statement_timeout', $1, false),
                     set_config('jit', 'off', false),
                     set_config('pg_trgm.similarity_threshold', $2, false),
                     CASE WHEN $3::text IS NOT NULL THEN
                          set_config('max_parallel_workers_per_gather', $3, false)
-                    END",
+                    END, CASE WHEN $4::text IS NOT NULL THEN set_config('hindsight.embedding_model',$4,false) END",
         )
         .bind(self.statement_timeout_ms.to_string())
         .bind(self.trigram_threshold.to_string())
         .bind(self.parallel_workers.map(|workers| workers.to_string()))
+        .bind(model)
         .execute(conn)
         .await?;
         Ok(())
@@ -62,6 +77,16 @@ impl PgStore {
     ///
     /// Returns config errors for invalid pool settings and typed database errors on connection failure.
     pub async fn connect(config: &HindsightConfig) -> Result<Self> {
+        Self::connect_with_embedding_model(config, None).await
+    }
+    /// Tag connections with the passage embedding model for re-embedding rollout fences.
+    /// # Errors
+    /// Returns the same configuration and database failures as connect.
+    #[allow(clippy::too_many_lines)] // Connection setup and validated pool settings share one startup boundary.
+    pub async fn connect_with_embedding_model(
+        config: &HindsightConfig,
+        model: Option<&str>,
+    ) -> Result<Self> {
         config
             .text_search_extension
             .parse::<crate::TextSearchBackend>()?
@@ -120,15 +145,21 @@ impl PgStore {
             trigram_threshold: config.entity_trgm_similarity_threshold,
         };
         let reapply = config.db_session_setup_on_acquire;
+        let connect_model = model.map(std::sync::Arc::<str>::from);
+        let acquire_model = connect_model.clone();
         let pool = PgPoolOptions::new()
             .min_connections(min)
             .max_connections(max)
             .acquire_timeout(Duration::from_secs(acquire))
-            .after_connect(move |conn, _| Box::pin(settings.apply(conn)))
+            .after_connect(move |conn, _| {
+                let model = connect_model.clone();
+                Box::pin(async move { settings.apply(conn, model.as_deref()).await })
+            })
             .before_acquire(move |conn, _| {
+                let model = acquire_model.clone();
                 Box::pin(async move {
                     if reapply {
-                        settings.apply(conn).await?;
+                        settings.apply(conn, model.as_deref()).await?;
                     }
                     Ok(true)
                 })
@@ -139,8 +170,21 @@ impl PgStore {
         let mut conn = pool.acquire().await.map_err(db)?;
         require_postgres_18(&mut conn).await?;
         drop(conn);
+        let telemetry = Arc::new(hs_core::telemetry::Telemetry::new(config)?);
+        let observability =
+            crate::observability::ObservabilityWriter::start(pool.clone(), telemetry.clone());
         Ok(Self {
             pool,
+            telemetry,
+            observability,
+            runtime_monitor: Arc::new(Mutex::new(None)),
+            backlog_monitor: Arc::new(Mutex::new(None)),
+            llm_trace_delete_with_document: if config.llm_trace_delete_with_document {
+                TraceDeletion::WithDocument
+            } else {
+                TraceDeletion::Retention
+            },
+            embedding_model_id: model.map(str::to_owned),
             native_file_storage: config.file_storage_type == "native",
             vector_index_min_rows: config.vector_index_min_rows,
             text_search_language: config.text_search_extension_native_language.clone(),
@@ -170,7 +214,107 @@ impl PgStore {
         &self.pool
     }
 
+    /// The shared metrics registry for HTTP, model calls and the worker.
+    #[must_use]
+    pub fn telemetry(&self) -> &Arc<hs_core::telemetry::Telemetry> {
+        &self.telemetry
+    }
+    /// Enqueue audit rows without stalling the request on storage I/O.
+    #[must_use]
+    pub fn enqueue_audit(&self, s: &Schema<'_>, row: &crate::observability::AuditRecord) -> bool {
+        self.observability.audit(s.as_str(), row)
+    }
+    /// Non-blocking destination for model call traces.
+    #[must_use]
+    pub fn trace_sink(&self) -> Arc<dyn hs_core::telemetry::TraceSink> {
+        self.observability.clone()
+    }
+    /// Flush rows already accepted into the observability writer.
+    /// # Errors
+    /// Returns a failure if the writer has stopped unexpectedly.
+    pub async fn flush_observability(&self) -> Result<()> {
+        self.observability.flush().await
+    }
+    /// Start runtime monitors once per store runtime.
+    /// # Errors
+    /// Propagates invalid settings and watchdog thread startup failures.
+    pub fn start_runtime_monitor(&self, config: &HindsightConfig) -> Result<()> {
+        let mut monitor = self
+            .runtime_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if monitor.is_none() {
+            *monitor = Some(hs_core::telemetry::RuntimeMonitor::start(
+                self.telemetry.clone(),
+                config,
+            )?);
+        }
+        if config.metrics_backlog_enabled {
+            let mut monitor = self
+                .backlog_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if monitor.is_none() {
+                *monitor = Some(crate::observability::BacklogMonitor::start(
+                    self.pool.clone(),
+                    self.telemetry.clone(),
+                    config.metrics_include_bank_id,
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Drain accepted telemetry before closing the pool.
+    /// # Errors
+    /// Propagates writer task failure.
+    pub async fn shutdown_observability(&self) -> Result<()> {
+        let monitor = self
+            .runtime_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(monitor) = monitor {
+            monitor.shutdown().await;
+        }
+        let backlog = self
+            .backlog_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(backlog) = backlog {
+            backlog.shutdown().await;
+        }
+        self.observability.shutdown().await
+    }
+    /// Refresh pool and runtime gauges prior to rendering the shared registry.
+    #[allow(clippy::cast_precision_loss)] // Connection and task counters are observational.
+    #[must_use]
+    pub fn render_metrics(&self) -> String {
+        self.telemetry
+            .gauge("hindsight_db_pool_size", &[], f64::from(self.pool.size()));
+        self.telemetry
+            .gauge("hindsight_db_pool_idle", &[], self.pool.num_idle() as f64);
+        self.telemetry.gauge(
+            "hindsight_db_pool_min",
+            &[],
+            f64::from(self.pool.options().get_min_connections()),
+        );
+        self.telemetry.gauge(
+            "hindsight_db_pool_max",
+            &[],
+            f64::from(self.pool.options().get_max_connections()),
+        );
+        self.telemetry.gauge(
+            "hindsight_db_pool_waiting",
+            &[],
+            self.telemetry.pool_waiting() as f64,
+        );
+        self.telemetry.refresh_runtime_gauges();
+        self.telemetry.render()
+    }
+
     pub(crate) async fn acquire(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        let _metric = self.telemetry.pool_wait();
         let start = std::time::Instant::now();
         for attempt in 0.. {
             match self.pool.acquire().await {

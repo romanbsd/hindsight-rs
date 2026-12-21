@@ -4207,3 +4207,86 @@ async fn scoped_session_retention_plans_only_saved_turns_and_expired_moments() {
     clean(&store, &a).await;
     clean(&store, &b).await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn shared_observability_writer_recovers_and_fences_deleted_banks() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    let old_identity = bank(&store, &schema, "trace").await.internal_id;
+    let trace = Uuid::new_v4().to_string();
+    let row = |started_at| LlmRequest {
+        id: Uuid::new_v4(),
+        bank_id: Some("trace".into()),
+        operation: Some("retain".into()),
+        scope: Some("embedding_document".into()),
+        trace_id: Some(trace.clone()),
+        span_id: None,
+        parent_span_id: None,
+        provider: Some("mock".into()),
+        model: Some("mock".into()),
+        status: "success".into(),
+        started_at,
+        ended_at: None,
+        duration_ms: Some(1),
+        input_tokens: Some(1),
+        output_tokens: None,
+        cached_tokens: None,
+        total_tokens: Some(1),
+        thoughts_tokens: None,
+        input: Some(json!({"texts":["sample"]})),
+        output: None,
+        error: None,
+        llm_info: JsonObject::new(),
+        metadata: serde_json::from_value(json!({"document_id":"doc"})).unwrap(),
+    };
+    let sink = store.trace_sink();
+    // Failure in an obsolete tenant must not stop subsequent valid rows.
+    sink.enqueue("hs_missing_telemetry_fixture", row(utc_now()));
+    let previous = row(utc_now());
+    sink.enqueue(&name, previous.clone());
+    let memory = Uuid::new_v4();
+    sink.attach_memory_ids(&name, &trace, "doc", &[memory]);
+    store.flush_observability().await.unwrap();
+    let persisted: serde_json::Value = sqlx::query_scalar(&format!(
+        "SELECT metadata FROM {} WHERE id=$1",
+        schema.qualify("llm_requests")
+    ))
+    .bind(previous.id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(persisted["memory_ids"], json!([memory]));
+    // Delete the bank with a late trace still waiting on an independent provider.
+    let late = row(utc_now());
+    store.delete_bank(&schema, "trace").await.unwrap();
+    let new_identity = bank(&store, &schema, "trace").await.internal_id;
+    assert_ne!(old_identity, new_identity);
+    sink.enqueue(&name, late);
+    let mut stale = row(utc_now());
+    stale
+        .metadata
+        .insert("bank_internal_id".into(), json!(old_identity));
+    sink.enqueue(&name, stale);
+    let mut fresh = row(utc_now());
+    fresh
+        .metadata
+        .insert("bank_internal_id".into(), json!(new_identity));
+    sink.enqueue(&name, fresh.clone());
+    store.shutdown_observability().await.unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {}",
+        schema.qualify("llm_requests")
+    ))
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(ids, vec![fresh.id]);
+    assert!(
+        store
+            .telemetry()
+            .render()
+            .contains("hindsight_llm_trace_dropped_total")
+    );
+    clean(&store, &schema).await;
+}

@@ -89,6 +89,9 @@ impl PgStore {
             .await
             .map_err(db)?;
             if current == expected {
+                if let Some(model) = self.embedding_model_id.as_deref() {
+                    crate::reembed::require_model_in(&mut tx, schema, table, model).await?;
+                }
                 continue;
             }
             // Hold the same lock ALTER TABLE needs before checking that there are no rows.

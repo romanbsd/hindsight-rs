@@ -464,7 +464,7 @@ impl Extractor<'_> {
                 () = self.ctx.cancel.cancelled() => return Err(Error::Cancelled),
                 result = async {
                     let _permit = self.permits.acquire().await.map_err(|_| Error::Cancelled)?;
-                    model.call(request).await.map_err(|err| Error::Other(anyhow::Error::new(err).context("Retain completion failed")))
+                    hs_models::llm::model_call(model, "retain_extract_facts", request).await.map_err(|err| Error::Other(anyhow::Error::new(err).context("Retain completion failed")))
                 } => result?,
             };
             drop(wire_charge);

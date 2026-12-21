@@ -1,5 +1,6 @@
 //! Hindsight memory engine.
 
+pub mod admin;
 pub mod consolidation;
 pub mod documents;
 mod engine;
@@ -7,9 +8,12 @@ pub mod ext;
 pub mod files;
 pub mod knowledge;
 mod llm_health;
+pub mod reembed;
 pub mod sessions;
+mod telemetry;
 pub mod transfer;
 pub use llm_health::LlmOperationHealth;
+pub mod audit;
 pub mod mental_models;
 pub mod prompts;
 pub mod recall;

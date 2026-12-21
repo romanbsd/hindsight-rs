@@ -28,33 +28,11 @@ pub struct AuditRecord {
     pub metadata: JsonObject,
 }
 
-/// One LLM call as selected by the caller's tracing policy.
-#[derive(Clone, Serialize)]
-pub struct LlmRequest {
-    pub id: Uuid,
-    pub bank_id: Option<String>,
-    pub operation: Option<String>,
-    pub scope: Option<String>,
-    pub trace_id: Option<String>,
-    pub span_id: Option<String>,
-    pub parent_span_id: Option<String>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub status: String,
-    pub started_at: Timestamp,
-    pub ended_at: Option<Timestamp>,
-    pub duration_ms: Option<i32>,
-    pub input_tokens: Option<i32>,
-    pub output_tokens: Option<i32>,
-    pub cached_tokens: Option<i32>,
-    pub total_tokens: Option<i32>,
-    pub thoughts_tokens: Option<i32>,
-    pub input: Option<Value>,
-    pub output: Option<Value>,
-    pub error: Option<String>,
-    pub llm_info: JsonObject,
-    pub metadata: JsonObject,
-}
+pub use hs_core::telemetry::TraceRecord as LlmRequest;
+mod backlog;
+pub(crate) use backlog::BacklogMonitor;
+mod writer;
+pub(crate) use writer::ObservabilityWriter;
 
 /// A supported append-only table with timestamp-based retention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,6 +94,19 @@ impl LlmRequestWriter {
 }
 
 impl PgStore {
+    pub(crate) async fn delete_document_traces_in(
+        tx: &mut crate::PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        documents: &[String],
+        memories: &[uuid::Uuid],
+    ) -> Result<()> {
+        let memories: Vec<_> = memories.iter().map(uuid::Uuid::to_string).collect();
+        let table = s.qualify("llm_requests");
+        sqlx::query(&format!("WITH target AS (SELECT id FROM {table} WHERE bank_id=$1 AND (metadata->>'document_id'=ANY($2) OR metadata->'memory_ids' ?| $3 OR metadata->'source_memory_ids' ?| $3) ORDER BY id FOR UPDATE) DELETE FROM {table} t USING target WHERE t.id=target.id"))
+            .bind(bank).bind(documents).bind(memories).execute(&mut **tx).await.map_err(db)?;
+        Ok(())
+    }
     /// Write a completed audit entry.
     ///
     /// # Errors

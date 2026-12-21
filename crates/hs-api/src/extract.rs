@@ -49,7 +49,11 @@ impl ResolvedBank {
             .as_ref()
             .is_some_and(|(_, kind)| kind == "knowledge")
     }
-    pub fn into_path(self, ctx: RequestContext, params: PathParams) -> BankPath {
+    pub fn into_path(self, mut ctx: RequestContext, params: PathParams) -> BankPath {
+        ctx.trace_bank_identity = self
+            .identity
+            .as_ref()
+            .map(|(id, _)| (self.bank.clone(), *id));
         BankPath {
             bank: self.bank,
             ctx,
@@ -131,6 +135,9 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
             .cloned()
             .unwrap_or_default();
         let resolved = ResolvedBank::resolve(state, &bank, &ctx).await?;
+        if let Some(capture) = parts.extensions.get::<crate::audit::Capture>() {
+            capture.begin(state, &resolved, &ctx).await;
+        }
         if state.engine.validator().is_some() {
             let policy = operation(parts).map_or_else(
                 || {
@@ -212,6 +219,7 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for ApiJson<T> {
         let op = operation(&parts);
 
         let ignored = parts.extensions.get::<Ignored>().cloned();
+        let audit = parts.extensions.get::<crate::audit::Capture>().cloned();
         let bytes = Bytes::from_request(Request::from_parts(parts, body), state)
             .await
             .map_err(|error| Error::Rejected {
@@ -227,6 +235,9 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for ApiJson<T> {
             serde_json::from_slice(&bytes)
                 .map_err(|error| validation(json!(["body"]), error.to_string(), "json_invalid"))?
         };
+        if let Some(capture) = audit {
+            capture.request(&value);
+        }
         Self::from_value(value, op, ignored)
     }
 }

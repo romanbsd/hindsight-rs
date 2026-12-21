@@ -5,6 +5,8 @@ use hs_core::{
     config::{DEFAULT_EMBEDDING_DIMENSION, HindsightConfig},
 };
 use hs_store::{PgStore, Schema};
+mod otel;
+pub use otel::shutdown as shutdown_tracing;
 
 /// Initialize PostgreSQL using the configured embedding dimension or reference default.
 ///
@@ -63,7 +65,8 @@ pub async fn initialize_engine_with_extensions(
     let embedder = tokio::time::timeout(timeout, hs_models::embed::from_config(&config))
         .await
         .map_err(|_| Error::Upstream("Embedding model initialization timed out".into()))??;
-    let store = Arc::new(PgStore::connect(&config).await?);
+    let model = embedder.describe().storage_model_id();
+    let store = Arc::new(PgStore::connect_with_embedding_model(&config, Some(&model)).await?);
     let engine = Arc::new(MemoryEngine::with_extensions(
         store.clone(),
         config,
@@ -144,19 +147,21 @@ pub async fn initialize_service_with_extensions(
 /// # Errors
 /// Invalid log filters or a subscriber initialization failure.
 pub fn initialize_logging(config: &HindsightConfig) -> Result<()> {
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
     let level = if config.log_level == "warning" {
         "warn"
     } else {
         &config.log_level
     };
     let filter = tracing_subscriber::EnvFilter::try_new(level).map_err(anyhow::Error::from)?;
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    let otel =
+        otel::tracer(config).map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
+    let registry = tracing_subscriber::registry().with(otel);
+    let writer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     if config.log_format == "json" {
-        builder.json().try_init()
+        registry.with(writer.json().with_filter(filter)).try_init()
     } else {
-        builder.try_init()
+        registry.with(writer.with_filter(filter)).try_init()
     }
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(())
@@ -225,6 +230,7 @@ pub async fn supervise_service(
     };
     signal.abort();
     let cleanup = state.shutdown().await;
+    shutdown_tracing().await;
     store.pool().close().await;
     result.and(cleanup)
 }

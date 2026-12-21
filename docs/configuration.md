@@ -298,8 +298,30 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_WORKER_MAX_SLOTS` | `worker_max_slots` | `i64` | `10` | Maximum concurrent tasks per worker (total across all operation types). |
 | `HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS` | `worker_shutdown_drain_seconds` | `f64` | `20.0` | On SIGTERM a worker (the API's embedded one included) stops claiming at once, then waits this long for in-flight tasks before cancelling them and handing them back to `pending` for another worker. |
 | `HINDSIGHT_API_OPERATION_RETENTION_DAYS` | `operation_retention_days` | `i64` | `0` | Static server-wide retention window for completed, failed, and cancelled operation rows, including their task payload and result metadata. `0` (the default) keeps them indefinitely; set a positive number of days to enable automatic pruning. |
+| `HINDSIGHT_API_AUDIT_LOG_ACTIONS` | `audit_log_actions` | `Vec<String>` | `[]` | Comma-separated audit action allowlist; empty audits all eligible actions. |
 | `HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS` | `audit_log_retention_days` | `i64` | `-1` | Retention of audit rows in days; nonpositive keeps them. |
 | `HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS` | `llm_trace_retention_days` | `i64` | `1` | Retention of LLM request traces in days; nonpositive keeps them. |
+| `HINDSIGHT_API_LLM_TRACE_ENABLED` | `llm_trace_enabled` | `bool` | `true` | Persist model call traces asynchronously. |
+| `HINDSIGHT_API_LLM_TRACE_DETAIL` | `llm_trace_detail` | `String` | `"full"` | Full model call payloads or metadata-only tracing (`full` or `metadata`). |
+| `HINDSIGHT_API_LLM_TRACE_SCOPES` | `llm_trace_scopes` | `Vec<String>` | `[]` | Comma-separated scopes to include; a trailing * matches a prefix. |
+| `HINDSIGHT_API_LLM_TRACE_EXCLUDE_SCOPES` | `llm_trace_exclude_scopes` | `Vec<String>` | `[]` | Comma-separated scopes to exclude; a trailing * matches a prefix. |
+| `HINDSIGHT_API_LLM_TRACE_MAX_CHARS` | `llm_trace_max_chars` | `i64` | `50000` | Maximum characters of each stored model request or response. |
+| `HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT` | `llm_trace_delete_with_document` | `bool` | `false` | Delete document-specific traces when deleting the document. |
+| `HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS` | `retention_sweep_interval_seconds` | `i64` | `3600` | Interval for retention pruning; zero disables the sweep. |
+| `HINDSIGHT_API_METRICS_INCLUDE_BANK_ID` | `metrics_include_bank_id` | `bool` | `false` | Include bank ID in operation metric labels. |
+| `HINDSIGHT_API_METRICS_INCLUDE_TENANT` | `metrics_include_tenant` | `bool` | `false` | Include tenant in metric labels. |
+| `HINDSIGHT_API_METRICS_BACKLOG_ENABLED` | `metrics_backlog_enabled` | `bool` | `false` | Collect periodic asynchronous operation and consolidation backlog metrics. |
+| `HINDSIGHT_API_METRICS_WORKER_LABEL` | `metrics_worker_label` | `bool` | `false` | Accepted for reference compatibility; the native runtime exports one recorder per process. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_ENABLED` | `loop_watchdog_enabled` | `bool` | `true` | Detect runtime-wide scheduling stalls with a watchdog thread. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_STALL_THRESHOLD_MS` | `loop_watchdog_stall_threshold_ms` | `i64` | `1000` | Watchdog stall threshold in milliseconds. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_POLL_INTERVAL_MS` | `loop_watchdog_poll_interval_ms` | `i64` | `250` | Watchdog ping period in milliseconds. |
+| `HINDSIGHT_API_LOOP_LAG_METRIC` | `loop_lag_metric` | `bool` | `false` | Record runtime readiness delay in a histogram. |
+| `HINDSIGHT_API_LOOP_LAG_REPORT_SECONDS` | `loop_lag_report_seconds` | `f64` | `0.0` | Runtime lag summary reporting interval; zero disables reports. |
+| `HINDSIGHT_API_OTEL_TRACES_ENABLED` | `otel_traces_enabled` | `bool` | `false` | Export distributed traces using OTLP HTTP/protobuf. |
+| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_ENDPOINT` | `otel_exporter_otlp_endpoint` | `Option<String>` | Unset | Optional OTLP endpoint overriding the standard environment setting. |
+| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_HEADERS` | `otel_exporter_otlp_headers` | `Option<String>` | Unset | Optional comma-separated OTLP exporter headers. |
+| `HINDSIGHT_API_OTEL_SERVICE_NAME` | `otel_service_name` | `Option<String>` | Unset | `OTel` service name (defaults to hindsight-api). |
+| `HINDSIGHT_API_OTEL_DEPLOYMENT_ENVIRONMENT` | `otel_deployment_environment` | `String` | `"development"` | Deployment environment attribute in OTLP resources. |
 | `HINDSIGHT_API_OPERATION_CLEANUP_BATCH_SIZE` | `operation_cleanup_batch_size` | `i64` | `1000` | Maximum expired terminal operation rows deleted per tenant schema during each cleanup cycle. |
 | `HINDSIGHT_API_RETAIN_MAX_CONCURRENT` | `retain_max_concurrent` | `i64` | `4` | Max concurrent retain DB phases (HNSW reads + writes). |
 | `HINDSIGHT_API_RETAIN_SUBBATCH_CONCURRENCY` | `retain_subbatch_concurrency` | `i64` | `1` | Sub-batches of one document processed at a time. |

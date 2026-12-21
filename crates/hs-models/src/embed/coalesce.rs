@@ -1,13 +1,17 @@
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use hs_core::{Error, Result};
+use hs_core::{
+    Error, Result,
+    telemetry::{ModelCall, ModelUsage},
+};
+use serde_json::json;
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
 };
 
-use super::{Embedder, ProviderInfo, check_vectors};
+use super::{Embedder, EmbeddingBatch, ProviderInfo, check_vectors, single_vector};
 
 const QUEUE_CAPACITY: usize = 64;
 
@@ -15,7 +19,7 @@ type Vectors = Vec<Vec<f32>>;
 
 struct Request {
     texts: Vec<String>,
-    reply: oneshot::Sender<Result<Vectors>>,
+    reply: oneshot::Sender<Result<EmbeddingBatch>>,
 }
 
 /// Shares document batches among concurrent callers. Queries bypass the queue.
@@ -43,6 +47,9 @@ impl CoalescingEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let mut trace =
+            embedding_call(&self.inner.describe(), "embedding_document", texts.as_ref());
+        let count = texts.len();
         let (reply, answer) = oneshot::channel();
         self.requests
             .reserve()
@@ -52,7 +59,9 @@ impl CoalescingEmbedder {
                 texts: texts.into_owned(),
                 reply,
             });
-        answer.await.map_err(|_| Error::Cancelled)?
+        let result = answer.await.map_err(|_| Error::Cancelled)?;
+        record_embedding(&mut trace, &result, count, self.dimension());
+        result.map(|batch| batch.vectors)
     }
 }
 
@@ -71,15 +80,28 @@ impl Embedder for CoalescingEmbedder {
     }
 
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        self.inner.embed_query(text).await
+        let texts = [text.to_owned()];
+        let mut trace = embedding_call(&self.inner.describe_query(), "embedding_query", &texts);
+        let result = self.inner.embed_query_metered(text).await;
+        record_embedding(&mut trace, &result, 1, self.dimension());
+        single_vector(result?.vectors)
     }
 
     async fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.inner.embed_queries(texts).await
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut trace = embedding_call(&self.inner.describe_query(), "embedding_query", texts);
+        let result = self.inner.embed_queries_metered(texts).await;
+        record_embedding(&mut trace, &result, texts.len(), self.dimension());
+        result.map(|batch| batch.vectors)
     }
 
     fn describe(&self) -> ProviderInfo {
         self.inner.describe()
+    }
+    fn describe_query(&self) -> ProviderInfo {
+        self.inner.describe_query()
     }
 }
 
@@ -106,7 +128,13 @@ async fn worker(
             texts: mut batch,
             reply,
         } = first;
-        let mut replies = vec![(batch.len(), reply)];
+        let weight = |texts: &[String]| {
+            texts
+                .iter()
+                .map(|text| u64::try_from(text.len().max(1)).unwrap_or(u64::MAX))
+                .fold(0, u64::saturating_add)
+        };
+        let mut replies = vec![(batch.len(), weight(&batch), reply)];
         while batch.len() < max_batch {
             let Ok(Some(next)) = tokio::time::timeout_at(deadline, queue.recv()).await else {
                 break;
@@ -118,37 +146,86 @@ async fn worker(
                 pending = Some(next);
                 break;
             }
-            replies.push((next.texts.len(), next.reply));
+            replies.push((next.texts.len(), weight(&next.texts), next.reply));
             batch.extend(next.texts);
         }
         let count = batch.len();
         let result = embedder
-            .embed_documents_owned(batch)
+            .embed_documents_metered(batch)
             .await
             .and_then(|vectors| {
-                check_vectors(&vectors, count, embedder.dimension())?;
+                check_vectors(&vectors.vectors, count, embedder.dimension())?;
                 Ok(vectors)
             });
         match result {
-            Ok(vectors) => {
-                let mut vectors = vectors.into_iter();
-                for (count, reply) in replies {
-                    let _ = reply.send(Ok(vectors.by_ref().take(count).collect()));
+            Ok(batch) => {
+                let total = replies
+                    .iter()
+                    .map(|(_, weight, _)| *weight)
+                    .fold(0, u64::saturating_add);
+                let mut start = 0u64;
+                let mut vectors = batch.vectors.into_iter();
+                for (count, weight, reply) in replies {
+                    let end = start.saturating_add(weight);
+                    let _ = reply.send(Ok(EmbeddingBatch {
+                        vectors: vectors.by_ref().take(count).collect(),
+                        usage: batch.usage.share(start, end, total),
+                    }));
+                    start = end;
                 }
             }
             Err(error) if replies.len() == 1 => {
-                if let Some((_, reply)) = replies.pop() {
+                if let Some((_, _, reply)) = replies.pop() {
                     let _ = reply.send(Err(error));
                 }
             }
             Err(error) => {
                 let error = Arc::new(error);
-                for (_, reply) in replies {
+                for (_, _, reply) in replies {
                     let _ = reply.send(Err(shared_failure(&error)));
                 }
             }
         }
     }
+}
+
+/// Capture bounded logical embedding inputs for telemetry, including admin jobs.
+pub fn embedding_call<T: AsRef<str>>(info: &ProviderInfo, scope: &str, texts: &[T]) -> ModelCall {
+    let mut call = ModelCall::start(scope, info.provider, &info.model, Some(texts.len()));
+    call.capture_input(|limit| {
+        let mut remaining = limit.saturating_add(1);
+        let mut limited = Vec::new();
+        for text in texts {
+            let text = text.as_ref();
+            let end = text
+                .char_indices()
+                .nth(remaining)
+                .map_or(text.len(), |(end, _)| end);
+            let part = &text[..end];
+            limited.push(part);
+            remaining = remaining.saturating_sub(part.chars().count());
+            if remaining == 0 {
+                break;
+            }
+        }
+        json!({"texts":limited})
+    });
+    call
+}
+fn record_embedding(
+    call: &mut ModelCall,
+    result: &Result<EmbeddingBatch>,
+    count: usize,
+    dimension: usize,
+) {
+    let usage = result
+        .as_ref()
+        .map_or_else(|_| ModelUsage::default(), |batch| batch.usage);
+    call.finish(
+        result.is_ok(),
+        usage,
+        |_| json!({"count":count,"dimension":dimension}),
+    );
 }
 
 // D-059: callers of a shared batch receive the same failure classification.

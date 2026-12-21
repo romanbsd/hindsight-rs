@@ -295,6 +295,34 @@ impl MemoryEngine {
                 }
             }
         }
+        let mut trace = hs_core::telemetry::ModelCall::start(
+            if query {
+                "embedding_query"
+            } else {
+                "embedding_document"
+            },
+            provider,
+            model,
+            Some(inputs.len()),
+        );
+        trace.capture_input(|limit| {
+            let mut remaining = limit.saturating_add(1);
+            let texts = inputs
+                .iter()
+                .map(|input| {
+                    let text = input.text.unwrap_or_default();
+                    let end = text
+                        .char_indices()
+                        .nth(remaining)
+                        .map_or(text.len(), |(end, _)| end);
+                    remaining = remaining.saturating_sub(text[..end].chars().count());
+                    &text[..end]
+                })
+                .collect::<Vec<_>>();
+            json!({"texts":texts})
+        });
+        let mut usage = hs_core::telemetry::ModelUsage::default();
+        let result=async {
         let vectors = match provider {
             "gemini" => {
                 let url = format!(
@@ -318,6 +346,7 @@ impl MemoryEngine {
                 let payload = self
                     .knowledge_post(&url, key, json!({"requests":requests}), true, ctx)
                     .await?;
+                usage.merge(knowledge_usage(&payload));
                 let rows = payload["embeddings"]
                     .as_array()
                     .ok_or_else(|| Error::Upstream("Missing Gemini embeddings".into()))?;
@@ -373,6 +402,7 @@ impl MemoryEngine {
                     body["output_dimension"] = json!(d);
                 }
                 let payload = self.knowledge_post(&url, key, body, false, ctx).await?;
+                usage.merge(knowledge_usage(&payload));
                 if cohere {
                     serde_json::from_value(payload["embeddings"]["float"].clone())
                         .map_err(|_| Error::Upstream("Invalid Cohere vectors".into()))?
@@ -404,7 +434,9 @@ impl MemoryEngine {
                     if let Some(d) = dimensions {
                         body["dimensions"] = json!(d);
                     }
-                    vectors = indexed(self.knowledge_post(&url, key, body, false, ctx).await?)?;
+                    let payload=self.knowledge_post(&url,key,body,false,ctx).await?;
+                    usage.merge(knowledge_usage(&payload));
+                    vectors=indexed(payload)?;
                 } else {
                     for input in inputs {
                         let mut content = Vec::new();
@@ -428,8 +460,9 @@ impl MemoryEngine {
                         if let Some(d) = dimensions {
                             body["dimensions"] = json!(d);
                         }
-                        let result =
-                            indexed(self.knowledge_post(&url, key, body, false, ctx).await?)?;
+                        let payload=self.knowledge_post(&url,key,body,false,ctx).await?;
+                        usage.merge(knowledge_usage(&payload));
+                        let result=indexed(payload)?;
                         if result.len() != 1 {
                             return Err(Error::Upstream(
                                 "Invalid number of media embeddings".into(),
@@ -442,7 +475,11 @@ impl MemoryEngine {
             }
         };
         normalized(vectors, inputs.len(), dimensions)
+        }.await;
+        trace.finish(result.is_ok(), usage, |_| json!({"count":inputs.len()}));
+        result
     }
+    #[allow(clippy::too_many_lines)] // Request projection, provider scoring and stable rank application share one bounded candidate set.
     pub(super) async fn rerank_knowledge(
         &self,
         bank: &str,
@@ -507,6 +544,36 @@ impl MemoryEngine {
             return Ok(());
         }
         let count = docs.len();
+        let mut trace =
+            hs_core::telemetry::ModelCall::start("rerank", "knowledge", model, Some(count));
+        trace.capture_input(|limit| {
+            let mut remaining = limit.saturating_add(1);
+            let mut prefix = |value: &str| {
+                let end = value
+                    .char_indices()
+                    .nth(remaining)
+                    .map_or(value.len(), |(end, _)| end);
+                remaining = remaining.saturating_sub(value[..end].chars().count());
+                value[..end].to_owned()
+            };
+            let q = prefix(
+                query
+                    .as_str()
+                    .or_else(|| query["text"].as_str())
+                    .unwrap_or_default(),
+            );
+            let documents = docs
+                .iter()
+                .map(|doc| {
+                    prefix(
+                        doc.as_str()
+                            .or_else(|| doc["text"].as_str())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            json!({"queries":[q],"documents":documents})
+        });
         let response = self
             .knowledge_post(
                 url,
@@ -530,6 +597,11 @@ impl MemoryEngine {
                 *target = score;
             }
         }
+        trace.finish(
+            true,
+            knowledge_usage(&response),
+            |_| json!({"scores":scores}),
+        );
         let mut positions: Vec<_> = (0..count).collect();
         positions.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
         let sorted: Vec<_> = positions
@@ -538,6 +610,17 @@ impl MemoryEngine {
             .collect();
         candidates[..count].clone_from_slice(&sorted);
         Ok(())
+    }
+}
+fn knowledge_usage(value: &Value) -> hs_core::telemetry::ModelUsage {
+    hs_core::telemetry::ModelUsage {
+        input: value
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| value.pointer("/usage/total_tokens"))
+            .or_else(|| value.pointer("/meta/billed_units/input_tokens"))
+            .and_then(Value::as_u64),
+        total: value.pointer("/usage/total_tokens").and_then(Value::as_u64),
+        ..Default::default()
     }
 }
 fn decode(value: &str, name: &str) -> Result<Vec<u8>> {

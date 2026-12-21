@@ -522,6 +522,7 @@ impl PgStore {
             let keys:Vec<String>=sqlx::query_scalar(&format!("SELECT storage_key FROM {docs} WHERE bank_id=$1 AND storage_key IS NOT NULL UNION SELECT media_key FROM {passages} WHERE bank_id=$1 AND media_key IS NOT NULL")).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             let result=sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1 AND kind='knowledge'",s.qualify("banks"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
             if result.rows_affected()==0 {return Err(Error::NotFound(format!("Knowledge bank '{bank}' not found")));}
+            sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1",s.qualify("llm_requests"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
             sqlx::query(&format!("DELETE FROM {} WHERE starts_with(storage_key,$1)",s.qualify("file_storage"))).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
             Ok(keys)
         }).await

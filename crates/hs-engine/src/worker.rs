@@ -806,6 +806,7 @@ async fn listen(store: Arc<PgStore>, wake: mpsc::Sender<Option<String>>, stop: C
     }
 }
 
+#[allow(clippy::too_many_lines)] // Claim, telemetry, audit and the durable terminal transition share one outcome.
 async fn execute_claim(
     engine: &MemoryEngine,
     sender: &webhook::Sender,
@@ -815,6 +816,7 @@ async fn execute_claim(
     claim: WorkerClaim,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let started = Instant::now();
     let schema = Schema::new(name)?;
     match engine
         .store
@@ -840,10 +842,29 @@ async fn execute_claim(
     ) {
         authorization = hs_core::QueuedAuthorization::restore(op.task_payload.as_ref(), &mut ctx);
     }
-    let execution = Box::pin(async {
+    let action = if kind == TaskKind::Retain {
+        "batch_retain"
+    } else {
+        op.operation_type.as_str()
+    };
+    let mut audit = engine
+        .begin_audit(&schema, &op.bank_id, action, "system", &ctx)
+        .await;
+    if let Some(event) = &mut audit
+        && let Some(payload) = op.task_payload.as_ref()
+    {
+        event.request(payload);
+    }
+    let trace_operation = if matches!(kind, TaskKind::Retain | TaskKind::FileRetain) {
+        "retain"
+    } else {
+        kind.wire_types().first().copied().unwrap_or("unknown")
+    };
+    let trace = engine.operation_trace(&op.bank_id, trace_operation, &ctx);
+    let execution = Box::pin(trace.scope(Box::pin(async {
         authorization?;
         Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx)).await
-    });
+    })));
     let timeout = kind.timeout(&engine.config);
     let execution = async {
         match timeout {
@@ -865,12 +886,68 @@ async fn execute_claim(
         Err(error) => failure(&engine.config, op, &error)?,
     };
     let completion = matches!(transition.outcome, OperationOutcome::Completed(_));
+    let audit_status = match &transition.outcome {
+        OperationOutcome::Completed(_) => "ok",
+        OperationOutcome::Retry { .. } => "deferred",
+        OperationOutcome::Failed(_) => "error",
+        OperationOutcome::Cancelled(_) => "cancelled",
+    };
+    let result = apply_transition(engine, &schema, op, &claim, transition).await;
+    // Retain or a file task can complete in its own bank transaction. For that
+    // case, confirm the row instead of reporting success for a stale worker claim.
+    let complete = completion
+        && result.is_ok()
+        && (result.as_ref().is_ok_and(|committed| *committed)
+            || engine
+                .store
+                .get_operation_view(&schema, &op.bank_id, op.operation_id, false)
+                .await
+                .is_ok_and(|row| {
+                    row.is_some_and(|row| row.status == hs_core::types::OperationStatus::Completed)
+                }));
+    if complete || (audit_status != "deferred" && result.as_ref().is_ok_and(|committed| *committed))
+    {
+        let outcome = match audit_status {
+            "ok" => "true",
+            "cancelled" => "cancelled",
+            _ => "false",
+        };
+        engine.store.telemetry().worker_operation_result(
+            &op.bank_id,
+            trace_operation,
+            &ctx,
+            outcome,
+            started.elapsed().as_secs_f64(),
+        );
+    }
+    if let Some(mut event) = audit {
+        if complete {
+            event.response(&json!({"status":"completed","operation_id":op.operation_id}));
+        }
+        let status = if result.is_err() || (completion && !complete) {
+            "error"
+        } else {
+            audit_status
+        };
+        event.finish(status);
+    }
+    result.map(|_| ())
+}
+
+async fn apply_transition(
+    engine: &MemoryEngine,
+    schema: &Schema<'_>,
+    op: &AsyncOperation,
+    claim: &WorkerClaim,
+    transition: Transition,
+) -> Result<bool> {
+    let completion = matches!(transition.outcome, OperationOutcome::Completed(_));
     match engine
         .store
         .finish_owned_claim(
-            &schema,
+            schema,
             &op.bank_id,
-            &claim,
+            claim,
             transition.outcome,
             transition.metadata,
         )
@@ -880,7 +957,7 @@ async fn execute_claim(
             if completion
                 && engine
                     .store
-                    .worker_claim_is_live(&schema, &op.bank_id, &claim)
+                    .worker_claim_is_live(schema, &op.bank_id, claim)
                     .await? =>
         {
             let retry = failure(
@@ -892,23 +969,24 @@ async fn execute_claim(
             )?;
             if engine
                 .store
-                .finish_owned_claim(&schema, &op.bank_id, &claim, retry.outcome, retry.metadata)
+                .finish_owned_claim(schema, &op.bank_id, claim, retry.outcome, retry.metadata)
                 .await?
                 || !engine
                     .store
-                    .worker_claim_is_live(&schema, &op.bank_id, &claim)
+                    .worker_claim_is_live(schema, &op.bank_id, claim)
                     .await?
             {
-                Ok(())
+                Ok(false)
             } else {
                 Err(anyhow::anyhow!("Could not transition live operation").into())
             }
         }
-        Ok(_) => Ok(()),
-        Err(error) if missing_relation(&error) => Ok(()),
+        Ok(transitioned) => Ok(transitioned),
+        Err(error) if missing_relation(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
+
 async fn dispatch(
     engine: &MemoryEngine,
     sender: &webhook::Sender,

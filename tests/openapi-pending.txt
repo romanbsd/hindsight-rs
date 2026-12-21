@@ -1,9 +1,1 @@
-# Reference operation IDs whose backend implementation is scheduled for a later slice.
-
-# Doc 16 observability
-list_audit_logs
-audit_log_stats
-get_audit_log
-list_llm_requests
-llm_request_stats
-get_llm_request
+# All reference operations are implemented.

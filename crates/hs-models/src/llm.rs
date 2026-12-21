@@ -1,6 +1,8 @@
 //! Hindsight configuration for Rig's native LLM models.
 
+mod telemetry;
 mod transport;
+pub use telemetry::model_call;
 #[cfg(feature = "vertexai")]
 mod vertex;
 

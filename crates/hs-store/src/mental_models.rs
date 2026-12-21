@@ -293,7 +293,8 @@ impl PgStore {
         let default = RequestContext::default();
         let authorization = QueuedAuthorization::attach(ctx.unwrap_or(&default), json!({}))?;
         let table = s.qualify("async_operations");
-        let eligible = "bank_id=$1 AND operation_type='refresh_mental_model' AND task_payload->>'mental_model_id'=$2 AND status IN ('pending','processing') AND (status='pending' OR $3) AND jsonb_build_object('_tenant_id',task_payload->'_tenant_id','_api_key_id',task_payload->'_api_key_id','_tag_scope',coalesce(task_payload->'_tag_scope','[]'::jsonb),'_write_tag_scope',task_payload->'_write_tag_scope')=$4";
+        // Tracing metadata identifies the first accepted request, but is not part of its authorization.
+        let eligible = "bank_id=$1 AND operation_type='refresh_mental_model' AND task_payload->>'mental_model_id'=$2 AND status IN ('pending','processing') AND (status='pending' OR $3) AND jsonb_build_object('_tenant_id',task_payload->'_tenant_id','_api_key_id',task_payload->'_api_key_id','_tag_scope',coalesce(task_payload->'_tag_scope','[]'::jsonb),'_write_tag_scope',task_payload->'_write_tag_scope')=($4::jsonb - ARRAY['_traceparent','_trace_bank_identity'])";
         let row=sqlx::query(&format!("WITH candidates AS (SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key='mental_model:' || $2 UNION ALL SELECT operation_id FROM {table} WHERE {eligible} AND serialization_key IS NULL) SELECT operation_id,status,task_payload,next_retry_at IS NOT NULL AS parked FROM {table} WHERE {eligible} AND operation_id IN (SELECT operation_id FROM candidates) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE"))
             .bind(bank).bind(id).bind(!caller_requested).bind(Json(&authorization)).fetch_optional(&mut **tx).await.map_err(db)?;
         if let Some(row) = row {

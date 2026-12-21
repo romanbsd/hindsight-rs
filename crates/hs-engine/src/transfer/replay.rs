@@ -490,8 +490,16 @@ impl MemoryEngine {
         let bank = &options.bank;
         let schema = self.schema(ctx)?;
         normalize_rows(&mut archive)?;
-        let prepared = self
-            .prepare_import(&schema, bank, &mut archive, &options, ctx)
+        let (trace, deferred) = self.creation_trace(bank, "import_bank", ctx).await;
+        let prepared = trace
+            .clone()
+            .scope(Box::pin(self.prepare_import(
+                &schema,
+                bank,
+                &mut archive,
+                &options,
+                ctx,
+            )))
             .await?;
         let StagedAttachments {
             native,
@@ -517,8 +525,14 @@ impl MemoryEngine {
                 .await;
             match attempt {
                 Ok(None) => {
-                    if let Err(error) = self
-                        .replan_skipped_documents(&schema, bank, &mut state.prepared, ctx)
+                    if let Err(error) = trace
+                        .clone()
+                        .scope(Box::pin(self.replan_skipped_documents(
+                            &schema,
+                            bank,
+                            &mut state.prepared,
+                            ctx,
+                        )))
                         .await
                     {
                         break Err(error);
@@ -529,7 +543,10 @@ impl MemoryEngine {
             }
         };
         match result {
-            Ok((receipt, retired_files)) => {
+            Ok((receipt, retired_files, identity)) => {
+                if let Some(deferred) = deferred {
+                    deferred.publish(identity);
+                }
                 self.resolver.invalidate_bank(bank, ctx).await;
                 self.cleanup_unreferenced_files(bank, &retired_files, ctx)
                     .await;
@@ -549,7 +566,7 @@ impl MemoryEngine {
         options: &RestoreOptions,
         state: &mut ReplayState,
         ctx: &RequestContext,
-    ) -> Result<Option<(JsonObject, Vec<String>)>> {
+    ) -> Result<Option<(JsonObject, Vec<String>, Uuid)>> {
         let bank = &options.bank;
         ctx.check_cancelled()?;
         PgStore::require_worker_claim_in(tx, s, operation_bank, ctx.worker_claim.as_ref()).await?;
@@ -576,7 +593,8 @@ impl MemoryEngine {
         if skipped_models_changed(tx, s, bank, &state.prepared.models).await? {
             return Ok(None);
         }
-        self.prepare_destination(tx, s, options, &state.archive)
+        let identity = self
+            .prepare_destination(tx, s, options, &state.archive)
             .await?;
         let config = &state.prepared.config;
         let (mut receipt, retired_files) = self
@@ -637,7 +655,7 @@ impl MemoryEngine {
         let result = receipt.result(options, state.clone_size)?;
         PgStore::checkpoint_transfer_in(tx, s, operation_bank, ctx, &Value::Object(result.clone()))
             .await?;
-        Ok(Some((result, retired_files)))
+        Ok(Some((result, retired_files, identity)))
     }
 
     async fn prepare_destination(
@@ -646,9 +664,10 @@ impl MemoryEngine {
         schema: &Schema<'_>,
         options: &RestoreOptions,
         archive: &Archive,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         let bank = &options.bank;
-        self.store
+        let identity = self
+            .store
             .ensure_transfer_bank_in(tx, schema, bank, options.fresh)
             .await?;
         if options.fresh && options.scope.bank_config {
@@ -667,7 +686,7 @@ impl MemoryEngine {
             )
             .await?;
         }
-        Ok(())
+        Ok(identity)
     }
 
     async fn stage_attachments(
