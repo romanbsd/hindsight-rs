@@ -172,6 +172,7 @@ config_fields! {
         host: Option<String> = None, "HOST", "Network address on which the API listens.";
         port: u16 = 8888, "PORT", "Server port.";
         http_max_body_size: i64 = 67_108_864, "HTTP_MAX_BODY_SIZE", "Maximum JSON request body bytes.";
+        process_buffer_budget_mb: i64 = 1024, "PROCESS_BUFFER_BUDGET_MB", "Shared process budget for buffered HTTP and MCP request bodies and bulk worker preparation (MiB). Zero disables weighted admission (D-116).";
         http_request_timeout_seconds: Option<f64> = None, "HTTP_REQUEST_TIMEOUT_SECONDS", "Optional global HTTP request timeout in seconds.";
         http_cors_origins: Vec<String> = Vec::new(), "HTTP_CORS_ORIGINS", "Allowed browser origins; empty disables CORS; '*' allows any origin.";
         gzip_min_size: i64 = 1024, "GZIP_MIN_SIZE", "Minimum response bytes for gzip compression; negative disables it.";
@@ -218,7 +219,7 @@ config_fields! {
         reflect_kb_search_images: bool = true, "REFLECT_KB_SEARCH_IMAGES", "Add linked knowledge pictures to vision-capable reflect turns.";
         reflect_kb_search_max_images: i64 = 4, "REFLECT_KB_SEARCH_MAX_IMAGES", "Maximum linked knowledge pictures in a reflect retrieval.";
         reflect_kb_search_budget: String = "mid".into(), "REFLECT_KB_SEARCH_BUDGET", "Linked knowledge search depth (low, mid, high).";
-        kb_embeddings_provider: String = "local".into(), "KB_EMBEDDINGS_PROVIDER", "Knowledge bank embedding provider.";
+        kb_embeddings_provider: String = "text".into(), "KB_EMBEDDINGS_PROVIDER", "Knowledge bank embedding provider. Native text is the default; local multimodal embedding is unsupported (D-108).";
         kb_embeddings_model: Option<String> = None, "KB_EMBEDDINGS_MODEL", "Knowledge bank embedding model.";
         kb_embeddings_api_key: Option<String> = None, "KB_EMBEDDINGS_API_KEY", "Knowledge bank embedding credential.";
         kb_embeddings_base_url: Option<String> = None, "KB_EMBEDDINGS_BASE_URL", "Knowledge bank embedding endpoint.";

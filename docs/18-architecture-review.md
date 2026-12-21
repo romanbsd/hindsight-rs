@@ -610,3 +610,234 @@ validation passed. The production code is the tested Doc 17 baseline with its
 77.97% combined ordinary/live line coverage; the new benchmark harness ran in
 release mode against the full disposable database. The manual hosted CI workflow
 is supplied for reproduction; the measurements above are the completed local runs.
+
+## 8. Cross-slice review
+
+The post-implementation review connected storage, request admission, provider
+health and cleanup policies across their existing boundaries. Candidate retrieval
+can use a read replica while final hydration remains primary-authoritative
+(D-113). The generated configuration reference distinguishes active settings from
+compatibility inputs and deferred capabilities (D-114). Scoped memory clearing
+invalidates dependent observations in the same transaction, sparse-bank HNSW
+indexes are reclaimed with hysteresis, and cloud object retirement uses durable
+references with a final per-bank liveness check (D-020, D-115). The HTTP and MCP
+transports share authorization policy metadata and bulk buffer admission (D-116).
+Knowledge providers share the bounded model HTTP transport, document embedding
+recovery shares the coalescing backend, and tenant bank configuration projections
+are reused when there is no tenant-specific override.
+
+### Paired measurements
+
+The SQL experiment uses a 100,000-fact bank in a one-million-fact table and up
+to one million knowledge passages with 384-dimensional vectors. Every candidate
+must return identical rows to its baseline before timing. Execution order
+alternates after a warm-up. Times are median execution times from PostgreSQL 18
+on the local development machine.
+
+| Candidate | Baseline | Candidate | Decision |
+|---|---:|---:|---|
+| Shared lexical score, selective `compiler` query | 42.062 ms | 30.289 ms | Adopt |
+| Shared lexical score, broad `notebook` query | 218.229 ms | 186.170 ms | Adopt |
+| Disjoint temporal arms, one day | 5.594 ms | 5.690 ms | Retain existing predicate |
+| Disjoint temporal arms, 30 days | 10.363 ms | 18.037 ms | Retain existing predicate |
+| HNSW eligibility via EXISTS/OFFSET | 11.680 ms | 12.309 ms | Retain bounded count |
+| Numeric knowledge roles, 10,000 passages | 53.576 ms | 39.830 ms | Adopt |
+| Numeric knowledge roles, 100,000 passages | 894.140 ms | 741.256 ms | Adopt |
+| Numeric knowledge roles, 1,000,000 passages | 6,115.332 ms | 4,313.270 ms | Adopt |
+
+Shared lexical scoring reduces duplicate full-text ranking across fact types,
+and still applies the per-type limit. Knowledge scoring delays JSON construction
+until the top candidates are known. These SQL measurements isolate the retrieval
+and scoring components from external model and request latency.
+
+The release embedding fairness prototype uses a deterministic provider with cost
+proportional to 64-row batches. Splitting a 2,048-row call into four-batch waves
+reduced the median short-call tail from 100.605 ms to 22.711 ms, with the mixed
+workload's total median effectively unchanged (216.238 ms versus 216.155 ms).
+All vectors matched in order. The document queue now admits bounded waves and
+preserves logical vector order and aggregate usage (D-059).
+In the release rerun through the implemented batching path, median short-call
+tail was 99.829 ms for the unsplit baseline and 25.467 ms for the bounded waves.
+Total workload median changed from 232.125 ms to 241.811 ms under concurrent
+verification load, a 4.2% increase for a 74.5% reduction in short-call tail.
+
+The owned transaction prototype and the local executor each completed four
+alternating batches of 200 bank-locked transactions. The counter reached the
+expected 1,600, and a deliberately failed owned transaction rolled back. The
+reported median per 200 commits was 1,228.724 ms through the local executor
+and 1,005.497 ms through the owned transaction path. Memory clearing uses
+the native Send handler path. Other bank operations retain their existing
+transaction lifetime contracts.
+
+A separate buffer-admission experiment reserved 64 MiB across sixteen 16 MiB
+preparation tasks. Median peak process RSS fell from 284,304 KiB to 87,328 KiB
+with identical outputs. Median completion time increased from 95.19 ms to
+241.52 ms as requests waited for capacity. This synthetic workload measures the
+memory/queueing trade-off, while the production admission budget is configurable
+and applied by the request and bulk worker paths (D-116).
+
+Reproduce the SQL and simulated workload measurements on disposable fixtures.
+
+```sh
+psql "$HINDSIGHT_STORAGE_TEST_URL" -f scripts/benchmark-cross-slice.sql
+cargo test --release -p hs-models --test providers benchmark_mixed_embedding_fairness -- --ignored --nocapture
+cargo test --release -p hs-api --lib benchmark_http_send_transaction -- --ignored --nocapture
+python3 scripts/benchmark-buffer-admission.py
+```
+
+### Python reference and migration rehearsal
+
+The pinned Python 1.3.2 server and native Rust release each retained 32 distinct
+documents synchronously, recalled 24 queries, answered four Reflect requests,
+and completed a queued 32-document retain against separate PostgreSQL 18
+databases and the same deterministic provider. Both returned all expected
+documents and facts, with identical grounded answers and the expected fact at
+rank one for all 24 queries. The ten-result overlap ranged from two to five
+items (median 2.5); distractor facts share the same lexical terms, making this
+fixture sensitive to ranking ties.
+
+| Measure | Python | Rust |
+|---|---:|---:|
+| Cold server readiness | 27.753 s | 3.243 s |
+| Synchronous retain median | 469.703 ms | 348.430 ms |
+| Synchronous retain p95 | 870.198 ms | 1,359.396 ms |
+| Recall median | 287.183 ms | 122.461 ms |
+| Recall p95 | 642.707 ms | 705.454 ms |
+| Reflect median | 1,249.230 ms | 137.180 ms |
+| Queued 32-fact retain including settlement polling | 9.338 s | 5.145 s |
+| Sampled server peak RSS | 222,480 KiB | 82,576 KiB |
+| LLM calls | 81 | 72 |
+| Embedding calls | 97 | 91 |
+
+Both runs took place during concurrent repository verification builds, so these
+latencies describe that specific workload under contention. In particular,
+the Rust retain and recall p95 were higher in this run. The paired component
+experiments above provide a separate measure of the adopted query changes.
+
+The migration rehearsal dumped the stopped Python database and restored the
+same archive into two empty databases. Rust adopted one through migration 0009,
+read the original document and completed operation history, recalled the existing
+fact and retained and recalled a new marker. The untouched backup was restored
+separately and opened by pinned Python, which recalled the original fact and
+confirmed that the Rust-only marker was absent. The fixture covers documents,
+facts, embeddings and completed operations. Live archive interoperability tests
+cover additional schema data.
+
+`scripts/benchmark-reference.py` accepts the pinned Python binary directory,
+native release binary directory, disposable Python and Rust database URLs, and
+optional adoption/rollback database URLs. It writes per-server JSON and logs and
+prints the retrieval overlap and timing summary.
+
+### Verification and coverage
+
+- Rust 1.100.1 default and all-feature workspace tests each passed 329 tests.
+  The serial PostgreSQL 18 suite passed 246 tests, including replica and
+  primary pool separation, typed-clear observation invalidation, index
+  reclamation, native file limits, cloud retirement reference fencing, reverse
+  proxy paths and process-buffer admission. The pinned Python transfer fixture
+  was enabled.
+- All-target/all-feature Clippy, warning-denied rustdoc, the minimal-feature
+  check, generated configuration (447 fields), OpenAPI parity (144 operations),
+  deviation register (108 entries), and cached advisory, ban, license and
+  source checks passed. The six system-harness unit tests passed.
+- The upstream run collected 553 nodes and exercised 504, including both
+  checksum-verified CPU ONNX cases. There were 503 passing test calls, one
+  assertion taken during an intermediate asynchronous trace flush, and one
+  late background-model call reported during fixture teardown. The two
+  affected story files passed all eight tests on an isolated rerun and again
+  after the synchronization patch described in Doc 17. The other 49 cases
+  remain the declared deviation exclusions.
+- The authenticated Next.js smoke passed health, login, bank listing, bank
+  detail rendering and logout. The full pinned UI unit suite passed all 541
+  tests in 91 files on a two-worker rerun.
+- All four native release executables built, and the local macOS archive passed
+  checksum, content and executable validation. The Linux ARM64 remote-only
+  image compiled and was exercised with a disposable PostgreSQL 18 database and
+  deterministic remote embedding fixture. A model-file permission issue found
+  by the unprivileged container smoke was corrected using `COPY --chmod=0444`.
+  The corrected image verified the model SHA-256, ran as UID 10001, served the
+  HTTP API, created and listed a bank with the separate recall pool configured
+  against the same database, and passed standalone worker health. The hosted
+  distribution and Rust 1.100.0 compatibility jobs are configured for CI.
+
+The combined ordinary and live instrumented suites passed the same 329 + 246
+workflow tests. Combined coverage is **78.10% (71,616/91,696 executable lines)**.
+Of the new or modified executable lines in Rust production files, **86.35%
+(905/1,048)** were covered. Serial instrumentation avoids concurrent tests
+interfering with the process-wide descriptor-count assertion. The HTML report
+is generated at `target/llvm-cov/html/index.html`.
+
+| Changed production file | Line coverage | Changed executable lines |
+|---|---:|---:|
+| `hs-api/src/audit.rs` | 84.67% (116/137) | 100.00% (1/1) |
+| `hs-api/src/banks.rs` | 84.67% (442/522) | — |
+| `hs-api/src/contract.rs` | 93.24% (276/296) | 100.00% (18/18) |
+| `hs-api/src/http.rs` | 90.89% (559/615) | 97.62% (123/126) |
+| `hs-api/src/mcp/catalog.rs` | 88.93% (249/280) | 100.00% (7/7) |
+| `hs-api/src/mcp/dispatch.rs` | 83.21% (580/697) | 100.00% (2/2) |
+| `hs-api/src/mcp/mod.rs` | 81.62% (293/359) | 100.00% (4/4) |
+| `hs-api/src/mcp/transport.rs` | 95.85% (208/217) | 66.67% (2/3) |
+| `hs-api/src/memory.rs` | 90.43% (463/512) | 100.00% (7/7) |
+| `hs-api/src/operations.rs` | 92.16% (517/561) | 100.00% (7/7) |
+| `hs-core/src/config/docs.rs` | 86.98% (147/169) | 100.00% (27/27) |
+| `hs-core/src/config/fields.rs` | — | — |
+| `hs-core/src/config/mod.rs` | 92.51% (173/187) | — |
+| `hs-core/src/config/resolver.rs` | 97.77% (482/493) | 100.00% (13/13) |
+| `hs-core/src/scopes.rs` | 72.70% (253/348) | 88.89% (8/9) |
+| `hs-engine/src/admin.rs` | 0.00% (0/63) | 0.00% (0/7) |
+| `hs-engine/src/documents.rs` | 91.71% (177/193) | 100.00% (2/2) |
+| `hs-engine/src/engine.rs` | 76.08% (439/577) | 94.29% (33/35) |
+| `hs-engine/src/ext/validator.rs` | 71.37% (182/255) | 100.00% (1/1) |
+| `hs-engine/src/files.rs` | 60.44% (550/910) | 38.67% (29/75) |
+| `hs-engine/src/knowledge.rs` | 83.87% (1066/1271) | 71.43% (20/28) |
+| `hs-engine/src/knowledge/providers.rs` | 68.55% (340/496) | 83.08% (54/65) |
+| `hs-engine/src/provider_health.rs` | 91.67% (11/12) | 87.50% (7/8) |
+| `hs-engine/src/retain.rs` | 95.24% (1981/2080) | 100.00% (3/3) |
+| `hs-engine/src/retain/attachments.rs` | 83.92% (402/479) | 75.00% (3/4) |
+| `hs-engine/src/transfer.rs` | 80.94% (480/593) | 100.00% (1/1) |
+| `hs-engine/src/transfer/replay.rs` | 71.84% (1079/1502) | 100.00% (1/1) |
+| `hs-engine/src/worker.rs` | 85.23% (831/975) | 28.12% (9/32) |
+| `hs-engine/src/worker/maintenance.rs` | 89.70% (209/233) | 75.00% (6/8) |
+| `hs-engine/src/worker/operations.rs` | 100.00% (95/95) | 100.00% (2/2) |
+| `hs-models/src/embed.rs` | 83.56% (61/73) | 33.33% (1/3) |
+| `hs-models/src/embed/coalesce.rs` | 83.51% (238/285) | 89.26% (108/121) |
+| `hs-models/src/embed/remote.rs` | 73.51% (308/419) | 75.00% (3/4) |
+| `hs-models/src/http.rs` | 78.73% (174/221) | 100.00% (6/6) |
+| `hs-models/src/lib.rs` | — | — |
+| `hs-store/src/admin.rs` | 80.29% (338/421) | 85.71% (6/7) |
+| `hs-store/src/banks.rs` | 93.18% (765/821) | 96.83% (61/63) |
+| `hs-store/src/document_mutations.rs` | 83.41% (699/838) | 100.00% (1/1) |
+| `hs-store/src/documents.rs` | 87.62% (644/735) | 100.00% (3/3) |
+| `hs-store/src/files.rs` | 88.54% (703/794) | 93.00% (93/100) |
+| `hs-store/src/knowledge.rs` | 82.30% (423/514) | 100.00% (16/16) |
+| `hs-store/src/operations.rs` | 72.01% (795/1104) | 100.00% (7/7) |
+| `hs-store/src/pool.rs` | 86.47% (345/399) | 93.18% (123/132) |
+| `hs-store/src/recall.rs` | 90.92% (1051/1156) | 96.55% (28/29) |
+| `hs-store/src/retain.rs` | 77.92% (653/838) | 100.00% (8/8) |
+| `hs-store/src/sessions.rs` | 92.39% (656/710) | 93.75% (15/16) |
+| `hs-store/src/vectors.rs` | 98.16% (213/217) | 100.00% (36/36) |
+
+The remaining changed-line coverage gaps are concentrated in these areas:
+
+- Actual cloud storage GET, DELETE, cleanup scheduling, admin repair and rename,
+  and the cloud-only attachment generation path need a configured object
+  provider for a live service test. PostgreSQL queue persistence, retry state,
+  and liveness rechecks are covered by the native integration fixture. No
+  external cloud credentials were used.
+- The physical read-replica connection, its lag and acquire-deadline failure
+  paths need a replica or a fault-injected database connection. The live test
+  uses distinct pools against one PostgreSQL server and confirms primary access.
+- The installed release's upstream suite exercises knowledge ingestion,
+  reranking and transfer behavior. Some of those worker dispatch, optional
+  provider and legacy payload paths are absent from the instrumented native
+  fixtures. Invalid provider URL, low-level connection errors and malformed
+  indexed embedding envelopes also remain uncovered in this run.
+- Defensive URL reconstruction, invalid or disabled admission configuration,
+  MCP-specific admission rejection, oversized individual embedding texts,
+  closed queue handling, the compatibility scope alias and legacy key
+  warnings account for other uncovered branches. These include resource-limit
+  and failure-injection conditions beyond the covered ordinary regression cases.
+- The numbered session-notes lookup, internal storage convenience paths and
+  a lexical-query construction branch remain uncovered by the instrumented
+  fixture inputs. Normal session, recall, and storage behavior is covered by
+  the native and upstream suites.

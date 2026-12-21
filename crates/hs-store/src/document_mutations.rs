@@ -780,6 +780,7 @@ impl PgStore {
             }
             let mut progress =
                 checkpoint_delete_batch(tx, s, bank, operation, &ids, &batch).await?;
+            Self::queue_cloud_cleanup_in(tx, s, bank, &retired_files).await?;
             progress.retired_files = retired_files;
             Ok(progress)
         })

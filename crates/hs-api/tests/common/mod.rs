@@ -108,7 +108,7 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value, HeaderMap) {
-        let mut req = Request::builder().method(method).uri(path);
+        let mut req = Request::builder().method(method.clone()).uri(path);
         let body = if let Some(value) = body {
             req = req.header("content-type", "application/json");
             Body::from(value.to_string())
@@ -125,6 +125,7 @@ impl Fixture {
         let bytes = to_bytes(body, 64 * 1024 * 1024).await.unwrap();
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        validate_wire_response(&method, path, parts.status, &parts.headers, &value);
         (parts.status, value, parts.headers)
     }
 
@@ -139,6 +140,83 @@ impl Fixture {
         .unwrap();
         self.store.pool().close().await;
     }
+}
+
+/// Validate the actual successful JSON response (or structured validation
+/// error) against the reference route's declared schema and status.
+pub fn validate_wire_response(
+    method: &Method,
+    path: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    value: &Value,
+) {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    type Cache = HashMap<(String, Method, StatusCode), Arc<jsonschema::Validator>>;
+    static VALIDATORS: OnceLock<Mutex<Cache>> = OnceLock::new();
+    if !(status.is_success()
+        || status == StatusCode::UNPROCESSABLE_ENTITY && value["detail"].is_array())
+    {
+        return;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let spec = hs_api::openapi();
+    let Some((pattern, operation)) = spec["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter_map(|(pattern, methods)| {
+            let operation = methods.get(method.as_str().to_ascii_lowercase())?;
+            let expected: Vec<_> = pattern.split('/').collect();
+            let actual: Vec<_> = path.split('/').collect();
+            (expected.len() == actual.len()
+                && expected.iter().zip(actual).all(|(segment, actual)| {
+                    *segment == actual || segment.starts_with('{') && segment.ends_with('}')
+                }))
+            .then_some((pattern, operation))
+        })
+        .max_by_key(|(pattern, _)| {
+            pattern
+                .split('/')
+                .filter(|segment| !segment.starts_with('{'))
+                .count()
+        })
+    else {
+        return;
+    };
+    let response = operation["responses"]
+        .get(status.as_u16().to_string())
+        .unwrap_or_else(|| panic!("{method} {pattern}: undeclared response status {status}"));
+    let Some(schema) = response["content"]["application/json"].get("schema") else {
+        return;
+    };
+    // The reference uses an unconstrained response schema for byte and text
+    // responses such as the Prometheus scrape (D-110).
+    if schema.as_object().is_some_and(serde_json::Map::is_empty) {
+        return;
+    }
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json")),
+        "{method} {pattern}: expected JSON response"
+    );
+    let validator = VALIDATORS.get_or_init(Mutex::default).lock().unwrap()
+        .entry((pattern.clone(), method.clone(), status))
+        .or_insert_with(|| Arc::new(jsonschema::validator_for(&json!({"$schema":"https://json-schema.org/draft/2020-12/schema","components":spec["components"],"allOf":[schema]})).unwrap()))
+        .clone();
+    let errors: Vec<_> = validator
+        .iter_errors(value)
+        .map(|error| error.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{method} {pattern} ({status}): {errors:?}; {value}"
+    );
 }
 
 #[allow(dead_code)] // Shared across independent integration test binaries.

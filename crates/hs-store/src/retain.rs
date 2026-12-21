@@ -99,7 +99,7 @@ impl PgStore {
             "SELECT id, chunk_id, mentioned_at FROM {} WHERE bank_id=$1 AND document_id=$2
              AND fact_type IN ('world','experience') ORDER BY mentioned_at NULLS LAST, created_at, id",
             s.qualify("memory_units"),
-        )).bind(bank).bind(document).fetch_all(&self.pool).await.map_err(db)?;
+        )).bind(bank).bind(document).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         rows.into_iter()
             .map(|(id, chunk_id, at)| {
                 Ok(RetainedUnit {
@@ -130,7 +130,7 @@ impl PgStore {
             ))
             .bind(bank)
             .bind(document)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.acquire().await?)
             .await
             .map_err(db)?;
         rows.into_iter()
@@ -318,7 +318,7 @@ impl PgStore {
             "SELECT n.name,e.canonical_name FROM unnest($2::text[]) n(name)
              JOIN {} e ON e.bank_id=$1 AND lower(e.canonical_name)=lower(n.name) AND e.entity_kind<>'label'",
             s.qualify("entities")
-        )).bind(bank).bind(names).fetch_all(&self.pool).await.map_err(db)
+        )).bind(bank).bind(names).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Return only co-occurrence partners that can contribute to a mention's
@@ -353,7 +353,7 @@ impl PgStore {
                 FROM (SELECT DISTINCT partner FROM matched) p
              )
              SELECT m.candidate,m.name,d.degree FROM matched m JOIN degrees d USING(partner)"
-        )).bind(bank).bind(candidates).bind(nearby).fetch_all(&self.pool).await.map_err(db)
+        )).bind(bank).bind(candidates).bind(nearby).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Probe semantic neighbors for ordered facts using borrowed embeddings.
@@ -528,7 +528,7 @@ impl PgStore {
                 .bind(kinds)
                 .bind(excluded)
                 .persistent(false)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *self.acquire().await?)
                 .await
                 .map_err(db)?;
             append_neighbors(&mut neighbors, rows, batch, true)?;
@@ -592,7 +592,7 @@ impl PgStore {
         ))
         .bind(bank)
         .bind(operation)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(db)?;
         row.map(|(identity, metadata)| (identity, metadata.map(|value| value.0)))
@@ -615,7 +615,7 @@ impl PgStore {
         ))
         .bind(bank)
         .bind(operation)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(db)?;
         Ok(value.flatten().map(|value| value.0))
@@ -634,7 +634,7 @@ impl PgStore {
     ) -> Result<Option<RetainPartCheckpoint>> {
         let value: Option<Option<Json<RetainPartCheckpoint>>> = sqlx::query_scalar(&format!(
             "SELECT result_metadata->'retain_part_checkpoint'->$3::text FROM {} WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations")
-        )).bind(bank).bind(operation).bind(doc).fetch_optional(&self.pool).await.map_err(db)?;
+        )).bind(bank).bind(operation).bind(doc).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
         Ok(value.flatten().map(|value| value.0))
     }
 

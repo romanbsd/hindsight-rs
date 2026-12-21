@@ -70,6 +70,50 @@ async fn initialize(f: &Fixture, key: Option<&str>) -> axum::response::Response 
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn reverse_proxy_base_path_preserves_endpoint_authorization_and_schema() {
+    let f = common::fixture_with(|config| {
+        config.base_path = "/hindsight/service/".into();
+        config.tenant_extension = Some("api-key".into());
+        config.tenant_api_key = Some("example-credential".into());
+    })
+    .await;
+    for prefix in ["", "/hindsight/service"] {
+        let uri = format!("{prefix}/v1/default/banks?limit=2");
+        assert_eq!(
+            request(&f, Method::GET, &uri, None, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(
+                &f,
+                Method::GET,
+                &uri,
+                Some("Bearer example-credential"),
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (status, spec) = request(
+            &f,
+            Method::GET,
+            &format!("{prefix}/openapi.json"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(spec["servers"], json!([{"url":"/hindsight/service"}]));
+        assert_eq!(spec["paths"], hs_api::openapi()["paths"]);
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
 async fn tenant_api_key_http_mcp_matrix() {
     for bypass in [false, true] {
         let f = common::fixture_with(|config| {

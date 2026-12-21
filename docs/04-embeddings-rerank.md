@@ -39,10 +39,17 @@ delaying queries and preserves the failure type for each caller. Remote provider
 split requests into configured batches with bounded concurrency and reassemble
 vectors in input order. They reject missing vectors, invalid indices,
 inconsistent dimensions or non-finite values.
+Large document calls submit up to four configured batches (and normally no more
+than 16 MiB of input) at a time, releasing the queue between waves. A 64 MiB
+weighted input budget applies before copying borrowed texts into the queue.
+A single oversized text can acquire the budget exclusively. Logical call
+telemetry accumulates provider usage across all its waves (D-059).
 Remote HTTP attempts use bounded backoff and classify quota exhaustion from
 small error envelopes, even on the final attempt. An unreadable quota envelope
 falls back to the HTTP status and `Retry-After`. Cohere, Gemini, NVIDIA, and
-ZeroEntropy share `EMBEDDINGS_RETRY_BUDGET` seconds across an entire call. Other
+ZeroEntropy share `EMBEDDINGS_RETRY_BUDGET` seconds across a provider dispatch,
+including its physical batches. Each wave of a large logical call is a separate
+dispatch (D-059). Other
 providers apply retry limits per request (D-059). Gemini normalizes vectors
 when an output dimension is configured. Attempts emit structured
 events with provider, status and duration. Bank attribution and writing traces

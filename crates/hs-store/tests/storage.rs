@@ -966,6 +966,7 @@ async fn rejected_fact_batches_leave_the_bank_transaction_clean() {
 
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+#[allow(clippy::too_many_lines)] // One lifecycle verifies creation, deduplication and reclamation of the same indexes.
 async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
     let (store, name) = fixture().await;
     let schema = Schema::new(&name).unwrap();
@@ -1056,6 +1057,202 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
             .await
             .unwrap(),
         0
+    );
+    sqlx::query(&format!(
+        "DELETE FROM {} WHERE bank_id=$1 AND operation_type='vector_index_maintenance'",
+        schema.qualify("async_operations")
+    ))
+    .bind(bank_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .clear_bank_memories(&schema, bank_id, Some(FactType::World))
+            .await
+            .unwrap(),
+        3
+    );
+    let jobs = store
+        .list_operations(&schema, bank_id, None, Page::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].operation_type, "vector_index_maintenance");
+    assert_eq!(
+        store
+            .maintain_vector_indexes(&schema, bank_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        !index_exists(
+            &store,
+            &schema.qualify(&bank_index_name(FactType::World, bank.internal_id))
+        )
+        .await
+    );
+    assert!(
+        index_exists(
+            &store,
+            &schema.qualify(&bank_index_name(FactType::Experience, bank.internal_id))
+        )
+        .await
+    );
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn typed_clear_reconsolidates_surviving_sources() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "typed-clear").await;
+    let (survivor, observation) = store
+        .with_bank_commit(&schema, "typed-clear", async |tx| {
+            let sources = store
+                .insert_facts_batch(
+                    tx,
+                    &schema,
+                    "typed-clear",
+                    &[
+                        fact("world", FactType::World),
+                        fact("experience", FactType::Experience),
+                    ],
+                )
+                .await?;
+            let mut derived = fact("derived", FactType::Observation);
+            derived.source_memory_ids.clone_from(&sources);
+            let observation = store
+                .insert_observation(tx, &schema, "typed-clear", &derived)
+                .await?;
+            store
+                .mark_consolidated(tx, &schema, "typed-clear", &sources)
+                .await?;
+            Ok((sources[1], observation))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .clear_bank_memories_configured(&schema, "typed-clear", Some(FactType::World), true)
+            .await
+            .unwrap()
+            .0,
+        1
+    );
+    let table = schema.qualify("memory_units");
+    let pending: bool = sqlx::query_scalar(&format!(
+        "SELECT consolidated_at IS NULL FROM {table} WHERE id=$1"
+    ))
+    .bind(survivor)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(pending);
+    let exists: bool =
+        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=$1)"))
+            .bind(observation)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(!exists);
+    let jobs = store
+        .list_operations(&schema, "typed-clear", None, Page::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.operation_type == "consolidation")
+            .count(),
+        1
+    );
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_references() {
+    let config = HindsightConfig {
+        database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
+        db_pool_min_size: 0,
+        file_storage_type: "s3".into(),
+        ..Default::default()
+    };
+    let store = PgStore::connect(&config).await.unwrap();
+    let name = format!("hs_cleanup_{}", Uuid::new_v4().simple());
+    let schema = Schema::new(&name).unwrap();
+    store.migrate(&schema).await.unwrap();
+    let bank_id = "cleanup";
+    bank(&store, &schema, bank_id).await;
+    let key = format!(
+        "{}documents/source",
+        hs_store::file_key_prefix(&schema, bank_id)
+    );
+    let docs = schema.qualify("documents");
+    let insert = format!("INSERT INTO {docs}(bank_id,id,file_storage_key) VALUES($1,'doc',$2)");
+    sqlx::query(&insert)
+        .bind(bank_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.delete_bank(&schema, bank_id).await.unwrap();
+    assert_eq!(
+        store.due_cloud_cleanup(&schema).await.unwrap(),
+        vec![(bank_id.to_owned(), vec![key.clone()])]
+    );
+    let keys = vec![key.clone()];
+    let failed = store
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
+            assert_eq!(safe, keys.as_slice());
+            Err(Error::Upstream("cloud outage".into()))
+        })
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(
+        store.due_cloud_cleanup(&schema).await.unwrap(),
+        [] as [(String, Vec<String>); 0]
+    );
+    bank(&store, &schema, bank_id).await;
+    sqlx::query(&insert)
+        .bind(bank_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE {} SET next_attempt_at=clock_timestamp()",
+        schema.qualify("cloud_file_cleanup")
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
+            assert_eq!(safe, &[] as &[String]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.due_cloud_cleanup(&schema).await.unwrap(),
+        [] as [(String, Vec<String>); 0]
+    );
+    store.delete_bank(&schema, bank_id).await.unwrap();
+    store
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
+            assert_eq!(safe, keys.as_slice());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.due_cloud_cleanup(&schema).await.unwrap(),
+        [] as [(String, Vec<String>); 0]
     );
     clean(&store, &schema).await;
 }

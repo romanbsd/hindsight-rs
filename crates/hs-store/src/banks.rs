@@ -424,7 +424,15 @@ impl PgStore {
     /// # Errors
     /// Propagates storage errors.
     pub async fn bank_file_keys(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
-        sqlx::query_scalar(&format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations"))).bind(bank).fetch_all(self.pool()).await.map_err(db)
+        Self::bank_file_keys_on(&mut *self.acquire().await?, s, bank).await
+    }
+
+    async fn bank_file_keys_on(
+        conn: &mut sqlx::PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Vec<String>> {
+        sqlx::query_scalar(&format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations"))).bind(bank).fetch_all(conn).await.map_err(db)
     }
 
     /// Delete a bank, non-cascading data, and its partial vector indexes atomically.
@@ -450,6 +458,10 @@ impl PgStore {
             .await
             .map_err(db)?;
             let Some(id) = id else { return Ok(0) };
+            if !self.native_file_storage {
+                let keys = Self::bank_file_keys_on(tx, s, bank).await?;
+                Self::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
+            }
             for fact in vectors::FACT_TYPES {
                 let index = s.qualify(&vectors::bank_index_name(fact, id));
                 sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
@@ -527,54 +539,77 @@ impl PgStore {
         bank: &str,
         fact: Option<FactType>,
     ) -> Result<(u64, Vec<String>)> {
-        self.with_bank_commit(s, bank, async |tx| {
-            let table = s.qualify("memory_units");
-            if let Some(kind) = fact.filter(|kind| *kind != FactType::Observation) {
-                let ids: Vec<hs_core::types::MemoryId> = sqlx::query_scalar(&format!(
-                    "SELECT id FROM {table} WHERE bank_id=$1 AND fact_type=$2"
+        self.clear_bank_memories_configured(s, bank, fact, false)
+            .await
+    }
+
+    /// Clear memory and atomically schedule reconsolidation when surviving sources are invalidated.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn clear_bank_memories_configured(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        fact: Option<FactType>,
+        auto_consolidation: bool,
+    ) -> Result<(u64, Vec<String>)> {
+        let mut tx = self.begin_bank_commit(s, bank).await?;
+        let table = s.qualify("memory_units");
+        let mut invalidated = false;
+        if let Some(kind) = fact.filter(|kind| *kind != FactType::Observation) {
+            let stale: Vec<hs_core::types::MemoryId> = sqlx::query_scalar(&format!(
+                    "SELECT o.id FROM {table} o WHERE o.bank_id=$1 AND o.fact_type='observation'
+                     AND o.source_memory_ids && ARRAY(SELECT id FROM {table} WHERE bank_id=$1 AND fact_type=$2)"
                 ))
                 .bind(bank)
                 .bind(PgFactType(kind))
-                .fetch_all(&mut **tx)
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(db)?;
-                crate::retain::invalidate_retain_observations(tx, s, bank, &ids).await?;
-            } else {
-                sqlx::query(&format!(
-                    "DELETE FROM {} WHERE bank_id=$1",
-                    s.qualify("observation_history")
-                ))
-                .bind(bank)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?;
-            }
-            let deleted = sqlx::query(&format!(
-                "DELETE FROM {table} WHERE bank_id = $1 AND ($2::text IS NULL OR fact_type = $2)"
-            ))
-            .bind(bank)
-            .bind(fact.map(PgFactType))
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?
-            .rows_affected();
-            let archived = s.qualify("invalidated_memory_units");
+            invalidated = !stale.is_empty();
+            crate::retain::invalidate_known_observations(&mut tx, s, bank, &stale).await?;
+        } else {
             sqlx::query(&format!(
-                "DELETE FROM {archived} WHERE bank_id=$1 AND ($2::text IS NULL OR fact_type=$2)"
+                "DELETE FROM {} WHERE bank_id=$1",
+                s.qualify("observation_history")
             ))
             .bind(bank)
-            .bind(fact.map(PgFactType))
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(db)?;
-            let files = if fact.is_none() {
-                self.purge_cleared_bank_content_in(tx, s, bank).await?
-            } else {
-                Vec::new()
-            };
-            Ok((deleted, files))
-        })
+        }
+        let deleted = sqlx::query(&format!(
+            "DELETE FROM {table} WHERE bank_id = $1 AND ($2::text IS NULL OR fact_type = $2)"
+        ))
+        .bind(bank)
+        .bind(fact.map(PgFactType))
+        .execute(&mut *tx)
         .await
+        .map_err(db)?
+        .rows_affected();
+        let archived = s.qualify("invalidated_memory_units");
+        sqlx::query(&format!(
+            "DELETE FROM {archived} WHERE bank_id=$1 AND ($2::text IS NULL OR fact_type=$2)"
+        ))
+        .bind(bank)
+        .bind(fact.map(PgFactType))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let files = if fact.is_none() {
+            self.purge_cleared_bank_content_in(&mut tx, s, bank).await?
+        } else {
+            Vec::new()
+        };
+        Self::queue_cloud_cleanup_in(&mut tx, s, bank, &files).await?;
+        if invalidated && auto_consolidation {
+            Self::enqueue_consolidation_in(&mut tx, s, bank, &crate::ConsolidationTask::default())
+                .await?;
+        }
+        self.enqueue_vector_maintenance_in(&mut tx, s, bank, &crate::vectors::FACT_TYPES, true)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        Ok((deleted, files))
     }
 
     async fn purge_cleared_bank_content_in(

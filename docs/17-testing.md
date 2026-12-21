@@ -47,10 +47,14 @@ The acceptance inventory is maintained in `tests/systest-enabled.txt` and
 `tests/systest-excluded.tsv`. Every collected pytest node must be covered by one enabled
 file or test selector, or have exactly one exclusion with an existing deviation ID and
 a reason. The two optional ONNX cases require supplied real models (D-038, D-061).
-The runner copies the pinned suite to a temporary directory, applies the launcher patch
-to that copy and uses the suite's frozen uv dependency lock and the reference Python
-version. The reference checkout stays untouched. Unknown selectors, overlaps and
-unclassified tests fail before starting a server.
+The runner copies the pinned suite to a temporary directory, applies the launcher
+and asynchronous test-synchronization patch to that copy, and uses the suite's
+frozen uv dependency lock and the reference Python version. The trace-correlation
+story waits for all expected scopes to flush within its existing polling deadline.
+The mental-model placeholder story drains its queued refresh after checking the
+placeholder, before the next story replaces shared stub rules. Both retain the
+original assertions. The reference checkout stays untouched. Unknown selectors,
+overlaps and unclassified tests fail before starting a server.
 
 Run `make systest` with a disposable database URL and checksum-pinned text2date
 weights. To inspect or shard the inventory, use the same runner.
@@ -144,6 +148,8 @@ Run Rust checks with the workspace-pinned Rust 1.100.1 toolchain.
    schema parity (doc 02 §8).
 3. `make coverage-live` runs the ordinary and live PostgreSQL suites with the same
    instrumented all-feature workspace build and publishes a coverage summary and HTML.
+   Instrumented tests run serially to keep process-wide descriptor-count measurements
+   independent of concurrently opening and closing descriptors.
    `make test-live` runs the live suite without instrumentation. Timing-only benchmarks
    and local models requiring supplied assets are outside the ordinary live suite.
    `scripts/live_test_args.py --report` audits the exact ignored-test names and keeps

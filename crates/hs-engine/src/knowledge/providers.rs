@@ -1,7 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hs_core::{Error, RequestContext, Result};
+use hs_models::{
+    embed::{check_vectors, decode_indexed_vectors, normalize_vector},
+    http::ModelHttp,
+};
 use hs_store::knowledge::KnowledgeCandidate;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{KnowledgeSearch, MemoryEngine, passages::Draft};
@@ -54,126 +57,98 @@ fn image_mime(data: &[u8]) -> &'static str {
         "image/jpeg"
     }
 }
-#[allow(clippy::cast_possible_truncation)] // The provider vector is represented by f32; normalized finite values are bounded by one.
 fn normalized(
-    vectors: Vec<Vec<f32>>,
+    mut vectors: Vec<Vec<f32>>,
     expected: usize,
     dimensions: Option<i64>,
 ) -> Result<Vec<Vec<f32>>> {
-    if vectors.len() != expected {
-        return Err(Error::Upstream(
-            "Incorrect number of knowledge embeddings".into(),
-        ));
-    }
-    let width = vectors.first().map_or(0, Vec::len);
-    if width == 0 || dimensions.is_some_and(|d| usize::try_from(d).ok() != Some(width)) {
+    let width = dimensions.map_or_else(
+        || vectors.first().map_or(0, Vec::len),
+        |d| usize::try_from(d).unwrap_or_default(),
+    );
+    if width == 0 {
         return Err(Error::Upstream(
             "Invalid knowledge embedding dimensions".into(),
         ));
     }
-    vectors
-        .into_iter()
-        .map(|mut v| {
-            if v.len() != width || v.iter().any(|x| !x.is_finite()) {
-                return Err(Error::Upstream("Invalid knowledge embedding vector".into()));
-            }
-            let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-            if norm > 0.0 {
-                for x in &mut v {
-                    *x = (f64::from(*x) / norm) as f32;
-                }
-            }
-            Ok(v)
-        })
-        .collect()
-}
-#[derive(Deserialize)]
-struct IndexedVector {
-    index: usize,
-    embedding: Vec<f32>,
-}
-#[derive(Deserialize)]
-struct IndexedVectors {
-    data: Vec<IndexedVector>,
-}
-fn indexed(value: Value) -> Result<Vec<Vec<f32>>> {
-    let mut decoded: IndexedVectors = serde_json::from_value(value)
-        .map_err(|e| Error::Upstream(format!("Invalid knowledge embedding response: {e}")))?;
-    decoded.data.sort_by_key(|row| row.index);
-    if decoded
-        .data
-        .iter()
-        .enumerate()
-        .any(|(i, row)| row.index != i)
-    {
-        return Err(Error::Upstream(
-            "Invalid knowledge embedding indices".into(),
-        ));
+    check_vectors(&vectors, expected, width)?;
+    for vector in &mut vectors {
+        normalize_vector(vector);
     }
-    Ok(decoded.data.into_iter().map(|row| row.embedding).collect())
+    Ok(vectors)
 }
+
+#[derive(Clone, Copy)]
+enum KnowledgeEndpoint {
+    Embedding,
+    Rerank,
+}
+
 impl MemoryEngine {
-    async fn knowledge_http(&self) -> Result<&reqwest::Client> {
-        self.knowledge_client
-            .get_or_try_init(|| async {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(120))
-                    .connect_timeout(std::time::Duration::from_secs(15))
-                    .build()
-                    .map_err(|_| {
-                        Error::Upstream("Could not initialize knowledge HTTP client".into())
-                    })
-            })
-            .await
-    }
+    // D-108: use the same bounded model transport as the memory providers.
     async fn knowledge_post(
         &self,
+        endpoint: KnowledgeEndpoint,
         url: &str,
-        key: Option<&str>,
         body: Value,
-        gemini: bool,
         ctx: &RequestContext,
     ) -> Result<Value> {
-        let _permit = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),permit=self.knowledge_slots.acquire()=>permit.map_err(|_|Error::Cancelled)?};
-        let mut req = self.knowledge_http().await?.post(url).json(&body);
-        if let Some(key) = key.filter(|k| !k.is_empty()) {
-            req = if gemini {
-                req.header("x-goog-api-key", key)
-            } else {
-                req.bearer_auth(key)
-            };
-        }
-        let response = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),result=req.send()=>result.map_err(|_|Error::Upstream("Knowledge provider request failed".into()))?};
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::Upstream(format!(
-                "Knowledge provider returned HTTP {status}"
-            )));
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > 64 * 1024 * 1024)
-        {
-            return Err(Error::Upstream(
-                "Knowledge provider response too large".into(),
-            ));
-        }
-        let mut response = response;
-        let mut data = Vec::new();
-        loop {
-            let chunk = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),result=response.chunk()=>result.map_err(|_|Error::Upstream("Knowledge provider response failed".into()))?};
-            let Some(chunk) = chunk else {
-                break;
-            };
-            if chunk.len() > 64 * 1024 * 1024usize - data.len() {
-                return Err(Error::Upstream(
-                    "Knowledge provider response too large".into(),
-                ));
+        use std::time::Duration;
+        let config = &self.config;
+        let (cell, provider, key, retries, gemini) = match endpoint {
+            KnowledgeEndpoint::Embedding => (
+                &self.knowledge_embedding_client,
+                "knowledge embedding",
+                config.kb_embeddings_api_key.as_deref(),
+                config.embeddings_max_retries,
+                config.kb_embeddings_provider == "gemini",
+            ),
+            KnowledgeEndpoint::Rerank => (
+                &self.knowledge_reranker_client,
+                "knowledge reranker",
+                config.kb_reranker_api_key.as_deref(),
+                config.reranker_max_retries,
+                false,
+            ),
+        };
+        let client = cell
+            .get_or_try_init(|| async {
+                let client = ModelHttp::new(
+                    provider,
+                    url,
+                    120.0,
+                    config.kb_embeddings_max_in_flight,
+                    retries,
+                )?;
+                if gemini {
+                    client.with_key(
+                        reqwest::header::HeaderName::from_static("x-goog-api-key"),
+                        "",
+                        key,
+                    )
+                } else {
+                    client.with_bearer(key)
+                }
+            })
+            .await?;
+        let _permit = tokio::select! {
+            () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+            permit = self.knowledge_slots.acquire() => permit.map_err(|_| Error::Cancelled)?,
+        };
+        let path = if url.ends_with('/') { "/" } else { "" };
+        let result = tokio::select! {
+            () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(120), client.post_json(path, &body)) => {
+                result.map_err(|_| Error::Upstream("Knowledge provider request timed out".into()))?
+            },
+        };
+        // Upstream credential or input rejection belongs to the configured service.
+        result.map_err(|error| match error {
+            Error::Rejected { status, .. } => {
+                Error::Upstream(format!("Knowledge provider returned HTTP {status}"))
             }
-            data.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&data)
-            .map_err(|_| Error::Upstream("Invalid knowledge provider JSON".into()))
+            error => error,
+        })
     }
     pub(super) async fn embed_knowledge_passages(
         &self,
@@ -262,7 +237,6 @@ impl MemoryEngine {
     ) -> Result<Vec<Vec<f32>>> {
         let config = &self.config;
         let provider = config.kb_embeddings_provider.as_str();
-        let key = config.kb_embeddings_api_key.as_deref();
         let dimensions = config.kb_embeddings_dimensions;
         let default_model=match provider{
             "gemini"=>"gemini-embedding-2","voyage"=>"voyage-multimodal-3.5","cohere"=>"embed-v4.0",
@@ -344,7 +318,7 @@ impl MemoryEngine {
                     req
                 }).collect();
                 let payload = self
-                    .knowledge_post(&url, key, json!({"requests":requests}), true, ctx)
+                    .knowledge_post(KnowledgeEndpoint::Embedding, &url, json!({"requests":requests}), ctx)
                     .await?;
                 usage.merge(knowledge_usage(&payload));
                 let rows = payload["embeddings"]
@@ -401,13 +375,13 @@ impl MemoryEngine {
                 if let Some(d) = dimensions {
                     body["output_dimension"] = json!(d);
                 }
-                let payload = self.knowledge_post(&url, key, body, false, ctx).await?;
+                let payload = self.knowledge_post(KnowledgeEndpoint::Embedding, &url, body, ctx).await?;
                 usage.merge(knowledge_usage(&payload));
                 if cohere {
                     serde_json::from_value(payload["embeddings"]["float"].clone())
                         .map_err(|_| Error::Upstream("Invalid Cohere vectors".into()))?
                 } else {
-                    indexed(payload)?
+                    decode_indexed_vectors(payload)?
                 }
             }
             _ => {
@@ -434,9 +408,9 @@ impl MemoryEngine {
                     if let Some(d) = dimensions {
                         body["dimensions"] = json!(d);
                     }
-                    let payload=self.knowledge_post(&url,key,body,false,ctx).await?;
+                    let payload=self.knowledge_post(KnowledgeEndpoint::Embedding,&url,body,ctx).await?;
                     usage.merge(knowledge_usage(&payload));
-                    vectors=indexed(payload)?;
+                    vectors=decode_indexed_vectors(payload)?;
                 } else {
                     for input in inputs {
                         let mut content = Vec::new();
@@ -460,9 +434,9 @@ impl MemoryEngine {
                         if let Some(d) = dimensions {
                             body["dimensions"] = json!(d);
                         }
-                        let payload=self.knowledge_post(&url,key,body,false,ctx).await?;
+                        let payload=self.knowledge_post(KnowledgeEndpoint::Embedding,&url,body,ctx).await?;
                         usage.merge(knowledge_usage(&payload));
-                        let result=indexed(payload)?;
+                        let result=decode_indexed_vectors(payload)?;
                         if result.len() != 1 {
                             return Err(Error::Upstream(
                                 "Invalid number of media embeddings".into(),
@@ -576,10 +550,9 @@ impl MemoryEngine {
         });
         let response = self
             .knowledge_post(
+                KnowledgeEndpoint::Rerank,
                 url,
-                self.config.kb_reranker_api_key.as_deref(),
                 json!({"model":model,"query":query,"documents":docs,"top_n":count}),
-                false,
                 ctx,
             )
             .await?;

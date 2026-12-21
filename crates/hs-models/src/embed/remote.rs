@@ -546,6 +546,15 @@ struct IndexedResponse {
     usage: Option<IndexedUsage>,
 }
 
+/// Decode indexed provider vectors, rejecting missing or duplicate indices.
+/// # Errors
+/// Propagates malformed vectors or response shape errors.
+pub fn decode_indexed_vectors(value: serde_json::Value) -> Result<Vec<Vec<f32>>> {
+    serde_json::from_value::<IndexedResponse>(value)
+        .map_err(|error| Error::Upstream(format!("Invalid indexed embedding response: {error}")))?
+        .in_order()
+}
+
 impl IndexedResponse {
     fn in_order(mut self) -> Result<Vec<Vec<f32>>> {
         self.data.sort_unstable_by_key(|item| item.index);

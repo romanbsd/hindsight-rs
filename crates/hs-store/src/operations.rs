@@ -32,11 +32,16 @@ pub(crate) async fn remove_native_operation_files_in(
     rows: &[RetiredOperationFiles],
 ) -> Result<()> {
     let mut keys = Vec::new();
+    let mut cloud_keys = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for row in rows {
         if let Some(key) = &row.export_key
             && crate::validate_scoped_file_key(s, &row.bank_id, key).is_ok()
         {
             keys.push(key.clone());
+            cloud_keys
+                .entry(&row.bank_id)
+                .or_default()
+                .push(key.clone());
         }
         if row.file_conversion {
             keys.push(crate::file_conversion_checkpoint_key(
@@ -45,6 +50,9 @@ pub(crate) async fn remove_native_operation_files_in(
                 row.operation_id,
             ));
         }
+    }
+    for (bank, keys) in cloud_keys {
+        PgStore::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
     }
     if !keys.is_empty() {
         sqlx::query(&format!(

@@ -740,3 +740,7 @@ webhook fixture exercises grouped recipients and insertion; the 512-task/4 MiB
 flush boundary and 32 MiB multi-blob batch boundary need larger fixtures. These
 are remaining coverage gaps. Existing row-level and model-conflict integration
 tests exercise the corresponding ordinary mutation and import replan paths.
+
+### Durable cloud retirement (D-115)
+
+Reference-removing transactions enqueue scoped cloud object keys into migration 0009. The worker claims bounded groups, rechecks the current references and retires objects under the bank advisory session lock, with no open database transaction across remote I/O. Missing objects are successful deletes. Failures leave retryable rows, and new cloud attachment generations protect recreated documents against delayed operations on an earlier object. Explicit disposal of uploaded source files remains a separate lifecycle.

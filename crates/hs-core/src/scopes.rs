@@ -520,3 +520,15 @@ mod pass3_bench {
         }
     }
 }
+/// Canonical engine operation name used to reuse a validated scope across transports.
+#[must_use]
+pub fn canonical_operation(operation: &str) -> &str {
+    match operation {
+        "retain_memories" | "sync_retain" => "retain",
+        "recall_memories" => "recall",
+        "invalidate_memory" => "update_memory",
+        "export_bank_transfer" => "export_documents",
+        "import_bank_transfer" => "import_documents",
+        other => other,
+    }
+}

@@ -44,8 +44,11 @@ pub async fn rename_bank(
     let result = store
         .admin_rename_bank(schema, old, new, false, Some(&keys))
         .await?;
-    if let Err(error) =
-        crate::files::delete_cloud_files(cloud.as_ref(), &result.moved_cloud_keys).await
+    if let Err(error) = store
+        .process_cloud_cleanup(schema, old, &result.moved_cloud_keys, async |keys| {
+            crate::files::delete_cloud_files(cloud.as_ref(), keys).await
+        })
+        .await
     {
         tracing::warn!(%error,"Could not remove old cloud objects; bank references have switched");
     }
@@ -70,18 +73,8 @@ pub async fn repair_bank(
         let cloud = crate::files::cloud_storage(config)?
             .ok_or_else(|| Error::Upstream("Cloud storage unavailable".into()))?;
         store
-            .with_bank_commit(schema, bank, async |tx| {
-                let keys = PgStore::unreferenced_file_keys_in(
-                    tx,
-                    schema,
-                    bank,
-                    &result.retired_cloud_keys,
-                )
-                .await?;
-                for key in &keys {
-                    validate_scoped_file_key(schema, bank, key)?;
-                }
-                crate::files::delete_cloud_files(cloud.as_ref(), &keys).await
+            .process_cloud_cleanup(schema, bank, &result.retired_cloud_keys, async |keys| {
+                crate::files::delete_cloud_files(cloud.as_ref(), keys).await
             })
             .await?;
     }

@@ -1,0 +1,8 @@
+.git
+.codegraph
+.serena
+.env
+.env.*
+target
+hindsight
+**/__pycache__

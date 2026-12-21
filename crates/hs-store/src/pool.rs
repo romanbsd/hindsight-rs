@@ -14,10 +14,12 @@ use crate::{db, schema::Schema};
 /// PostgreSQL transaction passed to repository write steps.
 pub type PgTx = Transaction<'static, Postgres>;
 
-/// Schema-qualified PostgreSQL repositories over one connection pool.
+/// Schema-qualified PostgreSQL repositories with optional replica retrieval.
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
+    read_pool: Option<PgPool>,
+    acquire_timeout: Duration,
     pub(crate) telemetry: Arc<hs_core::telemetry::Telemetry>,
     pub(crate) observability: Arc<crate::observability::ObservabilityWriter>,
     runtime_monitor: Arc<Mutex<Option<hs_core::telemetry::RuntimeMonitor>>>,
@@ -49,6 +51,7 @@ struct SessionSettings {
     statement_timeout_ms: i64,
     parallel_workers: Option<i64>,
     trigram_threshold: f64,
+    cloud_files: bool,
 }
 
 impl SessionSettings {
@@ -59,16 +62,53 @@ impl SessionSettings {
                     set_config('pg_trgm.similarity_threshold', $2, false),
                     CASE WHEN $3::text IS NOT NULL THEN
                          set_config('max_parallel_workers_per_gather', $3, false)
-                    END, CASE WHEN $4::text IS NOT NULL THEN set_config('hindsight.embedding_model',$4,false) END",
+                    END, CASE WHEN $4::text IS NOT NULL THEN set_config('hindsight.embedding_model',$4,false) END,
+                    set_config('hindsight.cloud_files',$5,false)",
         )
         .bind(self.statement_timeout_ms.to_string())
         .bind(self.trigram_threshold.to_string())
         .bind(self.parallel_workers.map(|workers| workers.to_string()))
         .bind(model)
+        .bind(if self.cloud_files { "on" } else { "off" })
         .execute(conn)
         .await?;
         Ok(())
     }
+}
+
+async fn connect_pool(
+    connection: PgConnectOptions,
+    limits: (u32, u32),
+    acquire_timeout: Duration,
+    settings: SessionSettings,
+    reapply: bool,
+    model: Option<&str>,
+) -> Result<PgPool> {
+    let (min, max) = limits;
+    let connect_model = model.map(Arc::<str>::from);
+    let acquire_model = connect_model.clone();
+    let pool = PgPoolOptions::new()
+        .min_connections(min)
+        .max_connections(max)
+        .acquire_timeout(acquire_timeout)
+        .after_connect(move |conn, _| {
+            let model = connect_model.clone();
+            Box::pin(async move { settings.apply(conn, model.as_deref()).await })
+        })
+        .before_acquire(move |conn, _| {
+            let model = acquire_model.clone();
+            Box::pin(async move {
+                if reapply {
+                    settings.apply(conn, model.as_deref()).await?;
+                }
+                Ok(true)
+            })
+        })
+        .connect_with(connection)
+        .await
+        .map_err(db)?;
+    require_postgres_18(&mut *pool.acquire().await.map_err(db)?).await?;
+    Ok(pool)
 }
 
 impl PgStore {
@@ -144,38 +184,50 @@ impl PgStore {
                 .ok_or_else(invalid)?,
             parallel_workers: config.db_max_parallel_workers_per_gather,
             trigram_threshold: config.entity_trgm_similarity_threshold,
+            cloud_files: config.file_storage_type != "native",
         };
+        let acquire_timeout = Duration::from_secs(acquire);
         let reapply = config.db_session_setup_on_acquire;
-        let connect_model = model.map(std::sync::Arc::<str>::from);
-        let acquire_model = connect_model.clone();
-        let pool = PgPoolOptions::new()
-            .min_connections(min)
-            .max_connections(max)
-            .acquire_timeout(Duration::from_secs(acquire))
-            .after_connect(move |conn, _| {
-                let model = connect_model.clone();
-                Box::pin(async move { settings.apply(conn, model.as_deref()).await })
-            })
-            .before_acquire(move |conn, _| {
-                let model = acquire_model.clone();
-                Box::pin(async move {
-                    if reapply {
-                        settings.apply(conn, model.as_deref()).await?;
-                    }
-                    Ok(true)
-                })
-            })
-            .connect_with(connection)
-            .await
-            .map_err(db)?;
-        let mut conn = pool.acquire().await.map_err(db)?;
-        require_postgres_18(&mut conn).await?;
-        drop(conn);
+        let pool = connect_pool(
+            connection,
+            (min, max),
+            acquire_timeout,
+            settings,
+            reapply,
+            model,
+        )
+        .await?;
+        let read_pool = if let Some(url) = config
+            .read_database_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+        {
+            let min = u32::try_from(config.read_db_pool_min_size).map_err(|_| invalid())?;
+            let max = u32::try_from(config.read_db_pool_max_size).map_err(|_| invalid())?;
+            if max == 0 || min > max {
+                return Err(invalid());
+            }
+            Some(
+                connect_pool(
+                    url.parse().map_err(db)?,
+                    (min, max),
+                    acquire_timeout,
+                    settings,
+                    reapply,
+                    model,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let telemetry = Arc::new(hs_core::telemetry::Telemetry::new(config)?);
         let observability =
             crate::observability::ObservabilityWriter::start(pool.clone(), telemetry.clone());
         Ok(Self {
             pool,
+            read_pool,
+            acquire_timeout,
             telemetry,
             observability,
             runtime_monitor: Arc::new(Mutex::new(None)),
@@ -334,10 +386,42 @@ impl PgStore {
     }
 
     pub(crate) async fn acquire(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        self.acquire_from(&self.pool).await
+    }
+
+    /// D-113: only candidate retrieval uses the optional read pool; final hydration and
+    /// authorization use the primary to enforce current visibility and deletion state.
+    pub(crate) async fn acquire_recall(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        self.acquire_from(self.read_pool.as_ref().unwrap_or(&self.pool))
+            .await
+    }
+
+    /// Verify that the configured replica can serve recall queries.
+    /// # Errors
+    /// Propagates acquisition or database errors from the secondary pool.
+    pub async fn ping_recall_replica(&self) -> Result<()> {
+        if let Some(pool) = &self.read_pool {
+            let mut connection = self.acquire_from(pool).await?;
+            sqlx::query("SELECT 1")
+                .execute(&mut *connection)
+                .await
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    async fn acquire_from(&self, pool: &PgPool) -> Result<sqlx::pool::PoolConnection<Postgres>> {
         let _metric = self.telemetry.pool_wait();
         let start = std::time::Instant::now();
+        // D-023: bound all acquisition attempts and backoff by one configured deadline.
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.acquire_timeout)
+            .ok_or_else(|| Error::BadRequest("Invalid PostgreSQL acquire timeout".into()))?;
         for attempt in 0.. {
-            match self.pool.acquire().await {
+            let result = tokio::time::timeout_at(deadline, pool.acquire())
+                .await
+                .map_err(|_| db(sqlx::Error::PoolTimedOut))?;
+            match result {
                 Ok(connection) => {
                     if start.elapsed() > Duration::from_secs(1) {
                         tracing::warn!(elapsed = ?start.elapsed(), "Slow PostgreSQL connection acquisition");
@@ -347,8 +431,12 @@ impl PgStore {
                 Err(error) if attempt < 3 && transient_acquire(&error) => {
                     let ceiling = 500_u64 << attempt;
                     let jitter = u64::from(uuid::Uuid::new_v4().as_u128().to_le_bytes()[0]);
-                    tokio::time::sleep(Duration::from_millis(ceiling / 2 + ceiling * jitter / 512))
+                    let delay = Duration::from_millis(ceiling / 2 + ceiling * jitter / 512);
+                    tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + delay))
                         .await;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(db(error));
+                    }
                 }
                 Err(error) => return Err(db(error)),
             }
@@ -420,4 +508,51 @@ pub(crate) async fn require_postgres_18(conn: &mut PgConnection) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 18 with pgvector"]
+    async fn configured_recall_pool_is_distinct_and_primary_remains_writable() {
+        let url = std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap();
+        let replica = format!(
+            "{url}{}application_name=hs_test_recall_replica",
+            if url.contains('?') { "&" } else { "?" }
+        );
+        let config = HindsightConfig {
+            database_url: Some(url),
+            read_database_url: Some(replica),
+            db_pool_min_size: 0,
+            read_db_pool_min_size: 0,
+            read_db_pool_max_size: 2,
+            ..Default::default()
+        };
+        let store = PgStore::connect(&config).await.unwrap();
+        let primary: String = sqlx::query_scalar("SELECT current_setting('application_name')")
+            .fetch_one(&mut *store.acquire().await.unwrap())
+            .await
+            .unwrap();
+        let secondary: String = sqlx::query_scalar("SELECT current_setting('application_name')")
+            .fetch_one(&mut *store.acquire_recall().await.unwrap())
+            .await
+            .unwrap();
+        assert_ne!(primary, secondary);
+        assert_eq!(secondary, "hs_test_recall_replica");
+        assert_eq!(
+            store
+                .read_pool
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
+        store.ping_recall_replica().await.unwrap();
+        store.shutdown_observability().await.unwrap();
+        store.read_pool.as_ref().unwrap().close().await;
+        store.pool.close().await;
+    }
 }

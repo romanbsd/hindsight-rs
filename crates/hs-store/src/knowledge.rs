@@ -417,6 +417,7 @@ impl PgStore {
             .execute(&mut **tx)
             .await
             .map_err(db)?;
+            Self::queue_cloud_cleanup_in(tx, s, bank, keys).await?;
         }
         Ok(())
     }
@@ -464,6 +465,7 @@ impl PgStore {
             if !retired.is_empty(){
                 sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))).bind(&retired).execute(&mut **tx).await.map_err(db)?;
             }
+            Self::queue_cloud_cleanup_in(tx,s,bank,&retired).await?;
             let tokens:i64=passages.iter().map(|row|i64::try_from(row.tokens).unwrap_or(i64::MAX)).fold(0,i64::saturating_add);
             sqlx::query(&format!("UPDATE {table} SET status='ready',error=NULL,passage_count=$3,content_tokens=$4,updated_at=now() WHERE bank_id=$1 AND document_id=$2")).bind(bank).bind(&source.document_id).bind(i32::try_from(passages.len()).map_err(anyhow::Error::from)?).bind(tokens).execute(&mut **tx).await.map_err(db)?;
             Ok((true,retired))
@@ -486,6 +488,7 @@ impl PgStore {
             let changed=sqlx::query(&format!("UPDATE {table} SET status='failed',error=$5,storage_key=NULL,updated_at=now() WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4")).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).bind(message).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0;
             if changed {
                 sqlx::query(&format!("DELETE FROM {} WHERE storage_key=$1",s.qualify("file_storage"))).bind(&source.storage_key).execute(&mut **tx).await.map_err(db)?;
+                Self::queue_cloud_cleanup_in(tx,s,bank,std::slice::from_ref(&source.storage_key)).await?;
             }
             Ok(changed)
         }).await
@@ -510,6 +513,7 @@ impl PgStore {
             let Some(key)=deleted else{return Ok(None);};
             keys.extend(key);
             if !keys.is_empty(){sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))).bind(&keys).execute(&mut **tx).await.map_err(db)?;}
+            Self::queue_cloud_cleanup_in(tx,s,bank,&keys).await?;
             Ok(Some(keys))
         }).await
     }
@@ -524,6 +528,7 @@ impl PgStore {
             if result.rows_affected()==0 {return Err(Error::NotFound(format!("Knowledge bank '{bank}' not found")));}
             sqlx::query(&format!("DELETE FROM {} WHERE bank_id=$1",s.qualify("llm_requests"))).bind(bank).execute(&mut **tx).await.map_err(db)?;
             sqlx::query(&format!("DELETE FROM {} WHERE starts_with(storage_key,$1)",s.qualify("file_storage"))).bind(crate::file_key_prefix(s,bank)).execute(&mut **tx).await.map_err(db)?;
+            Self::queue_cloud_cleanup_in(tx,s,bank,&keys).await?;
             Ok(keys)
         }).await
     }
@@ -580,7 +585,10 @@ impl PgStore {
                 WHERE v.bank_id=i.bank AND vector_dims(v.embedding)=i.dims
                 GROUP BY v.document_id,v.idx,v.role
             ), roles AS (
-                SELECT document_id,idx,jsonb_object_agg(role,value) AS scores FROM role_best WHERE value IS NOT NULL GROUP BY document_id,idx
+                SELECT document_id,idx,max(value) FILTER (WHERE role='band') AS band,
+                    max(value) FILTER (WHERE role IN ('unit','page_text','sentence')) AS text_score,
+                    max(value) FILTER (WHERE role='window') AS window_score
+                FROM role_best GROUP BY document_id,idx
             ), counts AS (SELECT count(*)::float8 AS n FROM scoped),
             freq AS (
                 SELECT term,count(*)::float8 AS df FROM scoped p CROSS JOIN input i CROSS JOIN LATERAL unnest(i.words) term
@@ -592,15 +600,14 @@ impl PgStore {
                 SELECT term,value FROM idf WHERE value>=least(0.5*(SELECT max(value) FROM idf),2.0)
             ), base AS (
                 SELECT p.document_id,p.idx,p.has_text,COALESCE(CASE WHEN vector_dims(p.embedding)=i.dims THEN NULLIF(1-(p.embedding <=> i.query),'NaN'::float8) END,0) AS primary_score,
-                    coalesce(roles.scores,'{{}}'::jsonb) AS role_scores,
+                    roles.band,roles.text_score,roles.window_score,
                     coalesce((SELECT sum(value) FROM terms WHERE p.search_vector @@ to_tsquery('simple',quote_literal(term))),0)::float8 AS keyword_score
                 FROM scoped p CROSS JOIN input i LEFT JOIN roles USING(document_id,idx)
             ), sides AS (
-                SELECT base.*, CASE WHEN role_scores ? 'band' THEN (primary_score+(role_scores->>'band')::float8)/2 ELSE primary_score END AS image_score,
-                       greatest((role_scores->>'unit')::float8,(role_scores->>'page_text')::float8,(role_scores->>'sentence')::float8) AS text_score
+                SELECT base.*, CASE WHEN band IS NOT NULL THEN (primary_score+band)/2 ELSE primary_score END AS image_score
                 FROM base
             ), scored AS (
-                SELECT sides.*,CASE WHEN role_scores ? 'window' THEN greatest(primary_score,(role_scores->>'window')::float8)
+                SELECT sides.*,CASE WHEN window_score IS NOT NULL THEN greatest(primary_score,window_score)
                     WHEN text_score IS NULL THEN image_score ELSE (1-i.text_weight)*image_score+i.text_weight*text_score END AS vector_score
                 FROM sides CROSS JOIN input i
             ), prior AS (
@@ -615,10 +622,12 @@ impl PgStore {
                 SELECT normalized.*,CASE WHEN i.keyword_weight<=0 OR max_key<=0 THEN document_score WHEN has_text THEN (1-i.keyword_weight)*dense+i.keyword_weight*lexical ELSE dense END AS ranking_score
                 FROM normalized CROSS JOIN input i ORDER BY ranking_score DESC,document_id,idx LIMIT "));
         q.push_bind(limit);
-        q.push(format!(") SELECT r.document_id,d.filename,d.media_type,d.tags,r.idx,p.text,p.page,p.start_ms,p.end_ms,p.media_key,r.vector_score,r.keyword_score,r.primary_score,r.role_scores,r.document_score,r.ranking_score,
+        q.push(format!("), ranked_roles AS (
+            SELECT v.document_id,v.idx,jsonb_object_agg(v.role,v.value) AS scores FROM role_best v JOIN ranked r USING(document_id,idx) WHERE v.value IS NOT NULL GROUP BY v.document_id,v.idx
+        ) SELECT r.document_id,d.filename,d.media_type,d.tags,r.idx,p.text,p.page,p.start_ms,p.end_ms,p.media_key,r.vector_score,r.keyword_score,r.primary_score,coalesce(rr.scores,'{{}}'::jsonb) AS role_scores,r.document_score,r.ranking_score,
             CASE WHEN i.trace THEN coalesce((SELECT jsonb_object_agg(term,value) FROM terms),'{{}}'::jsonb) ELSE '{{}}'::jsonb END AS keyword_terms
             FROM ranked r CROSS JOIN input i JOIN {passages} p ON p.bank_id=i.bank AND p.document_id=r.document_id AND p.idx=r.idx
-            JOIN {docs} d ON d.bank_id=i.bank AND d.document_id=r.document_id ORDER BY r.ranking_score DESC,r.document_id,r.idx"));
+            JOIN {docs} d ON d.bank_id=i.bank AND d.document_id=r.document_id LEFT JOIN ranked_roles rr ON rr.document_id=r.document_id AND rr.idx=r.idx ORDER BY r.ranking_score DESC,r.document_id,r.idx"));
         q.build_query_as().fetch_all(&mut *conn).await.map_err(db)
     }
     /// Read the requested candidate windows in one query.

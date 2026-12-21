@@ -474,19 +474,77 @@ pub(crate) struct OperationPolicy {
     pub write: bool,
     pub creates: bool,
     pub precheck: Option<&'static str>,
+    pub audit_action: Option<&'static str>,
     scope: ScopedAccess,
 }
 
+// Reference HTTP @audited decorator actions, keyed by OpenAPI operation id.
+fn http_audit_action(name: &'static str) -> Option<&'static str> {
+    Some(match name {
+        "recall_memories" => "recall",
+        "retain_memories" => "retain",
+        "create_or_update_bank" => "create_bank",
+        "create_knowledge_folder" => "create_page_folder",
+        "create_knowledge_page" => "create_page",
+        "update_knowledge_node" => "update_page_node",
+        "delete_knowledge_node" => "delete_page_node",
+        "trigger_consolidation" => "consolidation",
+        "clear_bank_memories" => "clear_memories",
+        name @ ("update_memory"
+        | "reflect"
+        | "create_mental_model"
+        | "refresh_mental_model"
+        | "dry_run_refresh_mental_model"
+        | "clear_mental_model"
+        | "update_mental_model"
+        | "delete_mental_model"
+        | "create_page_folder"
+        | "create_page"
+        | "update_page_node"
+        | "delete_page_node"
+        | "create_directive"
+        | "update_directive"
+        | "delete_directive"
+        | "reprocess_document"
+        | "update_document"
+        | "delete_documents"
+        | "delete_document"
+        | "cancel_operation"
+        | "retry_operation"
+        | "delete_operation"
+        | "create_bank_alias"
+        | "set_bank_alias_primary"
+        | "delete_bank_alias"
+        | "update_bank"
+        | "delete_bank"
+        | "import_bank_template"
+        | "import_documents"
+        | "import_bank_transfer"
+        | "clone_bank"
+        | "clear_observations"
+        | "recover_consolidation"
+        | "clear_memory_observations"
+        | "update_bank_config"
+        | "reset_bank_config"
+        | "create_webhook"
+        | "delete_webhook"
+        | "update_webhook"
+        | "file_retain") => name,
+        _ => return None,
+    })
+}
+
 impl OperationPolicy {
+    #[allow(clippy::too_many_lines)] // Keep the endpoint policy table together.
     pub fn new(name: &'static str, write_default: bool) -> Self {
-        let precheck = match name {
+        let precheck = match hs_core::scopes::canonical_operation(name) {
             "create_mental_model" => Some("mental_model_create"),
             "dry_run_extract_memories" => Some("dry_run_extract"),
             "file_retain" => Some("files_retain"),
-            "recall" | "recall_memories" => Some("recall"),
+            "recall" => Some("recall"),
             "reflect" => Some("reflect"),
             "refresh_mental_model" => Some("mental_model_refresh"),
-            "retain" | "retain_memories" | "sync_retain" => Some("retain"),
+            "retain" => Some("retain"),
             _ => None,
         };
         let (write, creates, scope) = match name {
@@ -562,6 +620,9 @@ impl OperationPolicy {
             | "clone_bank"
             | "get_bank"
             | "get_bank_stats"
+            | "get_session"
+            | "list_sessions"
+            | "search_sessions"
             | "get_operation"
             | "list_operations"
             | "preview_prompt"
@@ -574,6 +635,7 @@ impl OperationPolicy {
             write,
             creates,
             precheck,
+            audit_action: http_audit_action(name),
             scope,
         }
     }

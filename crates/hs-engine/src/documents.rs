@@ -70,7 +70,7 @@ impl MemoryEngine {
             .await?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let (deleted, keys) = self
+        let (deleted, _) = self
             .store
             .delete_document_counted_with_files_configured(
                 &schema,
@@ -80,9 +80,6 @@ impl MemoryEngine {
                 Some(config.enable_observations),
             )
             .await?;
-        if deleted.is_some() {
-            self.cleanup_unreferenced_files(bank, &keys, &ctx).await;
-        }
         if deleted.as_ref().is_some_and(|ids| !ids.is_empty())
             && config.enable_auto_consolidation
             && let Err(error) = self
@@ -199,8 +196,7 @@ impl MemoryEngine {
                     &ctx,
                 )
                 .await?;
-            let keys = std::mem::take(&mut progress.retired_files);
-            self.cleanup_unreferenced_files(bank, &keys, &ctx).await;
+            progress.retired_files.clear();
             if !progress.pending {
                 break progress;
             }

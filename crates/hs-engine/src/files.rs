@@ -63,6 +63,8 @@ pub struct FileRetainRequest {
 struct FileTask {
     document_id: String,
     storage_key: String,
+    #[serde(default)]
+    source_byte_size: Option<usize>,
     original_filename: String,
     content_type: String,
     parser: Vec<String>,
@@ -202,7 +204,6 @@ async fn read_cloud_file(
     expected: usize,
     ctx: &RequestContext,
 ) -> Result<Bytes> {
-    use futures_util::StreamExt as _;
     ctx.check_cancelled()?;
     let result = match cloud.get(&Path::from(key)).await {
         Ok(result) => result,
@@ -216,9 +217,21 @@ async fn read_cloud_file(
             "Invalid transfer archive: attachment bytes, document or metadata mismatch".into(),
         ));
     }
+    read_cloud_result(result, expected, ctx).await
+}
+
+async fn read_cloud_result(
+    result: object_store::GetResult,
+    expected: usize,
+    ctx: &RequestContext,
+) -> Result<Bytes> {
+    use futures_util::StreamExt as _;
     let mut chunks = result.into_stream();
     let mut bytes = bytes::BytesMut::with_capacity(expected);
-    while let Some(chunk) = chunks.next().await {
+    while let Some(chunk) = tokio::select! {
+        () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+        chunk = chunks.next() => chunk,
+    } {
         let chunk = chunk.map_err(storage_error)?;
         if chunk.len() > expected.saturating_sub(bytes.len()) {
             return Err(Error::BadRequest(
@@ -412,24 +425,45 @@ impl MemoryEngine {
         key: &str,
         ctx: &RequestContext,
     ) -> Result<Option<Bytes>> {
+        self.load_bank_bytes_bounded(bank, key, 512 * 1024 * 1024, ctx)
+            .await
+    }
+
+    pub(crate) async fn load_bank_bytes_bounded(
+        &self,
+        bank: &str,
+        key: &str,
+        limit: usize,
+        ctx: &RequestContext,
+    ) -> Result<Option<Bytes>> {
         ctx.check_cancelled()?;
         let s = self.schema(ctx)?;
         check_key(&s, bank, key)?;
         if let Some(cloud) = self.cloud_files().await? {
-            let result = match cloud.get(&Path::from(key)).await {
+            let path = Path::from(key);
+            let result = match tokio::select! {
+                () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                result = cloud.get(&path) => result,
+            } {
                 Ok(result) => result,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
                 Err(err) => return Err(storage_error(err)),
             };
             // Refuse unexpectedly oversized objects before allocating a body.
-            if result.meta.size > 512 * 1024 * 1024 {
-                return Err(Error::BadRequest(
-                    "Stored file exceeds the maximum supported size".into(),
-                ));
-            }
-            Ok(Some(result.bytes().await.map_err(storage_error)?))
+            let expected = usize::try_from(result.meta.size)
+                .ok()
+                .filter(|size| *size <= limit)
+                .ok_or_else(|| {
+                    Error::BadRequest("Stored file exceeds the maximum supported size".into())
+                })?;
+            Ok(Some(read_cloud_result(result, expected, ctx).await?))
         } else {
-            Ok(self.store.get_file(&s, key).await?.map(Bytes::from))
+            let limit = i64::try_from(limit)
+                .map_err(|_| Error::BadRequest("Invalid file size limit".into()))?;
+            tokio::select! {
+                () = ctx.cancel.cancelled() => Err(Error::Cancelled),
+                result = self.store.get_file_up_to_size(&s, key, limit) => Ok(result?.map(Bytes::from)),
+            }
         }
     }
 
@@ -488,8 +522,8 @@ impl MemoryEngine {
         Ok(())
     }
 
-    /// Best-effort cloud cleanup after the database has removed references.
-    /// Native blobs are removed in the reference-deleting transaction.
+    /// Queue durable cloud cleanup after reference removal (D-115).
+    /// The maintenance worker retries failed or interrupted cleanup independently.
     pub async fn cleanup_unreferenced_files(
         &self,
         bank: &str,
@@ -501,24 +535,55 @@ impl MemoryEngine {
         }
         let cleanup = async {
             let schema = self.schema(ctx)?;
+            // Unpublished staging keys can also come here after a failed prepare.
+            // Reference-delete paths already queued their keys atomically.
             self.store
                 .with_bank_commit(&schema, bank, async |tx| {
-                    let keys = PgStore::unreferenced_file_keys_in(tx, &schema, bank, keys).await?;
-                    for key in &keys {
-                        check_key(&schema, bank, key)?;
-                    }
-                    let cloud = self
-                        .cloud_files()
-                        .await?
-                        .ok_or_else(|| Error::Upstream("Cloud storage unavailable".into()))?;
-                    delete_cloud_files(cloud.as_ref(), &keys).await
+                    PgStore::queue_cloud_cleanup_in(tx, &schema, bank, keys).await
                 })
                 .await
         }
         .await;
         if let Err(error) = cleanup {
-            tracing::warn!(%error, "Could not remove unreferenced cloud files");
+            tracing::warn!(%error, "Could not schedule unreferenced cloud files");
         }
+    }
+
+    async fn process_cloud_cleanup(
+        &self,
+        schema: &Schema<'_>,
+        bank: &str,
+        keys: &[String],
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        ctx.check_cancelled()?;
+        let cloud = self
+            .cloud_files()
+            .await?
+            .ok_or_else(|| Error::Upstream("Cloud storage unavailable".into()))?;
+        self.store
+            .process_cloud_cleanup(schema, bank, keys, async |safe| {
+                ctx.check_cancelled()?;
+                // Finish every started remote deletion before releasing the bank lock.
+                delete_cloud_files(cloud.as_ref(), safe).await
+            })
+            .await
+    }
+
+    pub(crate) async fn reconcile_cloud_cleanup(
+        &self,
+        schema: &Schema<'_>,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        for (bank, keys) in self.store.due_cloud_cleanup(schema).await? {
+            for batch in keys.chunks(4) {
+                ctx.check_cancelled()?;
+                if let Err(error) = self.process_cloud_cleanup(schema, &bank, batch, ctx).await {
+                    tracing::warn!(%error,"Cloud object retirement will retry");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Retrieve bytes of an attachment referenced by a visible committed document.
@@ -682,7 +747,12 @@ impl MemoryEngine {
             .filter(|claim| claim.operation_id == op.operation_id)
             .ok_or(Error::Cancelled)?;
         let bytes = self
-            .load_bank_bytes(bank, &task.storage_key, ctx)
+            .load_bank_bytes_bounded(
+                bank,
+                &task.storage_key,
+                file_upload_limits(&self.config)?.1,
+                ctx,
+            )
             .await?
             .ok_or_else(|| Error::NotFound("Uploaded file not found".into()))?;
         let (text, parser) = self
@@ -874,6 +944,7 @@ fn prepare_file_jobs(
             let task = FileTask {
                 document_id: document_id.clone(),
                 storage_key: key.clone(),
+                source_byte_size: Some(file.data.len()),
                 original_filename: file.filename,
                 content_type: file.content_type,
                 parser,

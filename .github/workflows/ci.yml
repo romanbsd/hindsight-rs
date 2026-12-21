@@ -3,6 +3,9 @@ name: Rust CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "25 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,6 +28,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: python3 -m unittest discover -s tests -p test_systest_harness.py
       - run: python3 scripts/check_deviations.py
+      - run: python3 scripts/check_config_support.py
       - name: Verify pinned Python golden fixtures
         env:
           OPENBLAS_NUM_THREADS: 1
@@ -33,7 +37,6 @@ jobs:
           uv run --no-project --python "$(cat hindsight/.python-version)"
           --with-requirements scripts/golden/requirements.txt
           python scripts/golden/check_all.py
-      - run: cargo run --locked --bin hindsight-admin -- config-docs --check
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace
@@ -41,6 +44,23 @@ jobs:
       - run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
+  toolchain-compatibility:
+    name: ${{ matrix.os }} Rust ${{ matrix.toolchain }} compatibility
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            toolchain: "1.100.0"
+          - os: macos-latest
+            toolchain: "1.100.1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install '${{ matrix.toolchain }}' --profile minimal
+      - run: rustup run '${{ matrix.toolchain }}' cargo check --locked --workspace --no-default-features
+      - run: rustup run '${{ matrix.toolchain }}' cargo check --locked --workspace --all-features
 
   dependencies:
     name: Dependency audit
@@ -145,15 +165,6 @@ jobs:
           test "$(query 'SELECT version_num FROM alembic_version')" = d8f3b1a6c2e9
           test "$(query 'SELECT count(*) FROM _sqlx_migrations WHERE version=1 AND success')" = 1
 
-  openapi:
-    name: OpenAPI parity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: cargo run --locked --bin hindsight-admin -- openapi > "${RUNNER_TEMP}/openapi.json"
-      - run: python3 scripts/check_openapi.py "${RUNNER_TEMP}/openapi.json"
-
   system-build:
     name: Release binaries and date model parity
     runs-on: ubuntu-latest
@@ -166,6 +177,9 @@ jobs:
           python-version-file: hindsight/.python-version
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo build --locked --release --package hindsight --bins
+      - run: target/release/hindsight-admin config-docs --check
+      - run: target/release/hindsight-admin openapi > "${RUNNER_TEMP}/openapi.json"
+      - run: python3 scripts/check_openapi.py "${RUNNER_TEMP}/openapi.json"
       - name: Install verified text2date weights
         run: |
           weights="$(python3 scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")"
@@ -178,6 +192,7 @@ jobs:
             target/release/hindsight-api
             target/release/hindsight-worker
             target/release/hindsight-admin
+            target/release/hindsight-mcp-local
           retention-days: 1
           if-no-files-found: error
 
@@ -228,4 +243,81 @@ jobs:
         with:
           name: blackbox-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/systest-report
+          retention-days: 7
+
+  control-plane-smoke:
+    needs: system-build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: hindsight
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: hindsight
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U hindsight" --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      HINDSIGHT_STORAGE_TEST_URL: postgresql://hindsight:test@127.0.0.1:5432/hindsight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: hindsight/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: hindsight-release-binaries
+          path: target/release
+      - run: chmod +x target/release/hindsight-api
+      - run: make ui test-ui
+      - run: python3 scripts/smoke-control-plane.py
+
+  real-onnx:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: system-build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: hindsight
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: hindsight
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U hindsight" --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      HINDSIGHT_SYSTEST_DATABASE_URL: postgresql://hindsight:test@127.0.0.1:5432/hindsight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: hindsight/.python-version
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: hindsight-release-binaries
+          path: target/release
+      - run: chmod +x target/release/hindsight-{api,worker,admin}
+      - name: Install pinned CPU ONNX dependencies and verified model snapshots
+        run: |
+          export UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/onnx-venv"
+          uv sync --project hindsight --frozen --package hindsight-api-slim --no-default-groups --no-dev --extra local-onnx --python "$(cat hindsight/.python-version)"
+          export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"
+          runtime="$(python -c 'from pathlib import Path; import onnxruntime; print(next((Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so.*")))')"
+          echo "ORT_DYLIB_PATH=$runtime" >> "$GITHUB_ENV"
+          echo "HINDSIGHT_TEST_ONNX_MODEL_DIR=$(python scripts/fetch-architecture-reranker.py --model e5 --output "${RUNNER_TEMP}/e5")" >> "$GITHUB_ENV"
+          echo "HINDSIGHT_TEST_ONNX_RERANKER_MODEL_DIR=$(python scripts/fetch-architecture-reranker.py --output "${RUNNER_TEMP}/reranker")" >> "$GITHUB_ENV"
+          echo "TEXT2DATE_WEIGHTS=$(python scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")" >> "$GITHUB_ENV"
+      - run: python3 scripts/systest.py --optional-models-only --report-dir "${RUNNER_TEMP}/real-onnx"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-onnx-report
+          path: ${{ runner.temp }}/real-onnx
           retention-days: 7

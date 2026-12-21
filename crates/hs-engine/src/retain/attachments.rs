@@ -103,7 +103,13 @@ fn decode(
     }
     let hash = hex::encode(Sha256::digest(&bytes));
     let short_id = hash[..12].to_owned();
-    let storage_key = crate::files::attachment_key(s, bank, document, &hash);
+    let mut storage_key = crate::files::attachment_key(s, bank, document, &hash);
+    // D-115: a new cloud reference gets a fresh object generation so a
+    // previously interrupted deletion cannot affect a recreated attachment.
+    // The existing write-state lookup continues to reuse committed keys.
+    if config.file_storage_type != "native" {
+        let _ = write!(storage_key, "-{}", uuid::Uuid::new_v4());
+    }
     let record = StoredAttachment {
         bank_id: bank.into(),
         document_id: document.into(),

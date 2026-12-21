@@ -151,7 +151,7 @@ fn require_whole_bank(ctx: &RequestContext) -> Result<()> {
 }
 
 /// Validate knowledge configuration without initializing a local or remote provider.
-/// A default-enabled server can continue serving memory requests before KB is first used.
+/// D-108: the default text provider is usable; reject unsupported local multimodal settings.
 pub(crate) fn validate_config(config: &HindsightConfig) -> Result<()> {
     if !config.enable_kb {
         return Ok(());
@@ -199,12 +199,24 @@ pub(crate) fn validate_config(config: &HindsightConfig) -> Result<()> {
     }
     if !matches!(
         config.kb_embeddings_provider.as_str(),
-        "local" | "text" | "gemini" | "voyage" | "cohere" | "openai"
+        "text" | "gemini" | "voyage" | "cohere" | "openai"
     ) {
         return Err(Error::BadRequest(format!(
             "Unsupported KB_EMBEDDINGS_PROVIDER '{}'",
             config.kb_embeddings_provider
         )));
+    }
+    if config.kb_embeddings_provider == "openai"
+        && (config
+            .kb_embeddings_base_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+            || config
+                .kb_embeddings_model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty()))
+    {
+        return Err(Error::BadRequest("OpenAI-compatible knowledge embedding requires KB_EMBEDDINGS_BASE_URL and KB_EMBEDDINGS_MODEL".into()));
     }
     if config
         .kb_embeddings_modalities
@@ -229,11 +241,13 @@ pub(crate) fn validate_config(config: &HindsightConfig) -> Result<()> {
     }
     for setting in [&config.kb_embeddings_base_url, &config.kb_reranker_url] {
         if let Some(url) = setting.as_deref()
-            && !url::Url::parse(url)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+            && hs_core::config::LlmProvider::OpenAi
+                .http_endpoint(url)
+                .is_err()
         {
             return Err(Error::BadRequest(
-                "Knowledge provider URL must use HTTP(S)".into(),
+                "Knowledge provider URL must use HTTP(S) without credentials, query, or fragment"
+                    .into(),
             ));
         }
     }
@@ -421,26 +435,10 @@ impl MemoryEngine {
             .knowledge_access(bank, "delete_knowledge_bank", true, false, ctx)
             .await?;
         require_whole_bank(&ctx)?;
-        let keys = self
-            .store
+        self.store
             .delete_knowledge_bank(&self.schema(&ctx)?, bank)
             .await?;
-        self.cleanup_knowledge_keys(bank, &keys, &ctx).await;
         Ok(json!({"deleted":true}))
-    }
-    async fn cleanup_knowledge_keys(&self, bank: &str, keys: &[String], ctx: &RequestContext) {
-        if let Ok(Some(cloud)) = self.cloud_files().await
-            && let Ok(s) = self.schema(ctx)
-        {
-            let safe: Vec<_> = keys
-                .iter()
-                .filter(|key| hs_store::validate_scoped_file_key(&s, bank, key).is_ok())
-                .cloned()
-                .collect();
-            if let Err(error) = crate::files::delete_cloud_files(cloud.as_ref(), &safe).await {
-                tracing::warn!(%error,"Could not delete retired knowledge objects");
-            }
-        }
     }
     /// Read or update the bank's typed ingest settings.
     /// # Errors
@@ -557,7 +555,7 @@ impl MemoryEngine {
             if let Err(error) =
                 crate::files::put_cloud_files(backend.as_ref(), &uploads, &ctx).await
             {
-                self.cleanup_knowledge_keys(bank, &staged, &ctx).await;
+                self.cleanup_unreferenced_files(bank, &staged, &ctx).await;
                 return Err(error);
             }
         }
@@ -593,7 +591,9 @@ impl MemoryEngine {
                         }
                     }
                 }
-                if !cloud {
+                if cloud {
+                    PgStore::queue_cloud_cleanup_in(tx, &s, bank, &retired).await?;
+                } else {
                     PgStore::retire_knowledge_files_in(tx, &s, bank, &retired).await?;
                 }
                 let operations = if asynchronous && !accepted.is_empty() {
@@ -604,19 +604,16 @@ impl MemoryEngine {
                 } else {
                     Vec::new()
                 };
-                Ok((accepted, unchanged, retired, operations))
+                Ok((accepted, unchanged, operations))
             })
             .await;
-        let (accepted, unchanged, retired, operations) = match transaction {
+        let (accepted, unchanged, operations) = match transaction {
             Ok(value) => value,
             Err(error) => {
-                self.cleanup_knowledge_keys(bank, &staged, &ctx).await;
+                self.cleanup_unreferenced_files(bank, &staged, &ctx).await;
                 return Err(error);
             }
         };
-        if cloud {
-            self.cleanup_knowledge_keys(bank, &retired, &ctx).await;
-        }
         if !asynchronous && !accepted.is_empty() {
             self.process_sources(bank, &accepted, &settings, &ctx)
                 .await?;
@@ -718,12 +715,6 @@ impl MemoryEngine {
                                 )
                                 .await?
                             {
-                                self.cleanup_knowledge_keys(
-                                    bank,
-                                    std::slice::from_ref(&source.storage_key),
-                                    ctx,
-                                )
-                                .await;
                                 failed.push(format!("'{}': {message}", source.document_id));
                             }
                         }
@@ -1008,16 +999,13 @@ impl MemoryEngine {
         }
         .await;
         match result {
-            Ok((true, retired)) => {
-                self.cleanup_knowledge_keys(bank, &retired, ctx).await;
-                Ok(())
-            }
+            Ok((true, _)) => Ok(()),
             Ok((false, _)) => {
-                self.cleanup_knowledge_keys(bank, &keys, ctx).await;
+                self.cleanup_unreferenced_files(bank, &keys, ctx).await;
                 Ok(())
             }
             Err(error) => {
-                self.cleanup_knowledge_keys(bank, &keys, ctx).await;
+                self.cleanup_unreferenced_files(bank, &keys, ctx).await;
                 Err(error)
             }
         }
@@ -1164,12 +1152,10 @@ impl MemoryEngine {
         let ctx = self
             .knowledge_access(bank, "delete_knowledge_bank_document", true, false, ctx)
             .await?;
-        let keys = self
-            .store
+        self.store
             .delete_knowledge_document(&self.schema(&ctx)?, bank, id, &ctx)
             .await?
             .ok_or_else(|| Error::NotFound("Knowledge document not found".into()))?;
-        self.cleanup_knowledge_keys(bank, &keys, &ctx).await;
         Ok(json!({"deleted":true}))
     }
     /// Page tag counts, restricted to callers with bank-wide visibility.

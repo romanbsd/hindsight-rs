@@ -983,7 +983,7 @@ impl MemoryEngine {
         let new_ids = batch.ids();
         let encoded = self.store.encode_fact_batch(bank, &batch)?;
         let links = build_links(&prepared.facts, new_ids, &neighbors, within);
-        let (part, ann, removed_files) = self
+        let (part, ann) = self
             .store
             .with_bank_commit(schema, bank, async |tx| {
                 scope.ctx.check_cancelled()?;
@@ -1042,6 +1042,7 @@ impl MemoryEngine {
                 } else {
                     Vec::new()
                 };
+                PgStore::queue_cloud_cleanup_in(tx, schema, bank, &removed_files).await?;
                 if window.final_part {
                     self.store
                         .queue_retain_events_in(
@@ -1054,11 +1055,9 @@ impl MemoryEngine {
                         )
                         .await?;
                 }
-                Ok((part, ann, removed_files))
+                Ok((part, ann))
             })
             .await?;
-        self.cleanup_unreferenced_files(bank, &removed_files, scope.ctx)
-            .await;
         let PartCommit {
             version, mutated, ..
         } = part;

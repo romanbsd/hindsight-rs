@@ -101,6 +101,10 @@ Operation types and handlers:
 - A separate claim monitor checks all active exact claim stamps per schema
   every 500 ms, including while the scheduler claims more tasks or drains.
   The pre-dispatch check and durable-write fencing still apply (D-090).
+- Bulk file, knowledge, export, import and clone operations reserve estimated
+  preparation memory from the process-wide buffer budget before dispatch.
+  Waiting respects operation cancellation and its existing execution deadline
+  (D-116). See `PROCESS_BUFFER_BUDGET_MB` in the configuration reference.
 - Shutdown (SIGTERM): stop claiming, drain `worker_shutdown_drain_seconds` (20), cancel the
   rest, hand rows back to `pending` (`release_own_tasks`).
 - Missing relation (tenant schema dropped) → skip schema, don't crash

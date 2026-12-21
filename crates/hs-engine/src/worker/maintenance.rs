@@ -17,6 +17,7 @@ enum Job {
     Retention,
     Graph,
     Vector,
+    CloudFiles,
     StaleWorkers,
 }
 impl Job {
@@ -27,6 +28,7 @@ impl Job {
             Self::Retention => "retention",
             Self::Graph => "graph",
             Self::Vector => "vector",
+            Self::CloudFiles => "cloud-files",
             Self::StaleWorkers => "stale-workers",
         }
     }
@@ -37,7 +39,7 @@ impl Job {
                     .unwrap_or(300)
                     .max(1)
             }
-            Self::Cron | Self::Graph => 60,
+            Self::Cron | Self::Graph | Self::CloudFiles => 60,
             Self::Retention => u64::try_from(engine.config.retention_sweep_interval_seconds)
                 .unwrap_or(3600)
                 .max(1),
@@ -59,9 +61,13 @@ pub(super) async fn run(
         Job::Retention,
         Job::Graph,
         Job::Vector,
+        Job::CloudFiles,
         Job::StaleWorkers,
     ] {
         if matches!(job, Job::Retention) && engine.config.retention_sweep_interval_seconds == 0 {
+            continue;
+        }
+        if matches!(job, Job::CloudFiles) && engine.config.file_storage_type == "native" {
             continue;
         }
         let engine = engine.clone();
@@ -133,6 +139,7 @@ async fn run_once(
                 .await
                 .map(|_| ()),
             Job::Vector => engine.store.reconcile_vector_maintenance(&schema).await,
+            Job::CloudFiles => engine.reconcile_cloud_cleanup(&schema, &ctx).await,
             Job::StaleWorkers | Job::Retention => unreachable!("batched jobs handled above"),
         };
         // No unlock round trip is needed for a single schema; dropping the
@@ -215,26 +222,16 @@ async fn retention(
                     .store
                     .prune_operations_with_archives(&schema, cutoff, limit)
                     .await
-                    .map(|rows| {
-                        rows.into_iter()
-                            .filter_map(|(bank, key)| key.map(|key| (bank, key)))
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|_| ())
             } else {
                 engine
                     .store
                     .delete_expired_rows(&schema, table, cutoff, limit)
                     .await
-                    .map(|_| Vec::new())
+                    .map(|_| ())
             };
             match result {
-                Ok(archives) => {
-                    for (bank, key) in archives {
-                        if let Err(error) = engine.delete_bank_file(&bank, &key, &ctx).await {
-                            tracing::warn!(%error,"Could not remove expired export archive");
-                        }
-                    }
-                }
+                Ok(()) => {}
                 Err(error) if missing_relation(&error) => {}
                 Err(error) => return Err(error),
             }

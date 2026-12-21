@@ -206,20 +206,46 @@ impl PgStore {
         key: &str,
         size: i64,
     ) -> Result<Option<Vec<u8>>> {
+        self.get_file_matching_size(s, key, size, true).await
+    }
+
+    /// Read a native file only when its byte length is within the supplied limit.
+    /// # Errors
+    /// Rejects oversized files and propagates database errors.
+    pub async fn get_file_up_to_size(
+        &self,
+        s: &Schema<'_>,
+        key: &str,
+        size: i64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.get_file_matching_size(s, key, size, false).await
+    }
+
+    async fn get_file_matching_size(
+        &self,
+        s: &Schema<'_>,
+        key: &str,
+        size: i64,
+        exact: bool,
+    ) -> Result<Option<Vec<u8>>> {
         let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(&format!(
-            "SELECT CASE WHEN octet_length(data)=$2 THEN data END FROM {} WHERE storage_key=$1",
+            "SELECT CASE WHEN CASE WHEN $3 THEN octet_length(data)=$2 ELSE octet_length(data)<=$2 END THEN data END FROM {} WHERE storage_key=$1",
             s.qualify("file_storage")
         ))
         .bind(key)
         .bind(size)
+        .bind(exact)
         .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(db)?;
         match row {
             None => Ok(None),
             Some(Some(data)) => Ok(Some(data)),
-            Some(None) => Err(Error::Conflict(
+            Some(None) if exact => Err(Error::Conflict(
                 "Stored attachment size does not match its reference".into(),
+            )),
+            Some(None) => Err(Error::BadRequest(
+                "Stored file exceeds the maximum supported size".into(),
             )),
         }
     }
@@ -665,13 +691,106 @@ impl PgStore {
         bank: &str,
         keys: &[String],
     ) -> Result<Vec<String>> {
+        Self::unreferenced_file_keys_on(tx, s, bank, keys).await
+    }
+
+    async fn unreferenced_file_keys_on(
+        conn: &mut sqlx::PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>> {
         sqlx::query_scalar(&format!("SELECT k FROM unnest($2::text[]) k
             WHERE NOT EXISTS(SELECT 1 FROM {} a WHERE a.bank_id=$1 AND a.storage_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} d WHERE d.bank_id=$1 AND d.file_storage_key=k)
             AND NOT EXISTS(SELECT 1 FROM {} op WHERE op.bank_id=$1
-                AND op.status IN ('pending','processing','failed','cancelled') AND op.task_payload->>'storage_key'=k)",
-            s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations")))
-            .bind(bank).bind(keys).fetch_all(&mut **tx).await.map_err(db)
+                AND ((op.status IN ('pending','processing','failed','cancelled') AND op.task_payload->>'storage_key'=k) OR op.result_metadata->>'storage_key'=k))
+            AND NOT EXISTS(SELECT 1 FROM {} d WHERE d.bank_id=$1 AND d.storage_key=k)
+            AND NOT EXISTS(SELECT 1 FROM {} p WHERE p.bank_id=$1 AND p.media_key=k)
+            AND NOT EXISTS(SELECT 1 FROM {} p WHERE p.bank_id=$1 AND p.media_key=k)",
+            s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("kb_documents"),s.qualify("kb_passages"),s.qualify("kb_staged_passages")))
+            .bind(bank).bind(keys).fetch_all(conn).await.map_err(db)
+    }
+
+    /// Record retired cloud keys in the same transaction as their reference removal (D-115).
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn queue_cloud_cleanup_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        keys: &[String],
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let safe: Vec<_> = keys
+            .iter()
+            .filter(|key| validate_scoped_file_key(s, bank, key).is_ok())
+            .map(String::as_str)
+            .collect();
+        if safe.len() != keys.len() {
+            tracing::warn!(
+                ignored = keys.len() - safe.len(),
+                "Ignoring legacy file keys outside the bank storage scope"
+            );
+        }
+        sqlx::query(&format!("INSERT INTO {} (bank_id,storage_key) SELECT $1,k FROM unnest($2::text[]) k WHERE current_setting('hindsight.cloud_files',true)='on' ON CONFLICT DO NOTHING", s.qualify("cloud_file_cleanup")))
+            .bind(bank).bind(safe).execute(&mut **tx).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Return a bounded batch of due cloud cleanup keys grouped by bank.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn due_cloud_cleanup(&self, s: &Schema<'_>) -> Result<Vec<(String, Vec<String>)>> {
+        sqlx::query_as(&format!("SELECT bank_id,array_agg(storage_key) FROM (SELECT bank_id,storage_key FROM {} WHERE next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,bank_id,storage_key LIMIT 128) due GROUP BY bank_id", s.qualify("cloud_file_cleanup")))
+            .fetch_all(&mut *self.acquire().await?).await.map_err(db)
+    }
+
+    /// Recheck and retire queued objects while holding the bank's session lock, without an open transaction.
+    /// # Errors
+    /// Propagates DB and cloud failures; failed keys remain queued with bounded backoff.
+    pub async fn process_cloud_cleanup(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        keys: &[String],
+        delete: impl AsyncFnOnce(&[String]) -> Result<()>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.acquire().await?;
+        conn.close_on_drop();
+        // The same advisory namespace used by with_bank_commit prevents a
+        // deterministic attachment key from being recreated during deletion.
+        sqlx::query("SELECT pg_advisory_lock(hashtext('bank:' || $1 || ':' || $2))")
+            .bind(s.as_str())
+            .bind(bank)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        let table = s.qualify("cloud_file_cleanup");
+        let queued: Vec<String> = sqlx::query_scalar(&format!("SELECT storage_key FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2) AND next_attempt_at<=clock_timestamp()"))
+            .bind(bank).bind(keys).fetch_all(&mut *conn).await.map_err(db)?;
+        let mut safe = Self::unreferenced_file_keys_on(&mut conn, s, bank, &queued).await?;
+        safe.retain(|key| validate_scoped_file_key(s, bank, key).is_ok());
+        let result = delete(&safe).await;
+        if result.is_ok() {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2)"
+            ))
+            .bind(bank)
+            .bind(&queued)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        } else {
+            sqlx::query(&format!("UPDATE {table} SET attempts=least(attempts,1000000)+1, next_attempt_at=clock_timestamp()+make_interval(secs=>least(3600.0,power(2.0,least(attempts,12)))) WHERE bank_id=$1 AND storage_key=ANY($2)"))
+                .bind(bank).bind(&queued).execute(&mut *conn).await.map_err(db)?;
+        }
+        result
     }
 
     /// Remove attachment rows and native blobs for deleted documents atomically.

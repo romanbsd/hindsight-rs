@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::{Result, tokens::Encoding, types::JsonObject};
 use env::{ConfigEnv, EnvValue};
 
-pub use docs::{ConfigField, render_config_docs};
+pub use docs::{ConfigField, ConfigSupport, render_config_docs};
 pub use llm::{
     GEMINI_API_BASE_URL, LlmOperation, LlmProvider, LlmSlotConfig, LlmTimeouts, OPENAI_API_BASE_URL,
 };

@@ -27,3 +27,54 @@
          cwd=run_dir,
          env=env,
          stdout=log_file,
+--- a/hindsight-system-tests/tests/test_119_model_calls_join_the_callers_trace.py
++++ b/hindsight-system-tests/tests/test_119_model_calls_join_the_callers_trace.py
+@@ -49,14 +49,19 @@
+         otel_bank, RecallRequest(query="Where does Alice live?"), _headers=_traceparent(RECALL_TRACE, sampled=False)
+     )
+-
++
+-    # Rows are buffered and written in batches; poll until the recall's calls are written too.
++    # Trace rows are asynchronous and individual scopes may flush separately.
++    expected = {
++        ("retain", "retain_extract_facts"), ("retain", "embedding_document"),
++        ("recall", "embedding_query"), ("recall", "rerank"),
++    }
+     for _ in range(50):
+         everything = (await traces.list_llm_requests(otel_bank, limit=500)).items
+-        if any(r.operation == "recall" for r in everything):
++        seen = {(r.operation, r.scope) for r in everything}
++        if expected <= seen and any(r.operation == "consolidation" for r in everything):
+             break
+         await asyncio.sleep(0.1)
+     else:
+-        raise AssertionError(f"recall left no request history: {[r.operation for r in everything]}")
++        raise AssertionError(f"request history incomplete: {sorted(seen)}")
+-
++
+     def scopes(calls) -> set[tuple[str, str]]:
+         return {(r.operation, r.scope) for r in calls}
+--- a/hindsight-system-tests/tests/test_30_mental_models.py
++++ b/hindsight-system-tests/tests/test_30_mental_models.py
+@@ -46,7 +46,7 @@
+     return created.mental_model_id
+-
++
+-
++
+-async def test_a_new_model_exists_before_it_has_an_answer(client, bank_with_facts):
++async def test_a_new_model_exists_before_it_has_an_answer(client, bank_with_facts, settled):
+     """Creation is immediate; the answer is background work. The model is
+     addressable in between, holding a visible placeholder rather than pretending
+     to have content — a caller can tell "not written yet" from "nothing to say".
+@@ -58,6 +58,8 @@
+     assert model.name == "Alice housing"
+     assert model.source_query == SOURCE_QUERY
+     assert model.last_memory_seen_at is None, "nothing has been read yet"
++    # Drain the queued refresh before the session-scoped stub rules are reset.
++    await settled(bank_with_facts)
+-
++
+-
++
+ async def test_a_refresh_writes_an_answer_drawn_from_the_bank(client, bank_with_facts, settled):

@@ -287,7 +287,7 @@ impl PgStore {
         .bind(bank)
         .bind(id)
         .bind(load_text)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(db)?;
         row.as_ref()
@@ -312,7 +312,7 @@ impl PgStore {
              CASE WHEN $3 AND chunk_index >= max(chunk_index) OVER () - 1 THEN chunk_text END AS text
              FROM {} WHERE bank_id=$1 AND document_id=$2 ORDER BY chunk_index",
             s.qualify("chunks")
-        )).bind(bank).bind(document).bind(load_tail).fetch_all(&self.pool).await.map_err(db)
+        )).bind(bank).bind(document).bind(load_tail).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
 
     /// Read a document in its bank.
@@ -553,6 +553,7 @@ impl PgStore {
                 {
                     Self::delete_document_traces_in(tx, s, bank, ids, &affected).await?;
                 }
+                Self::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
                 Ok((deleted, affected, keys))
             })
             .await?;

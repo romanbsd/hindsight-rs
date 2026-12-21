@@ -174,7 +174,7 @@ impl<'a> CommonOperation<'a> {
 struct OperationListItem<'a> {
     #[serde(flatten)]
     common: CommonOperation<'a>,
-    items_count: std::borrow::Cow<'a, Value>,
+    items_count: i64,
     document_id: Option<&'a Value>,
     filename: Option<&'a Value>,
 }
@@ -182,10 +182,13 @@ struct OperationListItem<'a> {
 fn operation_list_item(op: &OperationView) -> OperationListItem<'_> {
     OperationListItem {
         common: CommonOperation::new(op, op.started_at),
-        items_count: op.result_metadata.get("items_count").map_or_else(
-            || std::borrow::Cow::Owned(json!(0)),
-            std::borrow::Cow::Borrowed,
-        ),
+        // The reference list schema requires an integer (D-095). Older rows
+        // can contain null or malformed metadata; use the missing-count default.
+        items_count: op
+            .result_metadata
+            .get("items_count")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
         document_id: op.result_metadata.get("document_id"),
         filename: op.result_metadata.get("original_filename"),
     }

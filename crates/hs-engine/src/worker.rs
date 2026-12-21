@@ -863,6 +863,46 @@ async fn execute_claim(
     let trace = engine.operation_trace(&op.bank_id, trace_operation, &ctx);
     let execution = Box::pin(trace.scope(Box::pin(async {
         authorization?;
+        let payload = op.task_payload.as_ref();
+        let bytes = match kind {
+            TaskKind::FileRetain => payload
+                .and_then(|value| value.get("source_byte_size"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(crate::files::file_upload_limits(&engine.config)?.1),
+            TaskKind::KnowledgeIngest => {
+                let source = payload
+                    .and_then(|value| value.get("sources"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|sources| {
+                        sources
+                            .iter()
+                            .filter_map(|source| {
+                                source["size_bytes"]
+                                    .as_u64()
+                                    .and_then(|value| usize::try_from(value).ok())
+                            })
+                            .max()
+                    })
+                    .unwrap_or_else(|| {
+                        usize::try_from(engine.config.kb_max_file_mb)
+                            .unwrap_or_default()
+                            .saturating_mul(1024 * 1024)
+                    });
+                source.saturating_add(
+                    usize::try_from(engine.config.kb_ingest_memory_budget_mb)
+                        .unwrap_or_default()
+                        .saturating_mul(1024 * 1024),
+                )
+            }
+            TaskKind::DocumentExport
+            | TaskKind::DocumentImport
+            | TaskKind::BankExport
+            | TaskKind::BankImport
+            | TaskKind::BankClone => crate::transfer::MAX_TRANSFER_BYTES.saturating_mul(2),
+            _ => 0,
+        };
+        let _buffers = engine.reserve_buffers(bytes, None, &ctx).await?;
         Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx)).await
     })));
     let timeout = kind.timeout(&engine.config);

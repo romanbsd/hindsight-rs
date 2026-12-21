@@ -46,6 +46,8 @@ pub struct AppState {
     worker_status: Option<Arc<hs_engine::worker::WorkerStatus>>,
     timeout: Option<Duration>,
     body_limit: usize,
+    base_path: Arc<str>,
+    openapi_bytes: axum::body::Bytes,
     pub(crate) mcp_shutdown: tokio_util::sync::CancellationToken,
     http_shutdown: tokio_util::sync::CancellationToken,
 }
@@ -118,6 +120,8 @@ impl AppState {
             .ok()
             .filter(|limit| *limit > 0)
             .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
+        let base_path = validated_base_path(&config.base_path)?;
+        let openapi_bytes = openapi_bytes(&base_path);
         store.start_runtime_monitor(&config)?;
         let metrics = HttpMetrics::shared(store.telemetry().recorder());
         Ok(Self {
@@ -132,6 +136,8 @@ impl AppState {
             worker_status: None,
             timeout,
             body_limit,
+            base_path,
+            openapi_bytes,
             mcp_shutdown: tokio_util::sync::CancellationToken::new(),
             http_shutdown: tokio_util::sync::CancellationToken::new(),
         })
@@ -166,6 +172,67 @@ impl AppState {
 
     pub(crate) fn body_limit(&self) -> usize {
         self.body_limit
+    }
+
+    // Evaluate the non-Sync request body metadata before returning a Send future.
+    pub(crate) fn reserve_http_body<'a>(
+        &'a self,
+        request: &Request,
+        ctx: &'a RequestContext,
+    ) -> impl std::future::Future<Output = ApiResult<Option<tokio::sync::OwnedSemaphorePermit>>>
+    + Send
+    + use<'a> {
+        let bytes = self.request_body_weight(request);
+        async move {
+            self.engine
+                .reserve_buffers(bytes?, Some(Duration::from_secs(5)), ctx)
+                .await
+                .map_err(Into::into)
+        }
+    }
+
+    fn request_body_weight(&self, request: &Request) -> ApiResult<usize> {
+        if matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        ) {
+            return Ok(0);
+        }
+        let multipart = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("multipart/form-data"));
+        // Include multipart metadata and bound unknown-length/chunked bodies
+        // before reading any bytes, avoiding partial-reservation deadlocks.
+        let limit = if multipart {
+            if request
+                .extensions()
+                .get::<MatchedPath>()
+                .is_some_and(|path| path.as_str().ends_with("/files/retain"))
+            {
+                hs_engine::files::file_upload_limits(&self.config)?
+                    .1
+                    .saturating_add(2 * 1024 * 1024)
+            } else {
+                514 * 1024 * 1024
+            }
+        } else {
+            self.body_limit
+        };
+        let length = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .or_else(|| {
+                request
+                    .body()
+                    .size_hint()
+                    .upper()
+                    .and_then(|value| usize::try_from(value).ok())
+            });
+        Ok(length.unwrap_or(limit).min(limit))
     }
 
     pub(crate) async fn run_endpoint<T>(
@@ -280,14 +347,76 @@ pub fn openapi() -> &'static Value {
     DOCUMENT.get_or_init(|| routes().openapi())
 }
 
-async fn openapi_handler() -> impl IntoResponse {
+fn openapi_bytes(base_path: &str) -> axum::body::Bytes {
     static BYTES: OnceLock<axum::body::Bytes> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| {
-        serde_json::to_vec(openapi())
+    if !base_path.is_empty() {
+        let mut document = openapi().clone();
+        document["servers"] = json!([{"url":base_path}]);
+        return serde_json::to_vec(&document)
             .expect("OpenAPI document serializes")
-            .into()
-    });
-    ([(header::CONTENT_TYPE, "application/json")], bytes.clone())
+            .into();
+    }
+    BYTES
+        .get_or_init(|| {
+            serde_json::to_vec(openapi())
+                .expect("OpenAPI document serializes")
+                .into()
+        })
+        .clone()
+}
+
+async fn openapi_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        state.openapi_bytes.clone(),
+    )
+}
+
+// D-094: require an unambiguous static reverse-proxy prefix. Both stripped
+// and intact proxy paths enter the same route matching and authorization pipeline.
+fn validated_base_path(path: &str) -> hs_core::Result<Arc<str>> {
+    let path = path.trim_end_matches('/');
+    if !path.is_empty()
+        && (!path.starts_with('/')
+            || path[1..].split('/').any(|part| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || !part.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+                    })
+            }))
+    {
+        return Err(Error::BadRequest("Invalid BASE_PATH".into()));
+    }
+    Ok(Arc::from(path))
+}
+
+async fn strip_base_path(
+    State(base): State<Arc<str>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let uri = request.uri();
+    if let Some(path) = uri
+        .path()
+        .strip_prefix(base.as_ref())
+        .filter(|path| path.is_empty() || path.starts_with('/'))
+    {
+        let path = if path.is_empty() { "/" } else { path };
+        let path_and_query = uri
+            .query()
+            .map_or_else(|| path.to_owned(), |query| format!("{path}?{query}"));
+        let mut parts = uri.clone().into_parts();
+        let Ok(path) = path_and_query.parse() else {
+            return ApiError(Error::BadRequest("Invalid request path".into())).into_response();
+        };
+        parts.path_and_query = Some(path);
+        let Ok(uri) = axum::http::Uri::from_parts(parts) else {
+            return ApiError(Error::BadRequest("Invalid request path".into())).into_response();
+        };
+        *request.uri_mut() = uri;
+    }
+    next.run(request).await
 }
 
 /// Router used by the server and in-process integration tests.
@@ -322,6 +451,7 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
         })
     };
     let gzip_min_size = config.gzip_min_size;
+    let base_path = state.base_path.clone();
     let mcp_state = config.mcp_enabled.then(|| state.clone());
     let mut router = endpoint_router(state, body_limit);
     if let Some(state) = mcp_state {
@@ -335,7 +465,7 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
         router = router.layer(CompressionLayer::new().compress_when(GzipMinimum(min)));
     }
     let request_id = HeaderName::from_static("x-request-id");
-    Ok(router
+    let router = router
         .layer(PropagateRequestIdLayer::new(request_id.clone()))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
@@ -354,7 +484,14 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
                 span
             }),
         )
-        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid)))
+        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid));
+    if base_path.is_empty() {
+        Ok(router)
+    } else {
+        Ok(Router::new()
+            .fallback_service(router)
+            .layer(middleware::from_fn_with_state(base_path, strip_base_path)))
+    }
 }
 
 // Register the HTTP endpoints and common request middleware.
@@ -521,6 +658,10 @@ async fn run_request(middleware: &MiddlewareState, request: Request, next: Next)
             Err(error) => return error.into_response(),
         };
     }
+    let _buffers = match state.reserve_http_body(&request, &ctx).await {
+        Ok(permit) => permit,
+        Err(error) => return error.into_response(),
+    };
     let guard = ctx.cancel.clone().drop_guard();
     let (mut parts, body) = request.into_parts();
     let operation = crate::extract::operation(&parts);
@@ -594,7 +735,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
-    match tokio::time::timeout(Duration::from_secs(2),state.store.ping_acquire_time()).await {
+    match tokio::time::timeout(Duration::from_secs(2),async {
+        let elapsed = state.store.ping_acquire_time().await?;
+        state.store.ping_recall_replica().await?;
+        Ok::<_, Error>(elapsed)
+    }).await {
         Ok(Ok(acquire_time)) => (StatusCode::OK,Json(json!({
             "status":"healthy","database":"connected","db_acquire_ms":(acquire_time.as_secs_f64()*10_000.0).round()/10.0,"db_pool_waiting":state.store.telemetry().pool_waiting(),
             "db_pool_max":state.config.db_pool_max_size,"db_pool_idle":state.store.pool().num_idle(),

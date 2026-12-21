@@ -179,6 +179,7 @@ fn unauthorized(message: &str, invalid: bool) -> Response {
         .into_response()
 }
 
+#[allow(clippy::too_many_lines)] // Authentication, admission, and session ownership share the request lifetime.
 async fn serve(
     state: &AppState,
     service: &Service,
@@ -215,6 +216,10 @@ async fn serve(
         Err(crate::ApiError(Error::Unauthorized(message, _))) => {
             return unauthorized(&message, true);
         }
+        Err(error) => return error.into_response(),
+    };
+    let _buffers = match state.reserve_http_body(&request, &ctx).await {
+        Ok(permit) => permit,
         Err(error) => return error.into_response(),
     };
     let bank = bank

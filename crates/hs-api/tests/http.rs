@@ -32,6 +32,44 @@ async fn health_headers_and_metrics_share_the_server_router() {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn process_buffer_budget_rejects_oversized_work_and_releases_admission() {
+    let fixture = common::fixture_with(|config| config.process_buffer_budget_mb = 1).await;
+    let (status, _, _) = fixture
+        .request(
+            Method::PUT,
+            "/v1/default/banks/buffer-test",
+            Some(json!({"name":"x".repeat(1024 * 1024 + 1)})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let ctx = hs_core::RequestContext::default();
+    let reservation = fixture
+        .engine
+        .reserve_buffers(1024 * 1024, None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .engine
+            .reserve_buffers(1, Some(std::time::Duration::ZERO), &ctx)
+            .await,
+        Err(hs_core::Error::Overloaded(_))
+    ));
+    drop(reservation);
+    let (status, _, _) = fixture
+        .request(
+            Method::PUT,
+            "/v1/default/banks/buffer-test",
+            Some(json!({"name":"Small"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL 18 + pgvector"]
 async fn input_errors_and_ignored_parameters_match_fastapi_shape() {
     let f = common::fixture().await;

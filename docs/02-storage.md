@@ -42,6 +42,8 @@ with `sqlx::QueryBuilder<Postgres>`; never `format!` user values into SQL. Ident
   `schemas_with_expired_operations(int)`, `schemas_with_expired_rows(...)`,
   `banks_with_attachments_in_window(...)`) — used by worker/maintenance (doc 10).
 
+The optional `READ_DATABASE_URL` and `READ_DB_POOL_MIN_SIZE` / `READ_DB_POOL_MAX_SIZE` configure a second pool for semantic, lexical, graph and temporal candidate retrieval. The primary remains authoritative for authorization, filtering hydrated results, source hydration, migrations and mutations (D-113). A lagging replica may temporarily omit new candidates. Both pools share session setup and an overall acquisition deadline.
+
 ## 3. Schema
 
 Exact DDL is in `reference/schema.sql` (33 tables, 86 explicit indexes, and 29
@@ -111,7 +113,7 @@ bank per fact type on one table; the planner checks every one on every `memory_u
 query, so eager creation makes planning cost grow with bank count. Below the threshold,
 semantic search is an exact scan over `idx_memory_units_bank_fact_type`; at or above it the
 `vector_index_maintenance` task (doc 10) builds the indexes with `CREATE INDEX
-CONCURRENTLY`. Banks that already have indexes (Python-created) keep them. The semantic
+CONCURRENTLY`. Maintenance also reclaims compatible partial indexes below half the configured threshold (D-020), including after a bank clear. The eager mode keeps its indexes. The semantic
 SQL is identical in both modes — the planner picks the index when it exists. The W2 benchmark retained the 10,000-row default per bank and fact type (doc 18 §5).
 The cutoff remains configurable for deployments with different retrieval requirements.
 One eligibility query checks the affected fact types and any in-flight maintenance
@@ -159,7 +161,7 @@ ANN query tuning: `SET LOCAL hnsw.ef_search = min(recall_budget, 1000)` and
   the read savings, write overhead and index sizes. Migration 0007 adds a partial
   bank/model index for ranked knowledge-page lookup (D-098). Doc 12 records
   the bounded lookup and index measurements.
-  Migration 0008 adds operation-scoped bulk-document-delete recovery state (D-104).
+  Migration 0008 adds operation-scoped bulk-document-delete recovery state (D-104). Migration 0009 adds the bank-independent cloud file cleanup queue (D-115).
   Delete progress, remaining target IDs and distinct evidence commit with each
   deletion batch. Evidence and target rows are released at completion; deleting
   the operation also removes its checkpoint. Doc 14 records the write cost.

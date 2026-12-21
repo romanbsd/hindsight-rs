@@ -295,14 +295,7 @@ impl MemoryEngine {
         };
         let schema = self.schema(ctx)?.as_str();
         // HTTP and MCP names can differ from the common engine entry point.
-        let canonical = match operation {
-            "retain_memories" | "sync_retain" => "retain",
-            "recall_memories" => "recall",
-            "invalidate_memory" => "update_memory",
-            "export_bank_transfer" => "export_documents",
-            "import_bank_transfer" => "import_documents",
-            other => other,
-        };
+        let canonical = hs_core::scopes::canonical_operation(operation);
         if ctx
             .resolved_access
             .as_ref()

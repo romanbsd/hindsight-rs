@@ -2,463 +2,464 @@
 
 # Configuration
 
-Environment variables override values in `.env`, followed by the compiled defaults. Only the bank fields can be overridden by tenant or bank configuration.
+Environment variables override values in `.env`, followed by the compiled defaults. Only the bank fields can be overridden by tenant or bank configuration. Compatibility-only and deferred settings are accepted without an independent runtime effect.
 
 ## Server settings
 
-| Environment variable | Field | Type | Default | Description |
-|---|---|---|---|---|
-| `HINDSIGHT_API_ENABLE_FILE_UPLOAD_API` | `enable_file_upload_api` | `bool` | `true` | Enable the file upload and asynchronous retain API. |
-| `HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API` | `enable_document_export_api` | `bool` | `true` | Allow document and bank archive exports. |
-| `HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API` | `enable_document_import_api` | `bool` | `true` | Allow document and bank archive imports. |
-| `HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN` | `file_delete_after_retain` | `bool` | `true` | Delete source-file bytes following successful retain. |
-| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE` | `file_conversion_max_batch_size` | `i64` | `10` | Maximum uploaded files per request. |
-| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` | `file_conversion_max_batch_size_mb` | `i64` | `100` | Maximum combined upload size in MiB. |
-| `HINDSIGHT_API_FILE_STORAGE_TYPE` | `file_storage_type` | `String` | `"native"` | File storage backend: native, s3, gcs, azure. |
-| `HINDSIGHT_API_FILE_STORAGE_S3_BUCKET` | `file_storage_s3_bucket` | `Option<String>` | Unset | S3 bucket name. |
-| `HINDSIGHT_API_FILE_STORAGE_S3_REGION` | `file_storage_s3_region` | `Option<String>` | Unset | S3 region. |
-| `HINDSIGHT_API_FILE_STORAGE_S3_ENDPOINT` | `file_storage_s3_endpoint` | `Option<String>` | Unset | S3-compatible endpoint. |
-| `HINDSIGHT_API_FILE_STORAGE_S3_ACCESS_KEY_ID` | `file_storage_s3_access_key_id` | `Option<String>` | Unset | S3 access key ID. |
-| `HINDSIGHT_API_FILE_STORAGE_S3_SECRET_ACCESS_KEY` | `file_storage_s3_secret_access_key` | `Option<String>` | Unset | S3 secret access key. |
-| `HINDSIGHT_API_FILE_STORAGE_GCS_BUCKET` | `file_storage_gcs_bucket` | `Option<String>` | Unset | Google Cloud Storage bucket. |
-| `HINDSIGHT_API_FILE_STORAGE_GCS_SERVICE_ACCOUNT_KEY` | `file_storage_gcs_service_account_key` | `Option<String>` | Unset | Google service-account JSON credentials. |
-| `HINDSIGHT_API_FILE_STORAGE_AZURE_CONTAINER` | `file_storage_azure_container` | `Option<String>` | Unset | Azure Blob Storage container. |
-| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_NAME` | `file_storage_azure_account_name` | `Option<String>` | Unset | Azure storage account name. |
-| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_KEY` | `file_storage_azure_account_key` | `Option<String>` | Unset | Azure storage account key. |
-| `HINDSIGHT_API_FILE_PARSER` | `file_parser` | `Vec<String>` | `["markitdown"]` | Ordered fallback chain of file parser names. |
-| `HINDSIGHT_API_FILE_PARSER_ALLOWLIST` | `file_parser_allowlist` | `Option<Vec<String>>` | Unset | Client-requestable parser names, all registered when unset. |
-| `HINDSIGHT_API_FILE_PARSER_IRIS_TOKEN` | `file_parser_iris_token` | `Option<String>` | Unset | Iris API token. |
-| `HINDSIGHT_API_FILE_PARSER_IRIS_ORG_ID` | `file_parser_iris_org_id` | `Option<String>` | Unset | Iris organization ID. |
-| `HINDSIGHT_API_FILE_PARSER_LLAMA_PARSE_API_KEY` | `file_parser_llama_parse_api_key` | `Option<String>` | Unset | `LlamaParse` API key. |
-| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_ENABLED` | `file_parser_markitdown_ocr_enabled` | `bool` | `false` | Enable vision model OCR for image files. |
-| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_PROMPT` | `file_parser_markitdown_ocr_prompt` | `String` | `"You are a precise OCR transcription engine.\n\nTranscribe only the visible text in the image. Do not describe the image, summarize it, translate it, infer missing content, or add commentary. Preserve the original language, wording, numbers, punctuation, capitalization, and reading order. Reconstruct headings, lists, key-value fields, stamps, and tables as clean Markdown when the layout is clear. If text is unreadable or uncertain, write [unclear] for that span. Return only the extracted Markdown."` | Prompt for image OCR. |
-| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_SIZE_MB` | `retain_attachment_max_size_mb` | `i64` | `20` | Maximum decoded size of an inline attachment in MiB. |
-| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_COUNT` | `retain_attachment_max_count` | `i64` | `50` | Maximum number of inline attachments per retain item. |
-| `HINDSIGHT_API_DATABASE_BACKEND` | `database_backend` | `String` | `"postgresql"` | Database backend. Rust supports PostgreSQL. |
-| `HINDSIGHT_API_DATABASE_URL` | `database_url` | `Option<String>` | Unset | PostgreSQL connection URL for server and worker startup. |
-| `HINDSIGHT_API_READ_DATABASE_URL` | `read_database_url` | `Option<String>` | Unset | Optional read-replica PostgreSQL URL. |
-| `HINDSIGHT_API_READ_DB_POOL_MIN_SIZE` | `read_db_pool_min_size` | `i64` | `5` | Minimum connections in the read-replica pool (only used when `READ_DATABASE_URL` is set). |
-| `HINDSIGHT_API_READ_DB_POOL_MAX_SIZE` | `read_db_pool_max_size` | `i64` | `100` | Maximum connections in the read-replica pool (only used when `READ_DATABASE_URL` is set). |
-| `HINDSIGHT_API_MIGRATION_DATABASE_URL` | `migration_database_url` | `Option<String>` | Unset | Direct PostgreSQL URL for running migrations, bypassing connection poolers (for example `PgBouncer`). |
-| `HINDSIGHT_API_DATABASE_SCHEMA` | `database_schema` | `String` | `"public"` | PostgreSQL schema name for tables. |
-| `HINDSIGHT_API_VECTOR_EXTENSION` | `vector_extension` | `String` | `"pgvector"` | PostgreSQL vector index extension. |
-| `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `vector_index_min_rows` | `i64` | `10000` | Minimum rows per bank and fact type for a vector index. Set zero for eager indexing (D-020). |
-| `HINDSIGHT_API_ANN_ITERATIVE_SCAN` | `ann_iterative_scan` | `bool` | `true` | Let a vector index scan resume until the query's `LIMIT` is satisfied, instead of stopping when its first candidate list drains. |
-| `HINDSIGHT_API_ANN_MAX_SCAN_TUPLES` | `ann_max_scan_tuples` | `i64` | `4000` | Ceiling on how many tuples a single resumed scan may visit (`hnsw.max_scan_tuples`). |
-| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION` | `text_search_extension` | `String` | `"native"` | PostgreSQL text search backend. Rust supports native text search (D-008). |
-| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE` | `text_search_extension_native_language` | `String` | `"english"` | PostgreSQL text search dictionary used by the `native` backend (e.g. `english`, `french`, `simple`, `zhparser`). |
-| `HINDSIGHT_API_QUERY_ANALYZER` | `query_analyzer` | `String` | `"text2date"` | Date extraction model used by recall. Rust supports text2date (D-005). |
-| `HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES` | `query_analyzer_languages` | `Option<Vec<String>>` | Unset | Comma-separated query analyzer language hints. |
-| `HINDSIGHT_API_LLM_OUTPUT_LANGUAGE` | `llm_output_language` | `Option<String>` | Unset | When set, forces every LLM-generated artifact (retain facts, consolidation observations, reflect responses) into this language. |
-| `HINDSIGHT_API_LLM_SUPPORTS_STRING_PATTERN` | `llm_supports_string_pattern` | `bool` | `false` | Whether the LLM backend accepts JSON Schema `pattern` in structured-output schemas. |
-| `HINDSIGHT_API_EMBEDDINGS_PROVIDER` | `embeddings_provider` | `String` | `"local"` | Provider: `local`, `onnx`, `tei`, `hindsight`, `openai`, `openai-codex`, `openrouter`, `requesty`, `cohere`, `google`, `zeroentropy`, `nvidia`, `litellm`, or `litellm-sdk`. |
-| `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL` | `embeddings_local_model` | `String` | `"BAAI/bge-small-en-v1.5"` | Model for local provider. |
-| `HINDSIGHT_API_EMBEDDINGS_LOCAL_CACHE_DIR` | `embeddings_local_cache_dir` | `Option<String>` | Unset | Cache for local Hugging Face model files. |
-| `HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU` | `embeddings_local_force_cpu` | `bool` | `false` | Force CPU mode for local embeddings even when CUDA/XPU is available. |
-| `HINDSIGHT_API_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE` | `embeddings_local_trust_remote_code` | `bool` | `false` | Allow loading models with custom code (security risk, disabled by default). |
-| `HINDSIGHT_API_EMBEDDINGS_LOCAL_MAX_CONCURRENT` | `embeddings_local_max_concurrent` | `i64` | `4` | Threads that run the local embedding model at once. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID` | `embeddings_onnx_model_id` | `String` | `"intfloat/multilingual-e5-small"` | Hugging Face model repo for the ONNX provider. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_PATH` | `embeddings_onnx_model_path` | `Option<String>` | Unset | Local path to the ONNX graph. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH` | `embeddings_onnx_tokenizer_name_or_path` | `Option<String>` | Unset | Hugging Face tokenizer repo or local tokenizer directory. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_FILE` | `embeddings_onnx_file` | `String` | `"onnx/model.onnx"` | ONNX file path inside the Hugging Face repo. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS` | `embeddings_onnx_dimensions` | `Option<i64>` | Unset | Expected embedding dimensions. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_MAX_TOKENS` | `embeddings_onnx_max_tokens` | `i64` | `512` | Max tokenizer length for ONNX embeddings. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING` | `embeddings_onnx_pooling` | `String` | `"mean"` | Pooling strategy for token embeddings: `mean` or `cls`. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE` | `embeddings_onnx_normalize` | `bool` | `true` | L2-normalize ONNX vectors before storage. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX` | `embeddings_onnx_query_prefix` | `String` | `"query: "` | Prefix applied to query/search text before ONNX embedding. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX` | `embeddings_onnx_passage_prefix` | `String` | `"passage: "` | Prefix applied to stored memory/document text before ONNX embedding. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_OUTPUT_NAME` | `embeddings_onnx_output_name` | `Option<String>` | Unset | Optional ONNX output name to request when an exported graph exposes a pooled embedding output. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE` | `embeddings_onnx_batch_size` | `i64` | `32` | Texts per ONNX forward pass. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_CPU_MEM_ARENA` | `embeddings_onnx_cpu_mem_arena` | `bool` | `false` | Enable ONNX Runtime's CPU memory arena. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE` | `embeddings_onnx_device` | `String` | `"cpu"` | ONNX Runtime execution device. `cuda` is opt-in and requires a compatible `onnxruntime-gpu` installation in a custom image; an unavailable CUDA provider fails startup. |
-| `HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID` | `embeddings_onnx_cuda_device_id` | `i64` | `0` | NVIDIA device ID passed to `CUDAExecutionProvider` when the ONNX device is `cuda`. |
-| `HINDSIGHT_API_EMBEDDINGS_TEI_URL` | `embeddings_tei_url` | `Option<String>` | Unset | TEI server URL. |
-| `HINDSIGHT_API_EMBEDDINGS_QUERY_PREFIX` | `embeddings_query_prefix` | `String` | `""` | Prefix for remote providers that take plain query text. |
-| `HINDSIGHT_API_EMBEDDINGS_PASSAGE_PREFIX` | `embeddings_passage_prefix` | `String` | `""` | Prefix for remote providers that take plain document text. |
-| `HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS` | `embeddings_max_input_tokens` | `Option<i64>` | `8192` | Maximum input tokens per remote text. Null disables client-side truncation. |
-| `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `embeddings_max_concurrent_requests` | `i64` | `8` | Maximum concurrent remote embedding requests. |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY` | `embeddings_openai_api_key` | `Option<String>` | Unset | `OpenAI` embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL` | `embeddings_openai_model` | `String` | `"text-embedding-3-small"` | `OpenAI` embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL` | `embeddings_openai_base_url` | `Option<String>` | Unset | Custom base URL for OpenAI-compatible API (e.g., Azure `OpenAI`). |
-| `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_MODEL` | `query_embeddings_openai_model` | `Option<String>` | Unset | Optional distinct query model with the same output dimension. |
-| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_API_KEY` | `embeddings_openrouter_api_key` | `Option<String>` | Unset | `OpenRouter` embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_MODEL` | `embeddings_openrouter_model` | `String` | `"perplexity/pplx-embed-v1-0.6b"` | `OpenRouter` embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY` | `embeddings_requesty_api_key` | `Option<String>` | Unset | Requesty embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_MODEL` | `embeddings_requesty_model` | `String` | `"openai/text-embedding-3-small"` | Requesty embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY` | `embeddings_hindsight_api_key` | `Option<String>` | Unset | Hindsight Inference embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_API_KEY` | `embeddings_nvidia_api_key` | `Option<String>` | Unset | NVIDIA NIM embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_MODEL` | `embeddings_nvidia_model` | `String` | `"nvidia/llama-nemotron-embed-vl-1b-v2"` | NVIDIA NIM embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BASE_URL` | `embeddings_nvidia_base_url` | `String` | `"https://integrate.api.nvidia.com/v1"` | NVIDIA NIM embedding base URL. |
-| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_DIMENSIONS` | `embeddings_nvidia_dimensions` | `i64` | `1024` | Requested NVIDIA embedding width. |
-| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BATCH_SIZE` | `embeddings_nvidia_batch_size` | `i64` | `100` | Maximum texts per NVIDIA embedding request. |
-| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_BASE` | `embeddings_litellm_api_base` | `Option<String>` | Unset | Base URL of the `LiteLLM` embedding proxy. |
-| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_KEY` | `embeddings_litellm_api_key` | `Option<String>` | Unset | `LiteLLM` embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_LITELLM_MODEL` | `embeddings_litellm_model` | `String` | `"text-embedding-3-small"` | `LiteLLM` embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_LITELLM_DIMENSIONS` | `embeddings_litellm_dimensions` | `Option<i64>` | Unset | Requested `LiteLLM` embedding width. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_API_KEY` | `embeddings_zeroentropy_api_key` | `Option<String>` | Unset | `ZeroEntropy` embedding credential. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_MODEL` | `embeddings_zeroentropy_model` | `String` | `"zembed-1"` | `ZeroEntropy` embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BASE_URL` | `embeddings_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | `ZeroEntropy` base URL. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_DIMENSIONS` | `embeddings_zeroentropy_dimensions` | `i64` | `1280` | Requested `ZeroEntropy` embedding width. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE` | `embeddings_zeroentropy_batch_size` | `i64` | `100` | Maximum texts per `ZeroEntropy` embedding request. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT` | `embeddings_zeroentropy_encoding_format` | `String` | `"float"` | `ZeroEntropy` embedding format. Float and base64 responses are supported. |
-| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_LATENCY` | `embeddings_zeroentropy_latency` | `Option<String>` | Unset | Optional `ZeroEntropy` inference latency policy. |
-| `HINDSIGHT_API_EMBEDDINGS_COHERE_API_KEY` | `embeddings_cohere_api_key` | `Option<String>` | Unset | Cohere API key for embeddings (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
-| `HINDSIGHT_API_EMBEDDINGS_COHERE_MODEL` | `embeddings_cohere_model` | `String` | `"embed-english-v3.0"` | Cohere embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_COHERE_BASE_URL` | `embeddings_cohere_base_url` | `Option<String>` | Unset | Custom base URL for Cohere-compatible API (e.g., Azure-hosted). |
-| `HINDSIGHT_API_EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS` | `embeddings_cohere_output_dimensions` | `Option<i64>` | Unset | Output embedding dimensions for Cohere (e.g., `256`, `512`, `1024`). |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_API_KEY` | `embeddings_gemini_api_key` | `Option<String>` | Unset | Gemini embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_MODEL` | `embeddings_gemini_model` | `String` | `"gemini-embedding-001"` | Gemini embedding model. |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY` | `embeddings_gemini_output_dimensionality` | `Option<i64>` | `768` | Output embedding dimensions (Gemini supports configurable dimensionality). |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_FORCE_IPV4` | `embeddings_gemini_force_ipv4` | `bool` | `false` | Force the Gemini embeddings client to use an IPv4-only HTTP transport. |
-| `HINDSIGHT_API_RERANKER_PROVIDER` | `reranker_provider` | `String` | `"local"` | Provider: `local`, `tei`, `cohere`, `openrouter`, `zeroentropy`, `siliconflow`, `nvidia`, `hindsight`, `typesafe` (deprecated, see Decision model), `alibaba`, `google`, `flashrank`, `onnx`, `litellm`, `litellm-sdk`, `jina-mlx`, or `rrf`. |
-| `HINDSIGHT_API_RERANKER_LOCAL_MODEL` | `reranker_local_model` | `String` | `"hindsight-ai/hs-rerank-1"` | Model for local provider. |
-| `HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU` | `reranker_local_force_cpu` | `bool` | `false` | Force CPU mode for local reranker even when CUDA/XPU is available. |
-| `HINDSIGHT_API_RERANKER_LOCAL_MAX_CONCURRENT` | `reranker_local_max_concurrent` | `i64` | `4` | Max concurrent local reranking (prevents CPU thrashing under load). |
-| `HINDSIGHT_API_RERANKER_LOCAL_TRUST_REMOTE_CODE` | `reranker_local_trust_remote_code` | `bool` | `false` | Allow loading models with custom code (security risk, disabled by default). |
-| `HINDSIGHT_API_RERANKER_LOCAL_FP16` | `reranker_local_fp16` | `bool` | `false` | Half-precision (FP16) inference for the local reranker. |
-| `HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING` | `reranker_local_bucket_batching` | `bool` | `false` | Sort pairs by token length before batching to reduce padding waste. 36–54% faster across models; quality-identical by construction. |
-| `HINDSIGHT_API_RERANKER_LOCAL_BATCH_SIZE` | `reranker_local_batch_size` | `i64` | `32` | Batch size for local reranker `predict()`. |
-| `HINDSIGHT_API_RERANKER_LOCAL_TIMEOUT` | `reranker_local_timeout` | `f64` | `300.0` | Wall-clock ceiling for scoring one recall's candidates. |
-| `HINDSIGHT_API_RERANKER_ONNX_MODEL_ID` | `reranker_onnx_model_id` | `String` | `"hindsight-ai/hs-rerank-1"` | Hugging Face model repository for an ONNX reranker. |
-| `HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH` | `reranker_onnx_model_path` | `Option<String>` | Unset | Local ONNX reranker graph. |
-| `HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH` | `reranker_onnx_tokenizer_name_or_path` | `Option<String>` | Unset | Tokenizer directory or Hugging Face repository for the ONNX reranker. |
-| `HINDSIGHT_API_RERANKER_ONNX_FILE` | `reranker_onnx_file` | `String` | `"onnx/model.onnx"` | Path to the reranker graph in the Hugging Face repository. |
-| `HINDSIGHT_API_RERANKER_ONNX_MAX_TOKENS` | `reranker_onnx_max_tokens` | `i64` | `512` | Maximum tokens per ONNX query/document pair. |
-| `HINDSIGHT_API_RERANKER_ONNX_BATCH_SIZE` | `reranker_onnx_batch_size` | `i64` | `32` | Pairs per ONNX forward pass. |
-| `HINDSIGHT_API_RERANKER_ONNX_THREADS` | `reranker_onnx_threads` | `i64` | `0` | ONNX inference threads. Zero uses the runtime default. |
-| `HINDSIGHT_API_RERANKER_ONNX_MAX_CONCURRENT` | `reranker_onnx_max_concurrent` | `i64` | `1` | Maximum concurrent ONNX rerank jobs. |
-| `HINDSIGHT_API_RERANKER_ONNX_CPU_MEM_ARENA` | `reranker_onnx_cpu_mem_arena` | `bool` | `false` | Enable the ONNX Runtime CPU memory arena. |
-| `HINDSIGHT_API_RERANKER_ONNX_TIMEOUT` | `reranker_onnx_timeout` | `f64` | `300.0` | Wall-clock ceiling for an ONNX rerank job. |
-| `HINDSIGHT_API_RERANKER_TEI_URL` | `reranker_tei_url` | `Option<String>` | Unset | TEI server URL. |
-| `HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE` | `reranker_tei_batch_size` | `i64` | `128` | Batch size for TEI reranking. |
-| `HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT` | `reranker_tei_max_concurrent` | `i64` | `8` | Max concurrent TEI reranking requests. |
-| `HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT` | `reranker_tei_http_timeout` | `f64` | `30.0` | HTTP request timeout for TEI reranker (seconds). |
-| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES` | `reranker_max_candidates` | `i64` | `300` | Max candidates to rerank per recall (RRF pre-filters the rest). |
-| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW` | `reranker_max_candidates_low` | `i64` | `0` | Low-budget reranker candidate cap; zero uses the global cap. |
-| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID` | `reranker_max_candidates_mid` | `i64` | `0` | Mid-budget reranker candidate cap; zero uses the global cap. |
-| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_HIGH` | `reranker_max_candidates_high` | `i64` | `0` | High-budget reranker candidate cap; zero uses the global cap. |
-| `HINDSIGHT_API_SEMANTIC_MIN_SIMILARITY` | `semantic_min_similarity` | `f64` | `0.3` | Default semantic retrieval cosine floor. |
-| `HINDSIGHT_API_BM25_MIN_SCORE` | `bm25_min_score` | `f64` | `0.0` | Default keyword retrieval score floor. |
-| `HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE` | `recall_max_candidates_per_source` | `i64` | `0` | Maximum candidates per retrieval arm before fusion; zero disables the cap. |
-| `HINDSIGHT_API_RECALL_MAX_QUERY_TOKENS` | `recall_max_query_tokens` | `i64` | `500` | Maximum query tokens passed to recall retrieval. |
-| `HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS` | `recency_decay_linear_window_days` | `f64` | `365.0` | Linear recency decay window in days. |
-| `HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS` | `recency_decay_halflife_days` | `f64` | `90.0` | Exponential recency decay half-life in days. |
-| `HINDSIGHT_API_LINK_EXPANSION_PER_ENTITY_LIMIT` | `link_expansion_per_entity_limit` | `i64` | `200` | Maximum graph candidates per shared entity. |
-| `HINDSIGHT_API_LINK_EXPANSION_TIMEOUT` | `link_expansion_timeout` | `f64` | `10.0` | Entity expansion timeout in seconds. |
-| `HINDSIGHT_API_GRAPH_SEED_MIN_SIMILARITY` | `graph_seed_min_similarity` | `f64` | `0.3` | Minimum cosine similarity for a memory to seed graph retrieval. |
-| `HINDSIGHT_API_TEMPORAL_SEMANTIC_MIN_SIMILARITY` | `temporal_semantic_min_similarity` | `f64` | `0.1` | Minimum cosine similarity for temporal retrieval entry points and spread neighbors. |
-| `HINDSIGHT_API_SEMANTIC_LINK_MIN_SIMILARITY` | `semantic_link_min_similarity` | `f64` | `0.7` | Minimum cosine similarity for creating semantic links during normal retain, streaming retain, and graph-maintenance relinking. |
-| `HINDSIGHT_API_RECENCY_DECAY_FUNCTION` | `recency_decay_function` | `String` | `"linear"` | Shape of the recency boost applied during reranking — how a memory's age is turned into a small freshness adjustment to its final rank. `linear` (default) decays in a straight line from full freshness (today) to a floor reached at `HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS`. `exponential` decays by half-life: a memory is treated as neutral (no boost or penalty) at `HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS`, younger memories are boosted and older ones penalised, with a smooth fade rather than a hard cutoff. `none` disables recency entirely (age never affects ranking). |
-| `HINDSIGHT_API_RECENCY_ALPHA` | `recency_alpha` | `f64` | `0.2` | How much recency can change a memory's final recall score, whatever decay function is used. |
-| `HINDSIGHT_API_RERANKER_COHERE_API_KEY` | `reranker_cohere_api_key` | `Option<String>` | Unset | Cohere API key for reranking (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
-| `HINDSIGHT_API_RERANKER_COHERE_MODEL` | `reranker_cohere_model` | `String` | `"rerank-english-v3.0"` | Cohere rerank model. |
-| `HINDSIGHT_API_RERANKER_COHERE_BASE_URL` | `reranker_cohere_base_url` | `Option<String>` | Unset | Full URL of a custom Cohere-compatible rerank endpoint. |
-| `HINDSIGHT_API_RERANKER_COHERE_TIMEOUT` | `reranker_cohere_timeout` | `f64` | `60.0` | Request timeout for the Cohere reranker (seconds). |
-| `HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT` | `reranker_cohere_max_concurrent` | `i64` | `16` | Rerank requests in flight at once per process, across all recalls. |
-| `HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY` | `reranker_siliconflow_api_key` | `Option<String>` | Unset | `SiliconFlow` API key for reranking. |
-| `HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL` | `reranker_siliconflow_model` | `String` | `"BAAI/bge-reranker-v2-m3"` | `SiliconFlow` rerank model (e.g., `BAAI/bge-reranker-v2-m3`). |
-| `HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL` | `reranker_siliconflow_base_url` | `String` | `"https://api.siliconflow.cn/v1"` | Base URL for the `SiliconFlow` `/rerank` endpoint. |
-| `HINDSIGHT_API_RERANKER_SILICONFLOW_TIMEOUT` | `reranker_siliconflow_timeout` | `f64` | `60.0` | HTTP request timeout for `SiliconFlow` reranker (seconds). |
-| `HINDSIGHT_API_RERANKER_OPENROUTER_MODEL` | `reranker_openrouter_model` | `String` | `"cohere/rerank-v3.5"` | `OpenRouter` rerank model. |
-| `HINDSIGHT_API_RERANKER_OPENROUTER_API_KEY` | `reranker_openrouter_api_key` | `Option<String>` | Unset | `OpenRouter` rerank credential. |
-| `HINDSIGHT_API_RERANKER_OPENROUTER_BASE_URL` | `reranker_openrouter_base_url` | `String` | `"https://openrouter.ai/api/v1/rerank"` | Full `OpenRouter` rerank endpoint. |
-| `HINDSIGHT_API_RERANKER_OPENROUTER_EXTRA_BODY` | `reranker_openrouter_extra_body` | `Option<JsonObject>` | Unset | Additional `OpenRouter` rerank request settings. |
-| `HINDSIGHT_API_RERANKER_ZEROENTROPY_MODEL` | `reranker_zeroentropy_model` | `String` | `"zerank-2"` | `ZeroEntropy` rerank model. |
-| `HINDSIGHT_API_RERANKER_ZEROENTROPY_API_KEY` | `reranker_zeroentropy_api_key` | `Option<String>` | Unset | `ZeroEntropy` rerank credential. |
-| `HINDSIGHT_API_RERANKER_ZEROENTROPY_BASE_URL` | `reranker_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | `ZeroEntropy` rerank base URL. |
-| `HINDSIGHT_API_RERANKER_LITELLM_MODEL` | `reranker_litellm_model` | `String` | `"cohere/rerank-english-v3.0"` | `LiteLLM` rerank model. |
-| `HINDSIGHT_API_RERANKER_LITELLM_API_KEY` | `reranker_litellm_api_key` | `Option<String>` | Unset | `LiteLLM` rerank credential. |
-| `HINDSIGHT_API_RERANKER_LITELLM_API_BASE` | `reranker_litellm_api_base` | `Option<String>` | Unset | `LiteLLM` rerank proxy base URL. |
-| `HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE` | `reranker_max_tokens_per_candidate` | `Option<i64>` | Unset | Optional token cap for each remote rerank candidate. |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_API_KEY` | `reranker_typesafe_api_key` | `Option<String>` | Unset | Deprecated with the `typesafe` provider, use `HINDSIGHT_API_DECISION_MODEL_API_KEY`. |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_MODEL` | `reranker_typesafe_model` | `String` | `"jev-latest"` | Deprecated. `TypeSafe` model used to judge relevance. |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_BASE_URL` | `reranker_typesafe_base_url` | `String` | `"https://api.typesafe.ai"` | Deprecated. Base URL for the `TypeSafe` API. |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_TIMEOUT` | `reranker_typesafe_timeout` | `f64` | `60.0` | Deprecated. HTTP request timeout for the `TypeSafe` reranker (seconds). |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_MAX_CONCURRENT` | `reranker_typesafe_max_concurrent` | `i64` | `24` | Deprecated. Maximum in-flight `TypeSafe` requests. |
-| `HINDSIGHT_API_RERANKER_TYPESAFE_PRUNE_CANDIDATES` | `reranker_typesafe_prune_candidates` | `bool` | `false` | Deprecated. Ask a second question that cuts the ranked list where relevance ends, returning only the relevant candidates. |
-| `HINDSIGHT_API_HOST` | `host` | `Option<String>` | Unset | Network address on which the API listens. |
-| `HINDSIGHT_API_PORT` | `port` | `u16` | `8888` | Server port. |
-| `HINDSIGHT_API_HTTP_MAX_BODY_SIZE` | `http_max_body_size` | `i64` | `67108864` | Maximum JSON request body bytes. |
-| `HINDSIGHT_API_HTTP_REQUEST_TIMEOUT_SECONDS` | `http_request_timeout_seconds` | `Option<f64>` | Unset | Optional global HTTP request timeout in seconds. |
-| `HINDSIGHT_API_HTTP_CORS_ORIGINS` | `http_cors_origins` | `Vec<String>` | `[]` | Allowed browser origins; empty disables CORS; '*' allows any origin. |
-| `HINDSIGHT_API_GZIP_MIN_SIZE` | `gzip_min_size` | `i64` | `1024` | Minimum response bytes for gzip compression; negative disables it. |
-| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_IN_FLIGHT` | `admission_retain_max_in_flight` | `i64` | `0` | Concurrent retain HTTP requests; zero derives from core count and negative disables admission. |
-| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_WAIT_MS` | `admission_retain_max_wait_ms` | `f64` | `2000.0` | Maximum retain admission wait in milliseconds. |
-| `HINDSIGHT_API_ADMISSION_RECALL_MAX_IN_FLIGHT` | `admission_recall_max_in_flight` | `i64` | `0` | Concurrent recall HTTP requests; zero derives from core count and negative disables admission. |
-| `HINDSIGHT_API_ADMISSION_RECALL_MAX_WAIT_MS` | `admission_recall_max_wait_ms` | `f64` | `30000.0` | Maximum recall admission wait in milliseconds. |
-| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_IN_FLIGHT` | `admission_reflect_max_in_flight` | `i64` | `0` | Concurrent reflect HTTP requests; zero derives from core count and negative disables admission. |
-| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_WAIT_MS` | `admission_reflect_max_wait_ms` | `f64` | `5000.0` | Maximum reflect admission wait in milliseconds. |
-| `HINDSIGHT_API_BASE_PATH` | `base_path` | `String` | `""` | Base path for API when behind reverse proxy (e.g., `/hindsight`). |
-| `HINDSIGHT_API_LOG_LEVEL` | `log_level` | `String` | `"info"` | Log level: `debug`, `info`, `warning`, `error`. |
-| `HINDSIGHT_API_WORKERS` | `workers` | `i64` | `1` | Number of uvicorn worker processes. |
-| `HINDSIGHT_API_ACCESS_LOG` | `access_log` | `bool` | `false` | Enable uvicorn access log (`true`, `1`, `yes`, `on` to enable). |
-| `HINDSIGHT_API_MCP_AUTH_TOKEN` | `mcp_auth_token` | `Option<String>` | Unset | Bearer token for MCP authentication (optional). |
-| `HINDSIGHT_API_LOG_FORMAT` | `log_format` | `String` | `"text"` | Log format: `text` or `json` (structured logging for cloud platforms). |
-| `HINDSIGHT_API_LOG_JSON_FIELDS` | `log_json_fields` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of JSON log fields to emit (e.g. `severity,message,tenant`). |
-| `HINDSIGHT_API_MCP_ENABLED` | `mcp_enabled` | `bool` | `true` | Enable the streamable HTTP MCP server. |
-| `HINDSIGHT_API_MCP_PREFIX` | `mcp_prefix` | `String` | `"/mcp"` | Mount path for streamable HTTP MCP. |
-| `HINDSIGHT_API_MCP_DEFAULT_BANK_ID` | `mcp_default_bank_id` | `String` | `"default"` | Default MCP bank when neither the argument nor the `X-Bank-Id` header supplies one; `HINDSIGHT_MCP_BANK_ID` is accepted as an alias. |
-| `HINDSIGHT_API_MCP_ALLOWED_HOSTS` | `mcp_allowed_hosts` | `Vec<String>` | `[]` | Allowed MCP Host headers (empty permits deployment hostnames); browser Origin headers are checked against `HTTP_CORS_ORIGINS`. |
-| `HINDSIGHT_API_MCP_STATELESS` | `mcp_stateless` | `bool` | `false` | Use stateless HTTP transport (POST-only). |
-| `HINDSIGHT_API_MCP_INSTRUCTIONS` | `mcp_instructions` | `Option<String>` | Unset | Additional instructions appended to retain/recall tool descriptions. |
-| `HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH` | `enable_bank_llm_health` | `bool` | `false` | Allow status-only per-bank LLM connectivity probes. |
-| `HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT` | `enable_dry_run_extract` | `bool` | `true` | Enable read-only HTTP fact extraction previews. |
-| `HINDSIGHT_API_DEFAULT_BANK_TEMPLATE` | `default_bank_template` | `Option<JsonObject>` | Unset | Portable server-owned bank template applied when a memory bank is first created. |
-| `HINDSIGHT_API_ENABLE_BANK_CONFIG_API` | `enable_bank_config_api` | `bool` | `true` | Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`). |
-| `HINDSIGHT_API_TOKENIZER_ENCODING` | `tokenizer_encoding` | `Encoding` | `"o200k_base"` | Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed. |
-| `HINDSIGHT_API_GRAPH_RETRIEVER` | `graph_retriever` | `String` | `"link_expansion"` | Graph retrieval algorithm. |
-| `HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER` | `recall_trace_reranker_provider` | `bool` | `false` | Add `reranker_provider` to a recall's trace (`trace=true`): the reranker that scored it, which on a failover chain is the member that answered (`rrf` when the chain fell back to fusion order). |
-| `HINDSIGHT_API_BANK_INFO_CACHE_TTL_SECONDS` | `bank_info_cache_ttl_seconds` | `f64` | `5.0` | Seconds to reuse bank configuration for engine reads. Set zero to disable caching (D-040). |
-| `HINDSIGHT_API_BANK_INFO_CACHE_MAX_ENTRIES` | `bank_info_cache_max_entries` | `i64` | `2048` | Maximum number of bank config rows cached in this process. |
-| `HINDSIGHT_API_BANK_STATS_CACHE_TTL_SECONDS` | `bank_stats_cache_ttl_seconds` | `f64` | `60.0` | Time-to-live (seconds) for the `get_bank_stats` result cache. `0` disables caching, so every call runs the query. |
-| `HINDSIGHT_API_RETAIN_LLM_MAX_RETRIES` | `retain_llm_max_retries` | `i64` | `3` | Retries for fact extraction after an invalid model response. |
-| `HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT` | `retain_llm_max_concurrent` | `i64` | `32` | Maximum concurrent retain extraction requests. |
-| `HINDSIGHT_API_RETAIN_BATCH_TOKENS` | `retain_batch_tokens` | `i64` | `10000` | Target source-token limit for an extraction part. Queued documents remain intact; oversized chunks use extraction retry splitting. |
-| `HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS` | `retain_max_completion_tokens` | `i64` | `64000` | Max completion tokens for fact extraction LLM calls. |
-| `HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS` | `retain_chunk_context_tokens` | `i64` | `0` | Tokens of the neighbouring chunks — the end of the chunk before and the start of the chunk after — shown to fact extraction as read-only context. |
-| `HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS` | `retain_extract_causal_links` | `bool` | `true` | Extract causal relationships between facts. |
-| `HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS` | `retain_optional_fact_dimensions` | `bool` | `false` | Retain optional fact dimensions. |
-| `HINDSIGHT_API_RETAIN_MEMORY_BUDGET_MB` | `retain_memory_budget_mb` | `i64` | `128` | Estimated megabytes of response parsing, buffered facts, encoded payloads, embedding workspace and graph data allowed per retain part. Shared item fields are charged once per part. Streaming has at most two prepared parts in flight, with bounded provider concurrency. |
-| `HINDSIGHT_API_ENABLE_SESSIONS` | `enable_sessions` | `bool` | `false` | Live sessions on or off. |
-| `HINDSIGHT_API_ENABLE_KB` | `enable_kb` | `bool` | `true` | Enable knowledge banks. |
-| `HINDSIGHT_API_REFLECT_KB_SEARCH_IMAGES` | `reflect_kb_search_images` | `bool` | `true` | Add linked knowledge pictures to vision-capable reflect turns. |
-| `HINDSIGHT_API_REFLECT_KB_SEARCH_MAX_IMAGES` | `reflect_kb_search_max_images` | `i64` | `4` | Maximum linked knowledge pictures in a reflect retrieval. |
-| `HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET` | `reflect_kb_search_budget` | `String` | `"mid"` | Linked knowledge search depth (low, mid, high). |
-| `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER` | `kb_embeddings_provider` | `String` | `"local"` | Knowledge bank embedding provider. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_MODEL` | `kb_embeddings_model` | `Option<String>` | Unset | Knowledge bank embedding model. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_API_KEY` | `kb_embeddings_api_key` | `Option<String>` | Unset | Knowledge bank embedding credential. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_BASE_URL` | `kb_embeddings_base_url` | `Option<String>` | Unset | Knowledge bank embedding endpoint. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_DIMENSIONS` | `kb_embeddings_dimensions` | `Option<i64>` | Unset | Knowledge bank embedding dimensions. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_MODALITIES` | `kb_embeddings_modalities` | `Option<Vec<String>>` | Unset | Supported knowledge bank embedding modalities. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_BATCH_SIZE` | `kb_embeddings_batch_size` | `i64` | `32` | Knowledge bank embedding batch size. |
-| `HINDSIGHT_API_KB_EMBEDDINGS_MAX_IN_FLIGHT` | `kb_embeddings_max_in_flight` | `i64` | `16` | Knowledge bank embedding concurrency. |
-| `HINDSIGHT_API_KB_RERANKER_URL` | `kb_reranker_url` | `Option<String>` | Unset | Knowledge bank reranker endpoint. |
-| `HINDSIGHT_API_KB_RERANKER_API_KEY` | `kb_reranker_api_key` | `Option<String>` | Unset | Knowledge bank reranker credential. |
-| `HINDSIGHT_API_KB_RERANKER_MODEL` | `kb_reranker_model` | `Option<String>` | Unset | Knowledge bank reranker model. |
-| `HINDSIGHT_API_KB_RERANKER_MAX_TOKENS` | `kb_reranker_max_tokens` | `i64` | `120000` | Knowledge bank reranking token budget. |
-| `HINDSIGHT_API_KB_RERANKER_IMAGES` | `kb_reranker_images` | `bool` | `true` | Allow page and photo pictures in knowledge reranker inputs. |
-| `HINDSIGHT_API_KB_RERANKER_QUERY_IMAGES` | `kb_reranker_query_images` | `bool` | `false` | Allow image queries in multimodal reranking. |
-| `HINDSIGHT_API_KB_ENABLE_RERANKING` | `kb_enable_reranking` | `bool` | `true` | Rerank knowledge searches by default. |
-| `HINDSIGHT_API_KB_DISABLED_MEDIA_TYPES` | `kb_disabled_media_types` | `Vec<String>` | `[]` | Media types disabled for knowledge ingest. |
-| `HINDSIGHT_API_KB_IMAGE_TOKENS` | `kb_image_tokens` | `i64` | `280` | Image token budget. |
-| `HINDSIGHT_API_KB_MAX_IMAGE_MEGAPIXELS` | `kb_max_image_megapixels` | `i64` | `178` | Maximum image resolution in megapixels. |
-| `HINDSIGHT_API_KB_MAX_VIDEO_WORK_SECONDS` | `kb_max_video_work_seconds` | `i64` | `7200` | Maximum video frame processing work. |
-| `HINDSIGHT_API_KB_MAX_FILE_MB` | `kb_max_file_mb` | `i64` | `500` | Maximum knowledge file size in MiB. |
-| `HINDSIGHT_API_KB_MAX_MEDIA_SECONDS` | `kb_max_media_seconds` | `i64` | `7200` | Maximum audio or video duration. |
-| `HINDSIGHT_API_KB_MAX_PDF_PAGES` | `kb_max_pdf_pages` | `i64` | `2000` | Maximum PDF pages. |
-| `HINDSIGHT_API_KB_AUDIO_WINDOW_SECONDS` | `kb_audio_window_seconds` | `i64` | `60` | Audio passage window. |
-| `HINDSIGHT_API_KB_VIDEO_WINDOW_SECONDS` | `kb_video_window_seconds` | `i64` | `30` | Video passage window. |
-| `HINDSIGHT_API_KB_MEDIA_OVERLAP_SECONDS` | `kb_media_overlap_seconds` | `i64` | `5` | Overlap between media passages. |
-| `HINDSIGHT_API_KB_PDF_PAGE_PIXELS` | `kb_pdf_page_pixels` | `i64` | `1536` | PDF render size. |
-| `HINDSIGHT_API_KB_PDF_BANDS` | `kb_pdf_bands` | `bool` | `false` | Enable extra PDF band vectors. |
-| `HINDSIGHT_API_KB_PDF_TEXT_WEIGHT` | `kb_pdf_text_weight` | `f64` | `0.7` | Text weight for PDF search. |
-| `HINDSIGHT_API_KB_KEYWORD_WEIGHT` | `kb_keyword_weight` | `f64` | `0.2` | Keyword search fusion weight. |
-| `HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS` | `kb_text_passage_tokens` | `i64` | `512` | Target text passage size in tokens. |
-| `HINDSIGHT_API_KB_INGEST_CHILD_BYTES` | `kb_ingest_child_bytes` | `i64` | `1048576` | Preferred bytes per queued knowledge ingest child. |
-| `HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB` | `kb_ingest_memory_budget_mb` | `i64` | `128` | Bounded knowledge ingest preparation memory. |
-| `HINDSIGHT_API_ENABLE_OBSERVATION_HISTORY` | `enable_observation_history` | `bool` | `true` | Track history of changes to each observation (previous text/tags/dates + timestamp), stored one row per change in the `observation_history` table. |
-| `HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENTRIES` | `observation_history_max_entries` | `i64` | `50` | Max history rows kept per observation. |
-| `HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY` | `enable_mental_model_history` | `bool` | `true` | Track history of content changes to each mental model (previous content + timestamp), stored one row per change in the `mental_model_history` table. |
-| `HINDSIGHT_API_CONSOLIDATION_BATCH_SIZE` | `consolidation_batch_size` | `i64` | `50` | Memories to load per batch (internal optimization). |
-| `HINDSIGHT_API_CONSOLIDATION_DEDUP_THRESHOLD` | `consolidation_dedup_threshold` | `f64` | `0.97` | Cosine similarity at/above which a newly-created or freshly-updated observation is reconciled against an existing near-identical one via a focused 1-by-1 LLM "merge or keep" call (the model reads both texts, so a number/negation/entity difference is respected). |
-| `HINDSIGHT_API_CONSOLIDATION_MAX_TOKENS` | `consolidation_max_tokens` | `i64` | `512` | Max tokens for recall when finding related observations during consolidation. |
-| `HINDSIGHT_API_CONSOLIDATION_MAX_COMPLETION_TOKENS` | `consolidation_max_completion_tokens` | `Option<i64>` | Unset | Max completion tokens requested for each consolidation LLM batch call. |
-| `HINDSIGHT_API_CONSOLIDATION_RECALL_BUDGET` | `consolidation_recall_budget` | `String` | `"low"` | Budget level for the recall pass inside consolidation (`low`, `mid`, `high`). |
-| `HINDSIGHT_API_CONSOLIDATION_MAX_ATTEMPTS` | `consolidation_max_attempts` | `i64` | `3` | Outer retry attempts for the consolidation LLM batch call, used only for connection and rate-limit style failures (with backoff between attempts). |
-| `HINDSIGHT_API_CONSOLIDATION_MAX_OUTAGE_RETRIES` | `consolidation_max_outage_retries` | `i64` | `5` | How many times a provider outage (5xx, timeout, connection error, a 429 without a reset time, or 402) may stop consolidation on the same fact before that fact is marked failed. |
-| `HINDSIGHT_API_SKIP_LLM_VERIFICATION` | `skip_llm_verification` | `bool` | `false` | Skip LLM connection check on startup. |
-| `HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP` | `run_migrations_on_startup` | `bool` | `true` | Run database migrations on API startup. |
-| `HINDSIGHT_API_MIGRATION_ISOLATION` | `migration_isolation` | `String` | `"false"` | PostgreSQL migration isolation setting. |
-| `HINDSIGHT_API_MIGRATION_CONCURRENCY` | `migration_concurrency` | `i64` | `1` | Maximum tenant schemas migrated concurrently. |
-| `HINDSIGHT_API_DB_POOL_MIN_SIZE` | `db_pool_min_size` | `i64` | `5` | Minimum connections in the primary pool. |
-| `HINDSIGHT_API_DB_POOL_MAX_SIZE` | `db_pool_max_size` | `i64` | `100` | Maximum connections in the primary pool. |
-| `HINDSIGHT_API_DB_COMMAND_TIMEOUT` | `db_command_timeout` | `i64` | `60` | PostgreSQL command timeout in seconds (asyncpg client-side). |
-| `HINDSIGHT_API_DB_ACQUIRE_TIMEOUT` | `db_acquire_timeout` | `i64` | `30` | Connection acquisition timeout in seconds. |
-| `HINDSIGHT_API_DB_STATEMENT_TIMEOUT` | `db_statement_timeout` | `i64` | `600` | Postgres `statement_timeout` applied to every pool connection, in seconds. |
-| `HINDSIGHT_API_DB_MAX_PARALLEL_WORKERS_PER_GATHER` | `db_max_parallel_workers_per_gather` | `Option<i64>` | Unset | Optional Postgres `max_parallel_workers_per_gather` applied to every pool connection of this process. |
-| `HINDSIGHT_API_DB_SESSION_SETUP_ON_ACQUIRE` | `db_session_setup_on_acquire` | `bool` | `true` | Whether the per-connection session settings above (`statement_timeout`, `max_parallel_workers_per_gather`, `jit = off`, the trigram threshold, the vector-search tuning, and — on the `vchord` text-search backend — the search path) are re-applied every time a connection is taken from the pool, not only when it is first opened. |
-| `HINDSIGHT_API_RETAIN_ENTITY_RESOLUTION_BATCH_SIZE` | `retain_entity_resolution_batch_size` | `i64` | `100` | Maximum unique names per trigram entity lookup. |
-| `HINDSIGHT_API_RETAIN_ENTITY_RESOLUTION_MAX_CANDIDATES` | `retain_entity_resolution_max_candidates` | `i64` | `200` | Maximum trigram candidates per entity name. |
-| `HINDSIGHT_API_ENTITY_TRGM_SIMILARITY_THRESHOLD` | `entity_trgm_similarity_threshold` | `f64` | `0.3` | Postgres `pg_trgm.similarity_threshold` applied to every pool connection, governing how close a name must be for entity resolution's `%` trigram match to treat it as a candidate. |
-| `HINDSIGHT_API_ENTITY_INTRABATCH_MERGE_SIMILARITY` | `entity_intrabatch_merge_similarity` | `f64` | `0.5` | Trigram similarity (pg_trgm-equivalent, computed in-memory) at/above which two brand-new names created by the same retain are merged into a single entity (in-batch dedup of surface-form variants — e.g. the same name with different emoji/case/suffix). |
-| `HINDSIGHT_API_ENTITY_MERGE_MIN_SIMILARITY` | `entity_merge_min_similarity` | `f64` | `0.3` | Minimum trigram similarity a name must have with an existing entity before that entity can be reused for it, whatever the other resolution signals say. |
-| `HINDSIGHT_API_LAZY_RERANKER` | `lazy_reranker` | `bool` | `false` | Defer reranker initialization until the first recall. |
-| `HINDSIGHT_API_MODEL_INIT_TIMEOUT` | `model_init_timeout` | `f64` | `300.0` | Wall-clock cap (seconds) on startup model/connection initialization. |
-| `HINDSIGHT_API_WORKER_ENABLED` | `worker_enabled` | `bool` | `true` | Enable the internal worker in the API process. |
-| `HINDSIGHT_API_WORKER_ID` | `worker_id` | `Option<String>` | Unset | Unique worker identifier. |
-| `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `worker_poll_interval_ms` | `i64` | `5000` | Fallback worker poll interval in milliseconds (D-021). |
-| `HINDSIGHT_API_SESSION_CHECK_QUIET_MS` | `session_check_quiet_ms` | `i64` | `1000` | Quiet time in milliseconds before a watcher checks the next session moment. |
-| `HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS` | `session_check_max_wait_ms` | `i64` | `3000` | Maximum wait in milliseconds before checking a pending session moment. |
-| `HINDSIGHT_API_SESSION_IDLE_MS` | `session_idle_ms` | `i64` | `600000` | Time in milliseconds until an idle session saves its unsaved turns. |
-| `HINDSIGHT_API_SESSION_RETENTION_DAYS` | `session_retention_days` | `i64` | `7` | Days to keep session turns and moments (0 keeps them indefinitely). |
-| `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` | `session_save_every_turns` | `i64` | `10` | With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle. |
-| `HINDSIGHT_API_WORKER_MAX_RETRIES` | `worker_max_retries` | `i64` | `3` | Max retries before marking task failed. |
-| `HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS` | `worker_task_retry_backoff_seconds` | `i64` | `60` | Seconds between retries on transient task failure. |
-| `HINDSIGHT_API_BACKPRESSURE_DEFER_SECONDS` | `backpressure_defer_seconds` | `i64` | `120` | Delay a worker operation when its storage is overloaded without spending a retry. |
-| `HINDSIGHT_API_WORKER_HTTP_PORT` | `worker_http_port` | `i64` | `8889` | HTTP port for worker metrics/health (worker CLI only). |
-| `HINDSIGHT_API_WORKER_MAX_SLOTS` | `worker_max_slots` | `i64` | `10` | Maximum concurrent tasks per worker (total across all operation types). |
-| `HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS` | `worker_shutdown_drain_seconds` | `f64` | `20.0` | On SIGTERM a worker (the API's embedded one included) stops claiming at once, then waits this long for in-flight tasks before cancelling them and handing them back to `pending` for another worker. |
-| `HINDSIGHT_API_OPERATION_RETENTION_DAYS` | `operation_retention_days` | `i64` | `0` | Static server-wide retention window for completed, failed, and cancelled operation rows, including their task payload and result metadata. `0` (the default) keeps them indefinitely; set a positive number of days to enable automatic pruning. |
-| `HINDSIGHT_API_AUDIT_LOG_ACTIONS` | `audit_log_actions` | `Vec<String>` | `[]` | Comma-separated audit action allowlist; empty audits all eligible actions. |
-| `HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS` | `audit_log_retention_days` | `i64` | `-1` | Retention of audit rows in days; nonpositive keeps them. |
-| `HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS` | `llm_trace_retention_days` | `i64` | `1` | Retention of LLM request traces in days; nonpositive keeps them. |
-| `HINDSIGHT_API_LLM_TRACE_ENABLED` | `llm_trace_enabled` | `bool` | `true` | Persist model call traces asynchronously. |
-| `HINDSIGHT_API_LLM_TRACE_DETAIL` | `llm_trace_detail` | `String` | `"full"` | Full model call payloads or metadata-only tracing (`full` or `metadata`). |
-| `HINDSIGHT_API_LLM_TRACE_SCOPES` | `llm_trace_scopes` | `Vec<String>` | `[]` | Comma-separated scopes to include; a trailing * matches a prefix. |
-| `HINDSIGHT_API_LLM_TRACE_EXCLUDE_SCOPES` | `llm_trace_exclude_scopes` | `Vec<String>` | `[]` | Comma-separated scopes to exclude; a trailing * matches a prefix. |
-| `HINDSIGHT_API_LLM_TRACE_MAX_CHARS` | `llm_trace_max_chars` | `i64` | `50000` | Maximum characters of each stored model request or response. |
-| `HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT` | `llm_trace_delete_with_document` | `bool` | `false` | Delete document-specific traces when deleting the document. |
-| `HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS` | `retention_sweep_interval_seconds` | `i64` | `3600` | Interval for retention pruning; zero disables the sweep. |
-| `HINDSIGHT_API_METRICS_INCLUDE_BANK_ID` | `metrics_include_bank_id` | `bool` | `false` | Include bank ID in operation metric labels. |
-| `HINDSIGHT_API_METRICS_INCLUDE_TENANT` | `metrics_include_tenant` | `bool` | `false` | Include tenant in metric labels. |
-| `HINDSIGHT_API_METRICS_BACKLOG_ENABLED` | `metrics_backlog_enabled` | `bool` | `false` | Collect periodic asynchronous operation and consolidation backlog metrics. |
-| `HINDSIGHT_API_METRICS_WORKER_LABEL` | `metrics_worker_label` | `bool` | `false` | Accepted for reference compatibility; the native runtime exports one recorder per process. |
-| `HINDSIGHT_API_LOOP_WATCHDOG_ENABLED` | `loop_watchdog_enabled` | `bool` | `true` | Detect runtime-wide scheduling stalls with a watchdog thread. |
-| `HINDSIGHT_API_LOOP_WATCHDOG_STALL_THRESHOLD_MS` | `loop_watchdog_stall_threshold_ms` | `i64` | `1000` | Watchdog stall threshold in milliseconds. |
-| `HINDSIGHT_API_LOOP_WATCHDOG_POLL_INTERVAL_MS` | `loop_watchdog_poll_interval_ms` | `i64` | `250` | Watchdog ping period in milliseconds. |
-| `HINDSIGHT_API_LOOP_LAG_METRIC` | `loop_lag_metric` | `bool` | `false` | Record runtime readiness delay in a histogram. |
-| `HINDSIGHT_API_LOOP_LAG_REPORT_SECONDS` | `loop_lag_report_seconds` | `f64` | `0.0` | Runtime lag summary reporting interval; zero disables reports. |
-| `HINDSIGHT_API_OTEL_TRACES_ENABLED` | `otel_traces_enabled` | `bool` | `false` | Export distributed traces using OTLP HTTP/protobuf. |
-| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_ENDPOINT` | `otel_exporter_otlp_endpoint` | `Option<String>` | Unset | Optional OTLP endpoint overriding the standard environment setting. |
-| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_HEADERS` | `otel_exporter_otlp_headers` | `Option<String>` | Unset | Optional comma-separated OTLP exporter headers. |
-| `HINDSIGHT_API_OTEL_SERVICE_NAME` | `otel_service_name` | `Option<String>` | Unset | `OTel` service name (defaults to hindsight-api). |
-| `HINDSIGHT_API_OTEL_DEPLOYMENT_ENVIRONMENT` | `otel_deployment_environment` | `String` | `"development"` | Deployment environment attribute in OTLP resources. |
-| `HINDSIGHT_API_OPERATION_CLEANUP_BATCH_SIZE` | `operation_cleanup_batch_size` | `i64` | `1000` | Maximum expired terminal operation rows deleted per tenant schema during each cleanup cycle. |
-| `HINDSIGHT_API_RETAIN_MAX_CONCURRENT` | `retain_max_concurrent` | `i64` | `4` | Max concurrent retain DB phases (HNSW reads + writes). |
-| `HINDSIGHT_API_RETAIN_SUBBATCH_CONCURRENCY` | `retain_subbatch_concurrency` | `i64` | `1` | Sub-batches of one document processed at a time. |
-| `HINDSIGHT_API_RETAIN_STORE_MAX_CONCURRENT` | `retain_store_max_concurrent` | `i64` | `16` | Retain store max concurrent. |
-| `HINDSIGHT_API_RETAIN_WALL_TIMEOUT` | `retain_wall_timeout` | `i64` | `3600` | Wall-clock ceiling in seconds for one retain task in the worker. |
-| `HINDSIGHT_API_CONSOLIDATION_WALL_TIMEOUT` | `consolidation_wall_timeout` | `i64` | `7200` | Ceiling in seconds on how long one consolidation task in the worker may run without making progress. |
-| `HINDSIGHT_API_REFLECT_WALL_TIMEOUT` | `reflect_wall_timeout` | `i64` | `300` | Wall-clock ceiling in seconds for a reflect operation. |
-| `HINDSIGHT_API_REFLECT_MAX_ITERATIONS` | `reflect_max_iterations` | `i64` | `10` | Max tool call iterations before forcing a response. |
-| `HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS` | `reflect_max_context_tokens` | `i64` | `100000` | Max accumulated context tokens in the reflect loop before forcing final synthesis. |
-| `HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS` | `reflect_max_completion_tokens` | `Option<i64>` | Unset | Transport-level output cap (`max_completion_tokens`) for reflect's final synthesis call. |
-| `HINDSIGHT_API_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS` | `consolidation_reconcile_interval_seconds` | `i64` | `300` | Interval for the background sweep that re-schedules consolidation for banks with unconsolidated facts but no consolidation in progress — recovering facts left unscheduled when a consolidation operation failed terminally (e.g. the LLM provider was unavailable). |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE` | `embeddings_openai_batch_size` | `i64` | `100` | Max inputs per `embeddings.create` call for `openai`/`openrouter` providers — lower this when the upstream endpoint enforces stricter limits (for example `DashScope` caps at 10) |
-| `HINDSIGHT_API_EMBEDDINGS_TEI_BATCH_SIZE` | `embeddings_tei_batch_size` | `i64` | `32` | Max texts per TEI `/embed` request, and the unit the client fans out over (see `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS`). |
-| `HINDSIGHT_API_EMBEDDINGS_GEMINI_BATCH_SIZE` | `embeddings_gemini_batch_size` | `i64` | `100` | Max texts per `embed_content` request, and the unit the client fans out over (see `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS`). |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS` | `embeddings_openai_dimensions` | `Option<i64>` | Unset | Optional requested output dimensions for `OpenAI` `text-embedding-3` models (e.g., `384` to match an existing pgvector schema). |
-| `HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY` | `embeddings_openai_extra_body` | `Option<JsonObject>` | Unset | JSON dict of extra request-body params sent on every embeddings call for the `openai`, `openrouter` and `requesty` providers — for example `OpenRouter` routing preferences `{"provider":{"zdr":true,"data_collection":"deny","only":["deepinfra/us"]}}`. |
-| `HINDSIGHT_API_BM25_MAX_QUERY_TERMS` | `bm25_max_query_terms` | `i64` | `16` | Cap on the number of terms in the native PostgreSQL BM25 `tsquery`. |
-| `HINDSIGHT_API_BM25_SELECTIVE_TERMS` | `bm25_selective_terms` | `bool` | `true` | When the cap above trims a query, whether to keep the most selective terms (lowest document frequency, from `pg_stats`) rather than the first N. `true` is strictly better for recall at no extra cost when stats exist; set `false` to opt out of the catalog read and cap by position. |
-| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ` | `text_search_extension_native_max_term_doc_freq` | `f64` | `1.0` | Drop native BM25 query terms found in more than this share of the searched table's rows (memories, and pages for page search) (tenant-wide document frequency from `pg_stats`, `0.0`–`1.0`), whatever the query length. |
-| `HINDSIGHT_API_WEBHOOK_URL` | `webhook_url` | `Option<String>` | Unset | Optional server-wide webhook destination. |
-| `HINDSIGHT_API_WEBHOOK_SECRET` | `webhook_secret` | `Option<String>` | Unset | Signing secret for the server-wide webhook. |
-| `HINDSIGHT_API_WEBHOOK_EVENT_TYPES` | `webhook_event_types` | `Vec<String>` | `["consolidation.completed"]` | Comma-separated events delivered to the server-wide webhook. |
-| `HINDSIGHT_API_WEBHOOK_EXPOSE_RESPONSE_BODY` | `webhook_expose_response_body` | `bool` | `false` | Allow storage of bounded upstream webhook response bodies for delivery history. |
-| `HINDSIGHT_API_WEBHOOK_ALLOWED_HOSTS` | `webhook_allowed_hosts` | `Vec<String>` | `[]` | Comma-separated hosts or IP/CIDR ranges permitted as webhook destinations in addition to public addresses. |
-| `HINDSIGHT_API_TENANT_EXTENSION` | `tenant_extension` | `Option<String>` | Unset | Compiled tenant extension: default, api-key, static-keys or the corresponding Python class path (D-006). |
-| `HINDSIGHT_API_TENANT_API_KEY` | `tenant_api_key` | `Option<String>` | Unset | Credential for the API-key tenant extension. |
-| `HINDSIGHT_API_TENANT_MCP_AUTH_DISABLED` | `tenant_mcp_auth_disabled` | `bool` | `false` | Allow unauthenticated MCP access with the single-tenant API-key extension. |
-| `HINDSIGHT_API_TENANT_USERS` | `tenant_users` | `Option<String>` | Unset | Comma-separated `user_id:api_key` entries for the static-keys tenant extension. |
-| `HINDSIGHT_API_TENANT_SCHEMA_PREFIX` | `tenant_schema_prefix` | `String` | `"user"` | Schema prefix used by static-keys tenants. |
-| `HINDSIGHT_API_TENANT_SCHEMA` | `tenant_schema` | `Option<String>` | Unset | Optional schema override for the default tenant extension. |
-| `HINDSIGHT_API_MCP_LOCAL_API_KEY` | `mcp_local_api_key` | `Option<String>` | Unset | Tenant credential for the native stdio MCP process (D-101). |
-| `HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION` | `operation_validator_extension` | `Option<String>` | Unset | Operation validator extension selection. Custom extensions require a compiled implementation (D-006). |
-| `HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION` | `memory_defense_extension` | `Option<String>` | Unset | Memory defense extension selection. Defaults to the built-in regex extension (D-006). |
-| `HINDSIGHT_API_LLM_REQUEST_EXTENSION` | `llm_request_extension` | `Option<String>` | Unset | Dynamic Python LLM request extensions are unsupported (D-007). |
-| `HINDSIGHT_API_MODEL_CALL_EXTENSION` | `model_call_extension` | `Option<String>` | Unset | Dynamic Python model-call extensions are unsupported (D-007). |
-| `HINDSIGHT_API_HTTP_EXTENSION` | `http_extension` | `Option<String>` | Unset | Dynamic Python HTTP extensions are unsupported (D-007). |
-| `HINDSIGHT_API_MCP_EXTENSION` | `mcp_extension` | `Option<String>` | Unset | Dynamic Python MCP extensions are unsupported (D-007). |
-| `HINDSIGHT_API_EXTENSION_PASSTHROUGH_HEADERS` | `extension_passthrough_headers` | `Vec<String>` | `[]` | Comma-separated request headers available to extensions. |
-| `HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS` | `maintenance_start_jitter_seconds` | `i64` | `60` | Upper bound on a random delay applied before a process runs its first maintenance tick. |
-| `HINDSIGHT_API_EMBEDDINGS_MAX_RETRIES` | `embeddings_max_retries` | `i64` | `4` | Retries after the first attempt when a remote embedding call fails transiently (5xx, timeout, connection error). `0` disables retrying. |
-| `HINDSIGHT_API_EMBEDDINGS_RETRY_BUDGET` | `embeddings_retry_budget` | `f64` | `15.0` | Total retry time in seconds shared across the batches of one Cohere, Google, NVIDIA, or `ZeroEntropy` embedding call. `0` disables retrying for these providers. |
-| `HINDSIGHT_API_RERANKER_MAX_RETRIES` | `reranker_max_retries` | `i64` | `3` | Retries after the first attempt when a remote rerank call fails transiently (5xx, timeout, connection error, `429` quota). `0` disables retrying. |
-| `HINDSIGHT_API_DECISION_MODEL_PROVIDER` | `decision_model_provider` | `String` | `"none"` | `none`, `hindsight`, `typesafe`, `cloudflare`, `openai` or `gemini` (see below). |
-| `HINDSIGHT_API_DECISION_MODEL_API_KEY` | `decision_model_api_key` | `Option<String>` | Unset | API key (Cloudflare: an API token with Workers AI access). |
-| `HINDSIGHT_API_DECISION_MODEL_BASE_URL` | `decision_model_base_url` | `Option<String>` | Unset | API base URL. |
-| `HINDSIGHT_API_DECISION_MODEL_MODEL` | `decision_model_model` | `Option<String>` | Unset | Override the provider's decision model. |
-| `HINDSIGHT_API_DECISION_MODEL_TIMEOUT` | `decision_model_timeout` | `f64` | `60.0` | Decision request timeout in seconds. |
-| `HINDSIGHT_API_DECISION_MODEL_MAX_CONCURRENT` | `decision_model_max_concurrent` | `i64` | `24` | Maximum concurrent decision requests. |
-| `HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS` | `decision_model_max_request_tokens` | `Option<i64>` | Unset | Override the provider's decision token window. |
-| `HINDSIGHT_API_DECISION_MODEL_MAX_QUESTIONS` | `decision_model_max_questions` | `Option<i64>` | Unset | Maximum questions per decision request. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK` | `recall_decision_model_fallback` | `bool` | `false` | When the decision model fails or refuses a recall's ranking after its retries, rank that recall with the configured `HINDSIGHT_API_RERANKER_*` reranker (failover chain included) instead of failing it. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER` | `recall_decision_model_provider` | `Option<String>` | Unset | Recall decision model provider. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_API_KEY` | `recall_decision_model_api_key` | `Option<String>` | Unset | Recall decision model credential. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_BASE_URL` | `recall_decision_model_base_url` | `Option<String>` | Unset | Recall decision model base URL. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_MODEL` | `recall_decision_model_model` | `Option<String>` | Unset | Recall decision model identifier. |
-| `HINDSIGHT_API_REFLECT_DECISION_MODEL_PROVIDER` | `reflect_decision_model_provider` | `Option<String>` | Unset | Reflect decision model provider. |
-| `HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY` | `reflect_decision_model_api_key` | `Option<String>` | Unset | Reflect decision model api key. |
-| `HINDSIGHT_API_REFLECT_DECISION_MODEL_BASE_URL` | `reflect_decision_model_base_url` | `Option<String>` | Unset | Reflect decision model base url. |
-| `HINDSIGHT_API_REFLECT_DECISION_MODEL_MODEL` | `reflect_decision_model_model` | `Option<String>` | Unset | Reflect decision model identifier. |
-| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_PROVIDER` | `consolidation_decision_model_provider` | `Option<String>` | Unset | Consolidation decision model provider. |
-| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_API_KEY` | `consolidation_decision_model_api_key` | `Option<String>` | Unset | Consolidation decision model api key. |
-| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL` | `consolidation_decision_model_base_url` | `Option<String>` | Unset | Consolidation decision model base url. |
-| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_MODEL` | `consolidation_decision_model_model` | `Option<String>` | Unset | Consolidation decision model identifier. |
+| Environment variable | Field | Type | Default | Support | Description |
+|---|---|---|---|---|---|
+| `HINDSIGHT_API_ENABLE_FILE_UPLOAD_API` | `enable_file_upload_api` | `bool` | `true` | Supported | Enable the file upload and asynchronous retain API. |
+| `HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API` | `enable_document_export_api` | `bool` | `true` | Supported | Allow document and bank archive exports. |
+| `HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API` | `enable_document_import_api` | `bool` | `true` | Supported | Allow document and bank archive imports. |
+| `HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN` | `file_delete_after_retain` | `bool` | `true` | Supported | Delete source-file bytes following successful retain. |
+| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE` | `file_conversion_max_batch_size` | `i64` | `10` | Supported | Maximum uploaded files per request. |
+| `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` | `file_conversion_max_batch_size_mb` | `i64` | `100` | Supported | Maximum combined upload size in MiB. |
+| `HINDSIGHT_API_FILE_STORAGE_TYPE` | `file_storage_type` | `String` | `"native"` | Supported | File storage backend: native, s3, gcs, azure. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_BUCKET` | `file_storage_s3_bucket` | `Option<String>` | Unset | Supported | S3 bucket name. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_REGION` | `file_storage_s3_region` | `Option<String>` | Unset | Supported | S3 region. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_ENDPOINT` | `file_storage_s3_endpoint` | `Option<String>` | Unset | Supported | S3-compatible endpoint. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_ACCESS_KEY_ID` | `file_storage_s3_access_key_id` | `Option<String>` | Unset | Supported | S3 access key ID. |
+| `HINDSIGHT_API_FILE_STORAGE_S3_SECRET_ACCESS_KEY` | `file_storage_s3_secret_access_key` | `Option<String>` | Unset | Supported | S3 secret access key. |
+| `HINDSIGHT_API_FILE_STORAGE_GCS_BUCKET` | `file_storage_gcs_bucket` | `Option<String>` | Unset | Supported | Google Cloud Storage bucket. |
+| `HINDSIGHT_API_FILE_STORAGE_GCS_SERVICE_ACCOUNT_KEY` | `file_storage_gcs_service_account_key` | `Option<String>` | Unset | Supported | Google service-account JSON credentials. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_CONTAINER` | `file_storage_azure_container` | `Option<String>` | Unset | Supported | Azure Blob Storage container. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_NAME` | `file_storage_azure_account_name` | `Option<String>` | Unset | Supported | Azure storage account name. |
+| `HINDSIGHT_API_FILE_STORAGE_AZURE_ACCOUNT_KEY` | `file_storage_azure_account_key` | `Option<String>` | Unset | Supported | Azure storage account key. |
+| `HINDSIGHT_API_FILE_PARSER` | `file_parser` | `Vec<String>` | `["markitdown"]` | Supported | Ordered fallback chain of file parser names. |
+| `HINDSIGHT_API_FILE_PARSER_ALLOWLIST` | `file_parser_allowlist` | `Option<Vec<String>>` | Unset | Supported | Client-requestable parser names, all registered when unset. |
+| `HINDSIGHT_API_FILE_PARSER_IRIS_TOKEN` | `file_parser_iris_token` | `Option<String>` | Unset | Supported | Iris API token. |
+| `HINDSIGHT_API_FILE_PARSER_IRIS_ORG_ID` | `file_parser_iris_org_id` | `Option<String>` | Unset | Supported | Iris organization ID. |
+| `HINDSIGHT_API_FILE_PARSER_LLAMA_PARSE_API_KEY` | `file_parser_llama_parse_api_key` | `Option<String>` | Unset | Supported | `LlamaParse` API key. |
+| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_ENABLED` | `file_parser_markitdown_ocr_enabled` | `bool` | `false` | Supported | Enable vision model OCR for image files. |
+| `HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_PROMPT` | `file_parser_markitdown_ocr_prompt` | `String` | `"You are a precise OCR transcription engine.\n\nTranscribe only the visible text in the image. Do not describe the image, summarize it, translate it, infer missing content, or add commentary. Preserve the original language, wording, numbers, punctuation, capitalization, and reading order. Reconstruct headings, lists, key-value fields, stamps, and tables as clean Markdown when the layout is clear. If text is unreadable or uncertain, write [unclear] for that span. Return only the extracted Markdown."` | Supported | Prompt for image OCR. |
+| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_SIZE_MB` | `retain_attachment_max_size_mb` | `i64` | `20` | Supported | Maximum decoded size of an inline attachment in MiB. |
+| `HINDSIGHT_API_RETAIN_ATTACHMENT_MAX_COUNT` | `retain_attachment_max_count` | `i64` | `50` | Supported | Maximum number of inline attachments per retain item. |
+| `HINDSIGHT_API_DATABASE_BACKEND` | `database_backend` | `String` | `"postgresql"` | Supported | Database backend. Rust supports PostgreSQL. |
+| `HINDSIGHT_API_DATABASE_URL` | `database_url` | `Option<String>` | Unset | Supported | PostgreSQL connection URL for server and worker startup. |
+| `HINDSIGHT_API_READ_DATABASE_URL` | `read_database_url` | `Option<String>` | Unset | Supported | Optional read-replica PostgreSQL URL. |
+| `HINDSIGHT_API_READ_DB_POOL_MIN_SIZE` | `read_db_pool_min_size` | `i64` | `5` | Supported | Minimum connections in the read-replica pool (only used when `READ_DATABASE_URL` is set). |
+| `HINDSIGHT_API_READ_DB_POOL_MAX_SIZE` | `read_db_pool_max_size` | `i64` | `100` | Supported | Maximum connections in the read-replica pool (only used when `READ_DATABASE_URL` is set). |
+| `HINDSIGHT_API_MIGRATION_DATABASE_URL` | `migration_database_url` | `Option<String>` | Unset | Supported | Direct PostgreSQL URL for running migrations, bypassing connection poolers (for example `PgBouncer`). |
+| `HINDSIGHT_API_DATABASE_SCHEMA` | `database_schema` | `String` | `"public"` | Supported | PostgreSQL schema name for tables. |
+| `HINDSIGHT_API_VECTOR_EXTENSION` | `vector_extension` | `String` | `"pgvector"` | Supported | PostgreSQL vector index extension. |
+| `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` | `vector_index_min_rows` | `i64` | `10000` | Supported | Minimum rows per bank and fact type for a vector index. Set zero for eager indexing (D-020). |
+| `HINDSIGHT_API_ANN_ITERATIVE_SCAN` | `ann_iterative_scan` | `bool` | `true` | Supported | Let a vector index scan resume until the query's `LIMIT` is satisfied, instead of stopping when its first candidate list drains. |
+| `HINDSIGHT_API_ANN_MAX_SCAN_TUPLES` | `ann_max_scan_tuples` | `i64` | `4000` | Supported | Ceiling on how many tuples a single resumed scan may visit (`hnsw.max_scan_tuples`). |
+| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION` | `text_search_extension` | `String` | `"native"` | Supported | PostgreSQL text search backend. Rust supports native text search (D-008). |
+| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE` | `text_search_extension_native_language` | `String` | `"english"` | Supported | PostgreSQL text search dictionary used by the `native` backend (e.g. `english`, `french`, `simple`, `zhparser`). |
+| `HINDSIGHT_API_QUERY_ANALYZER` | `query_analyzer` | `String` | `"text2date"` | Supported | Date extraction model used by recall. Rust supports text2date (D-005). |
+| `HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES` | `query_analyzer_languages` | `Option<Vec<String>>` | Unset | Compatibility only (D-114) | Comma-separated query analyzer language hints. |
+| `HINDSIGHT_API_LLM_OUTPUT_LANGUAGE` | `llm_output_language` | `Option<String>` | Unset | Supported | When set, forces every LLM-generated artifact (retain facts, consolidation observations, reflect responses) into this language. |
+| `HINDSIGHT_API_LLM_SUPPORTS_STRING_PATTERN` | `llm_supports_string_pattern` | `bool` | `false` | Compatibility only (D-042) | Whether the LLM backend accepts JSON Schema `pattern` in structured-output schemas. |
+| `HINDSIGHT_API_EMBEDDINGS_PROVIDER` | `embeddings_provider` | `String` | `"local"` | Supported | Provider: `local`, `onnx`, `tei`, `hindsight`, `openai`, `openai-codex`, `openrouter`, `requesty`, `cohere`, `google`, `zeroentropy`, `nvidia`, `litellm`, or `litellm-sdk`. |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL` | `embeddings_local_model` | `String` | `"BAAI/bge-small-en-v1.5"` | Supported | Model for local provider. |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_CACHE_DIR` | `embeddings_local_cache_dir` | `Option<String>` | Unset | Supported | Cache for local Hugging Face model files. |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU` | `embeddings_local_force_cpu` | `bool` | `false` | Supported | Force CPU mode for local embeddings even when CUDA/XPU is available. |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE` | `embeddings_local_trust_remote_code` | `bool` | `false` | Supported | Allow loading models with custom code (security risk, disabled by default). |
+| `HINDSIGHT_API_EMBEDDINGS_LOCAL_MAX_CONCURRENT` | `embeddings_local_max_concurrent` | `i64` | `4` | Supported | Threads that run the local embedding model at once. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID` | `embeddings_onnx_model_id` | `String` | `"intfloat/multilingual-e5-small"` | Supported | Hugging Face model repo for the ONNX provider. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_PATH` | `embeddings_onnx_model_path` | `Option<String>` | Unset | Supported | Local path to the ONNX graph. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH` | `embeddings_onnx_tokenizer_name_or_path` | `Option<String>` | Unset | Supported | Hugging Face tokenizer repo or local tokenizer directory. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_FILE` | `embeddings_onnx_file` | `String` | `"onnx/model.onnx"` | Supported | ONNX file path inside the Hugging Face repo. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS` | `embeddings_onnx_dimensions` | `Option<i64>` | Unset | Supported | Expected embedding dimensions. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_MAX_TOKENS` | `embeddings_onnx_max_tokens` | `i64` | `512` | Supported | Max tokenizer length for ONNX embeddings. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING` | `embeddings_onnx_pooling` | `String` | `"mean"` | Supported | Pooling strategy for token embeddings: `mean` or `cls`. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE` | `embeddings_onnx_normalize` | `bool` | `true` | Supported | L2-normalize ONNX vectors before storage. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX` | `embeddings_onnx_query_prefix` | `String` | `"query: "` | Supported | Prefix applied to query/search text before ONNX embedding. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX` | `embeddings_onnx_passage_prefix` | `String` | `"passage: "` | Supported | Prefix applied to stored memory/document text before ONNX embedding. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_OUTPUT_NAME` | `embeddings_onnx_output_name` | `Option<String>` | Unset | Supported | Optional ONNX output name to request when an exported graph exposes a pooled embedding output. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE` | `embeddings_onnx_batch_size` | `i64` | `32` | Supported | Texts per ONNX forward pass. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_CPU_MEM_ARENA` | `embeddings_onnx_cpu_mem_arena` | `bool` | `false` | Compatibility only (D-061) | Enable ONNX Runtime's CPU memory arena. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE` | `embeddings_onnx_device` | `String` | `"cpu"` | Supported | ONNX Runtime execution device. `cuda` is opt-in and requires a compatible `onnxruntime-gpu` installation in a custom image; an unavailable CUDA provider fails startup. |
+| `HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID` | `embeddings_onnx_cuda_device_id` | `i64` | `0` | Supported | NVIDIA device ID passed to `CUDAExecutionProvider` when the ONNX device is `cuda`. |
+| `HINDSIGHT_API_EMBEDDINGS_TEI_URL` | `embeddings_tei_url` | `Option<String>` | Unset | Supported | TEI server URL. |
+| `HINDSIGHT_API_EMBEDDINGS_QUERY_PREFIX` | `embeddings_query_prefix` | `String` | `""` | Supported | Prefix for remote providers that take plain query text. |
+| `HINDSIGHT_API_EMBEDDINGS_PASSAGE_PREFIX` | `embeddings_passage_prefix` | `String` | `""` | Supported | Prefix for remote providers that take plain document text. |
+| `HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS` | `embeddings_max_input_tokens` | `Option<i64>` | `8192` | Supported | Maximum input tokens per remote text. Null disables client-side truncation. |
+| `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `embeddings_max_concurrent_requests` | `i64` | `8` | Supported | Maximum concurrent remote embedding requests. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY` | `embeddings_openai_api_key` | `Option<String>` | Unset | Supported | `OpenAI` embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL` | `embeddings_openai_model` | `String` | `"text-embedding-3-small"` | Supported | `OpenAI` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL` | `embeddings_openai_base_url` | `Option<String>` | Unset | Supported | Custom base URL for OpenAI-compatible API (e.g., Azure `OpenAI`). |
+| `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_MODEL` | `query_embeddings_openai_model` | `Option<String>` | Unset | Supported | Optional distinct query model with the same output dimension. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_API_KEY` | `embeddings_openrouter_api_key` | `Option<String>` | Unset | Supported | `OpenRouter` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_OPENROUTER_MODEL` | `embeddings_openrouter_model` | `String` | `"perplexity/pplx-embed-v1-0.6b"` | Supported | `OpenRouter` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY` | `embeddings_requesty_api_key` | `Option<String>` | Unset | Supported | Requesty embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_REQUESTY_MODEL` | `embeddings_requesty_model` | `String` | `"openai/text-embedding-3-small"` | Supported | Requesty embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY` | `embeddings_hindsight_api_key` | `Option<String>` | Unset | Supported | Hindsight Inference embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_API_KEY` | `embeddings_nvidia_api_key` | `Option<String>` | Unset | Supported | NVIDIA NIM embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_MODEL` | `embeddings_nvidia_model` | `String` | `"nvidia/llama-nemotron-embed-vl-1b-v2"` | Supported | NVIDIA NIM embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BASE_URL` | `embeddings_nvidia_base_url` | `String` | `"https://integrate.api.nvidia.com/v1"` | Supported | NVIDIA NIM embedding base URL. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_DIMENSIONS` | `embeddings_nvidia_dimensions` | `i64` | `1024` | Supported | Requested NVIDIA embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_NVIDIA_BATCH_SIZE` | `embeddings_nvidia_batch_size` | `i64` | `100` | Supported | Maximum texts per NVIDIA embedding request. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_BASE` | `embeddings_litellm_api_base` | `Option<String>` | Unset | Supported | Base URL of the `LiteLLM` embedding proxy. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_API_KEY` | `embeddings_litellm_api_key` | `Option<String>` | Unset | Supported | `LiteLLM` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_MODEL` | `embeddings_litellm_model` | `String` | `"text-embedding-3-small"` | Supported | `LiteLLM` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_LITELLM_DIMENSIONS` | `embeddings_litellm_dimensions` | `Option<i64>` | Unset | Supported | Requested `LiteLLM` embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_API_KEY` | `embeddings_zeroentropy_api_key` | `Option<String>` | Unset | Supported | `ZeroEntropy` embedding credential. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_MODEL` | `embeddings_zeroentropy_model` | `String` | `"zembed-1"` | Supported | `ZeroEntropy` embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BASE_URL` | `embeddings_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | Supported | `ZeroEntropy` base URL. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_DIMENSIONS` | `embeddings_zeroentropy_dimensions` | `i64` | `1280` | Supported | Requested `ZeroEntropy` embedding width. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE` | `embeddings_zeroentropy_batch_size` | `i64` | `100` | Supported | Maximum texts per `ZeroEntropy` embedding request. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT` | `embeddings_zeroentropy_encoding_format` | `String` | `"float"` | Supported | `ZeroEntropy` embedding format. Float and base64 responses are supported. |
+| `HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_LATENCY` | `embeddings_zeroentropy_latency` | `Option<String>` | Unset | Supported | Optional `ZeroEntropy` inference latency policy. |
+| `HINDSIGHT_API_EMBEDDINGS_COHERE_API_KEY` | `embeddings_cohere_api_key` | `Option<String>` | Unset | Supported | Cohere API key for embeddings (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
+| `HINDSIGHT_API_EMBEDDINGS_COHERE_MODEL` | `embeddings_cohere_model` | `String` | `"embed-english-v3.0"` | Supported | Cohere embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_COHERE_BASE_URL` | `embeddings_cohere_base_url` | `Option<String>` | Unset | Supported | Custom base URL for Cohere-compatible API (e.g., Azure-hosted). |
+| `HINDSIGHT_API_EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS` | `embeddings_cohere_output_dimensions` | `Option<i64>` | Unset | Supported | Output embedding dimensions for Cohere (e.g., `256`, `512`, `1024`). |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_API_KEY` | `embeddings_gemini_api_key` | `Option<String>` | Unset | Supported | Gemini embedding credential. LLM key fallback requires the same provider and base URL (D-058). |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_MODEL` | `embeddings_gemini_model` | `String` | `"gemini-embedding-001"` | Supported | Gemini embedding model. |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY` | `embeddings_gemini_output_dimensionality` | `Option<i64>` | `768` | Supported | Output embedding dimensions (Gemini supports configurable dimensionality). |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_FORCE_IPV4` | `embeddings_gemini_force_ipv4` | `bool` | `false` | Compatibility only (D-114) | Force the Gemini embeddings client to use an IPv4-only HTTP transport. |
+| `HINDSIGHT_API_RERANKER_PROVIDER` | `reranker_provider` | `String` | `"local"` | Supported | Provider: `local`, `tei`, `cohere`, `openrouter`, `zeroentropy`, `siliconflow`, `nvidia`, `hindsight`, `typesafe` (deprecated, see Decision model), `alibaba`, `google`, `flashrank`, `onnx`, `litellm`, `litellm-sdk`, `jina-mlx`, or `rrf`. |
+| `HINDSIGHT_API_RERANKER_LOCAL_MODEL` | `reranker_local_model` | `String` | `"hindsight-ai/hs-rerank-1"` | Supported | Model for local provider. |
+| `HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU` | `reranker_local_force_cpu` | `bool` | `false` | Supported | Force CPU mode for local reranker even when CUDA/XPU is available. |
+| `HINDSIGHT_API_RERANKER_LOCAL_MAX_CONCURRENT` | `reranker_local_max_concurrent` | `i64` | `4` | Supported | Max concurrent local reranking (prevents CPU thrashing under load). |
+| `HINDSIGHT_API_RERANKER_LOCAL_TRUST_REMOTE_CODE` | `reranker_local_trust_remote_code` | `bool` | `false` | Supported | Allow loading models with custom code (security risk, disabled by default). |
+| `HINDSIGHT_API_RERANKER_LOCAL_FP16` | `reranker_local_fp16` | `bool` | `false` | Supported | Half-precision (FP16) inference for the local reranker. |
+| `HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING` | `reranker_local_bucket_batching` | `bool` | `false` | Compatibility only (D-061) | Sort pairs by token length before batching to reduce padding waste. 36–54% faster across models; quality-identical by construction. |
+| `HINDSIGHT_API_RERANKER_LOCAL_BATCH_SIZE` | `reranker_local_batch_size` | `i64` | `32` | Supported | Batch size for local reranker `predict()`. |
+| `HINDSIGHT_API_RERANKER_LOCAL_TIMEOUT` | `reranker_local_timeout` | `f64` | `300.0` | Supported | Wall-clock ceiling for scoring one recall's candidates. |
+| `HINDSIGHT_API_RERANKER_ONNX_MODEL_ID` | `reranker_onnx_model_id` | `String` | `"hindsight-ai/hs-rerank-1"` | Supported | Hugging Face model repository for an ONNX reranker. |
+| `HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH` | `reranker_onnx_model_path` | `Option<String>` | Unset | Supported | Local ONNX reranker graph. |
+| `HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH` | `reranker_onnx_tokenizer_name_or_path` | `Option<String>` | Unset | Supported | Tokenizer directory or Hugging Face repository for the ONNX reranker. |
+| `HINDSIGHT_API_RERANKER_ONNX_FILE` | `reranker_onnx_file` | `String` | `"onnx/model.onnx"` | Supported | Path to the reranker graph in the Hugging Face repository. |
+| `HINDSIGHT_API_RERANKER_ONNX_MAX_TOKENS` | `reranker_onnx_max_tokens` | `i64` | `512` | Supported | Maximum tokens per ONNX query/document pair. |
+| `HINDSIGHT_API_RERANKER_ONNX_BATCH_SIZE` | `reranker_onnx_batch_size` | `i64` | `32` | Supported | Pairs per ONNX forward pass. |
+| `HINDSIGHT_API_RERANKER_ONNX_THREADS` | `reranker_onnx_threads` | `i64` | `0` | Supported | ONNX inference threads. Zero uses the runtime default. |
+| `HINDSIGHT_API_RERANKER_ONNX_MAX_CONCURRENT` | `reranker_onnx_max_concurrent` | `i64` | `1` | Compatibility only (D-061) | Maximum concurrent ONNX rerank jobs. |
+| `HINDSIGHT_API_RERANKER_ONNX_CPU_MEM_ARENA` | `reranker_onnx_cpu_mem_arena` | `bool` | `false` | Compatibility only (D-061) | Enable the ONNX Runtime CPU memory arena. |
+| `HINDSIGHT_API_RERANKER_ONNX_TIMEOUT` | `reranker_onnx_timeout` | `f64` | `300.0` | Supported | Wall-clock ceiling for an ONNX rerank job. |
+| `HINDSIGHT_API_RERANKER_TEI_URL` | `reranker_tei_url` | `Option<String>` | Unset | Supported | TEI server URL. |
+| `HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE` | `reranker_tei_batch_size` | `i64` | `128` | Supported | Batch size for TEI reranking. |
+| `HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT` | `reranker_tei_max_concurrent` | `i64` | `8` | Supported | Max concurrent TEI reranking requests. |
+| `HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT` | `reranker_tei_http_timeout` | `f64` | `30.0` | Supported | HTTP request timeout for TEI reranker (seconds). |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES` | `reranker_max_candidates` | `i64` | `300` | Supported | Max candidates to rerank per recall (RRF pre-filters the rest). |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW` | `reranker_max_candidates_low` | `i64` | `0` | Supported | Low-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID` | `reranker_max_candidates_mid` | `i64` | `0` | Supported | Mid-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_RERANKER_MAX_CANDIDATES_HIGH` | `reranker_max_candidates_high` | `i64` | `0` | Supported | High-budget reranker candidate cap; zero uses the global cap. |
+| `HINDSIGHT_API_SEMANTIC_MIN_SIMILARITY` | `semantic_min_similarity` | `f64` | `0.3` | Supported | Default semantic retrieval cosine floor. |
+| `HINDSIGHT_API_BM25_MIN_SCORE` | `bm25_min_score` | `f64` | `0.0` | Supported | Default keyword retrieval score floor. |
+| `HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE` | `recall_max_candidates_per_source` | `i64` | `0` | Supported | Maximum candidates per retrieval arm before fusion; zero disables the cap. |
+| `HINDSIGHT_API_RECALL_MAX_QUERY_TOKENS` | `recall_max_query_tokens` | `i64` | `500` | Supported | Maximum query tokens passed to recall retrieval. |
+| `HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS` | `recency_decay_linear_window_days` | `f64` | `365.0` | Supported | Linear recency decay window in days. |
+| `HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS` | `recency_decay_halflife_days` | `f64` | `90.0` | Supported | Exponential recency decay half-life in days. |
+| `HINDSIGHT_API_LINK_EXPANSION_PER_ENTITY_LIMIT` | `link_expansion_per_entity_limit` | `i64` | `200` | Supported | Maximum graph candidates per shared entity. |
+| `HINDSIGHT_API_LINK_EXPANSION_TIMEOUT` | `link_expansion_timeout` | `f64` | `10.0` | Supported | Entity expansion timeout in seconds. |
+| `HINDSIGHT_API_GRAPH_SEED_MIN_SIMILARITY` | `graph_seed_min_similarity` | `f64` | `0.3` | Supported | Minimum cosine similarity for a memory to seed graph retrieval. |
+| `HINDSIGHT_API_TEMPORAL_SEMANTIC_MIN_SIMILARITY` | `temporal_semantic_min_similarity` | `f64` | `0.1` | Supported | Minimum cosine similarity for temporal retrieval entry points and spread neighbors. |
+| `HINDSIGHT_API_SEMANTIC_LINK_MIN_SIMILARITY` | `semantic_link_min_similarity` | `f64` | `0.7` | Supported | Minimum cosine similarity for creating semantic links during normal retain, streaming retain, and graph-maintenance relinking. |
+| `HINDSIGHT_API_RECENCY_DECAY_FUNCTION` | `recency_decay_function` | `String` | `"linear"` | Supported | Shape of the recency boost applied during reranking — how a memory's age is turned into a small freshness adjustment to its final rank. `linear` (default) decays in a straight line from full freshness (today) to a floor reached at `HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS`. `exponential` decays by half-life: a memory is treated as neutral (no boost or penalty) at `HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS`, younger memories are boosted and older ones penalised, with a smooth fade rather than a hard cutoff. `none` disables recency entirely (age never affects ranking). |
+| `HINDSIGHT_API_RECENCY_ALPHA` | `recency_alpha` | `f64` | `0.2` | Supported | How much recency can change a memory's final recall score, whatever decay function is used. |
+| `HINDSIGHT_API_RERANKER_COHERE_API_KEY` | `reranker_cohere_api_key` | `Option<String>` | Unset | Supported | Cohere API key for reranking (falls back to `HINDSIGHT_API_COHERE_API_KEY`). |
+| `HINDSIGHT_API_RERANKER_COHERE_MODEL` | `reranker_cohere_model` | `String` | `"rerank-english-v3.0"` | Supported | Cohere rerank model. |
+| `HINDSIGHT_API_RERANKER_COHERE_BASE_URL` | `reranker_cohere_base_url` | `Option<String>` | Unset | Supported | Full URL of a custom Cohere-compatible rerank endpoint. |
+| `HINDSIGHT_API_RERANKER_COHERE_TIMEOUT` | `reranker_cohere_timeout` | `f64` | `60.0` | Supported | Request timeout for the Cohere reranker (seconds). |
+| `HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT` | `reranker_cohere_max_concurrent` | `i64` | `16` | Supported | Rerank requests in flight at once per process, across all recalls. |
+| `HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY` | `reranker_siliconflow_api_key` | `Option<String>` | Unset | Supported | `SiliconFlow` API key for reranking. |
+| `HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL` | `reranker_siliconflow_model` | `String` | `"BAAI/bge-reranker-v2-m3"` | Supported | `SiliconFlow` rerank model (e.g., `BAAI/bge-reranker-v2-m3`). |
+| `HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL` | `reranker_siliconflow_base_url` | `String` | `"https://api.siliconflow.cn/v1"` | Supported | Base URL for the `SiliconFlow` `/rerank` endpoint. |
+| `HINDSIGHT_API_RERANKER_SILICONFLOW_TIMEOUT` | `reranker_siliconflow_timeout` | `f64` | `60.0` | Supported | HTTP request timeout for `SiliconFlow` reranker (seconds). |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_MODEL` | `reranker_openrouter_model` | `String` | `"cohere/rerank-v3.5"` | Supported | `OpenRouter` rerank model. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_API_KEY` | `reranker_openrouter_api_key` | `Option<String>` | Unset | Supported | `OpenRouter` rerank credential. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_BASE_URL` | `reranker_openrouter_base_url` | `String` | `"https://openrouter.ai/api/v1/rerank"` | Supported | Full `OpenRouter` rerank endpoint. |
+| `HINDSIGHT_API_RERANKER_OPENROUTER_EXTRA_BODY` | `reranker_openrouter_extra_body` | `Option<JsonObject>` | Unset | Supported | Additional `OpenRouter` rerank request settings. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_MODEL` | `reranker_zeroentropy_model` | `String` | `"zerank-2"` | Supported | `ZeroEntropy` rerank model. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_API_KEY` | `reranker_zeroentropy_api_key` | `Option<String>` | Unset | Supported | `ZeroEntropy` rerank credential. |
+| `HINDSIGHT_API_RERANKER_ZEROENTROPY_BASE_URL` | `reranker_zeroentropy_base_url` | `String` | `"https://api.zeroentropy.dev"` | Supported | `ZeroEntropy` rerank base URL. |
+| `HINDSIGHT_API_RERANKER_LITELLM_MODEL` | `reranker_litellm_model` | `String` | `"cohere/rerank-english-v3.0"` | Supported | `LiteLLM` rerank model. |
+| `HINDSIGHT_API_RERANKER_LITELLM_API_KEY` | `reranker_litellm_api_key` | `Option<String>` | Unset | Supported | `LiteLLM` rerank credential. |
+| `HINDSIGHT_API_RERANKER_LITELLM_API_BASE` | `reranker_litellm_api_base` | `Option<String>` | Unset | Supported | `LiteLLM` rerank proxy base URL. |
+| `HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE` | `reranker_max_tokens_per_candidate` | `Option<i64>` | Unset | Supported | Optional token cap for each remote rerank candidate. |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_API_KEY` | `reranker_typesafe_api_key` | `Option<String>` | Unset | Supported | Deprecated with the `typesafe` provider, use `HINDSIGHT_API_DECISION_MODEL_API_KEY`. |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_MODEL` | `reranker_typesafe_model` | `String` | `"jev-latest"` | Supported | Deprecated. `TypeSafe` model used to judge relevance. |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_BASE_URL` | `reranker_typesafe_base_url` | `String` | `"https://api.typesafe.ai"` | Supported | Deprecated. Base URL for the `TypeSafe` API. |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_TIMEOUT` | `reranker_typesafe_timeout` | `f64` | `60.0` | Supported | Deprecated. HTTP request timeout for the `TypeSafe` reranker (seconds). |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_MAX_CONCURRENT` | `reranker_typesafe_max_concurrent` | `i64` | `24` | Supported | Deprecated. Maximum in-flight `TypeSafe` requests. |
+| `HINDSIGHT_API_RERANKER_TYPESAFE_PRUNE_CANDIDATES` | `reranker_typesafe_prune_candidates` | `bool` | `false` | Supported | Deprecated. Ask a second question that cuts the ranked list where relevance ends, returning only the relevant candidates. |
+| `HINDSIGHT_API_HOST` | `host` | `Option<String>` | Unset | Supported | Network address on which the API listens. |
+| `HINDSIGHT_API_PORT` | `port` | `u16` | `8888` | Supported | Server port. |
+| `HINDSIGHT_API_HTTP_MAX_BODY_SIZE` | `http_max_body_size` | `i64` | `67108864` | Supported | Maximum JSON request body bytes. |
+| `HINDSIGHT_API_PROCESS_BUFFER_BUDGET_MB` | `process_buffer_budget_mb` | `i64` | `1024` | Supported | Shared process budget for buffered HTTP and MCP request bodies and bulk worker preparation (MiB). Zero disables weighted admission (D-116). |
+| `HINDSIGHT_API_HTTP_REQUEST_TIMEOUT_SECONDS` | `http_request_timeout_seconds` | `Option<f64>` | Unset | Supported | Optional global HTTP request timeout in seconds. |
+| `HINDSIGHT_API_HTTP_CORS_ORIGINS` | `http_cors_origins` | `Vec<String>` | `[]` | Supported | Allowed browser origins; empty disables CORS; '*' allows any origin. |
+| `HINDSIGHT_API_GZIP_MIN_SIZE` | `gzip_min_size` | `i64` | `1024` | Supported | Minimum response bytes for gzip compression; negative disables it. |
+| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_IN_FLIGHT` | `admission_retain_max_in_flight` | `i64` | `0` | Supported | Concurrent retain HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_RETAIN_MAX_WAIT_MS` | `admission_retain_max_wait_ms` | `f64` | `2000.0` | Supported | Maximum retain admission wait in milliseconds. |
+| `HINDSIGHT_API_ADMISSION_RECALL_MAX_IN_FLIGHT` | `admission_recall_max_in_flight` | `i64` | `0` | Supported | Concurrent recall HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_RECALL_MAX_WAIT_MS` | `admission_recall_max_wait_ms` | `f64` | `30000.0` | Supported | Maximum recall admission wait in milliseconds. |
+| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_IN_FLIGHT` | `admission_reflect_max_in_flight` | `i64` | `0` | Supported | Concurrent reflect HTTP requests; zero derives from core count and negative disables admission. |
+| `HINDSIGHT_API_ADMISSION_REFLECT_MAX_WAIT_MS` | `admission_reflect_max_wait_ms` | `f64` | `5000.0` | Supported | Maximum reflect admission wait in milliseconds. |
+| `HINDSIGHT_API_BASE_PATH` | `base_path` | `String` | `""` | Supported | Base path for API when behind reverse proxy (e.g., `/hindsight`). |
+| `HINDSIGHT_API_LOG_LEVEL` | `log_level` | `String` | `"info"` | Supported | Log level: `debug`, `info`, `warning`, `error`. |
+| `HINDSIGHT_API_WORKERS` | `workers` | `i64` | `1` | Compatibility only (D-094) | Number of uvicorn worker processes. |
+| `HINDSIGHT_API_ACCESS_LOG` | `access_log` | `bool` | `false` | Compatibility only (D-094) | Enable uvicorn access log (`true`, `1`, `yes`, `on` to enable). |
+| `HINDSIGHT_API_MCP_AUTH_TOKEN` | `mcp_auth_token` | `Option<String>` | Unset | Supported | Bearer token for MCP authentication (optional). |
+| `HINDSIGHT_API_LOG_FORMAT` | `log_format` | `String` | `"text"` | Supported | Log format: `text` or `json` (structured logging for cloud platforms). |
+| `HINDSIGHT_API_LOG_JSON_FIELDS` | `log_json_fields` | `Option<Vec<String>>` | Unset | Compatibility only (D-114) | Comma-separated allowlist of JSON log fields to emit (e.g. `severity,message,tenant`). |
+| `HINDSIGHT_API_MCP_ENABLED` | `mcp_enabled` | `bool` | `true` | Supported | Enable the streamable HTTP MCP server. |
+| `HINDSIGHT_API_MCP_PREFIX` | `mcp_prefix` | `String` | `"/mcp"` | Supported | Mount path for streamable HTTP MCP. |
+| `HINDSIGHT_API_MCP_DEFAULT_BANK_ID` | `mcp_default_bank_id` | `String` | `"default"` | Supported | Default MCP bank when neither the argument nor the `X-Bank-Id` header supplies one; `HINDSIGHT_MCP_BANK_ID` is accepted as an alias. |
+| `HINDSIGHT_API_MCP_ALLOWED_HOSTS` | `mcp_allowed_hosts` | `Vec<String>` | `[]` | Supported | Allowed MCP Host headers (empty permits deployment hostnames); browser Origin headers are checked against `HTTP_CORS_ORIGINS`. |
+| `HINDSIGHT_API_MCP_STATELESS` | `mcp_stateless` | `bool` | `false` | Supported | Use stateless HTTP transport (POST-only). |
+| `HINDSIGHT_API_MCP_INSTRUCTIONS` | `mcp_instructions` | `Option<String>` | Unset | Supported | Additional instructions appended to retain/recall tool descriptions. |
+| `HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH` | `enable_bank_llm_health` | `bool` | `false` | Supported | Allow status-only per-bank LLM connectivity probes. |
+| `HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT` | `enable_dry_run_extract` | `bool` | `true` | Supported | Enable read-only HTTP fact extraction previews. |
+| `HINDSIGHT_API_DEFAULT_BANK_TEMPLATE` | `default_bank_template` | `Option<JsonObject>` | Unset | Supported | Portable server-owned bank template applied when a memory bank is first created. |
+| `HINDSIGHT_API_ENABLE_BANK_CONFIG_API` | `enable_bank_config_api` | `bool` | `true` | Supported | Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`). |
+| `HINDSIGHT_API_TOKENIZER_ENCODING` | `tokenizer_encoding` | `Encoding` | `"o200k_base"` | Supported | Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed. |
+| `HINDSIGHT_API_GRAPH_RETRIEVER` | `graph_retriever` | `String` | `"link_expansion"` | Compatibility only (D-114) | Graph retrieval algorithm. |
+| `HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER` | `recall_trace_reranker_provider` | `bool` | `false` | Supported | Add `reranker_provider` to a recall's trace (`trace=true`): the reranker that scored it, which on a failover chain is the member that answered (`rrf` when the chain fell back to fusion order). |
+| `HINDSIGHT_API_BANK_INFO_CACHE_TTL_SECONDS` | `bank_info_cache_ttl_seconds` | `f64` | `5.0` | Supported | Seconds to reuse bank configuration for engine reads. Set zero to disable caching (D-040). |
+| `HINDSIGHT_API_BANK_INFO_CACHE_MAX_ENTRIES` | `bank_info_cache_max_entries` | `i64` | `2048` | Supported | Maximum number of bank config rows cached in this process. |
+| `HINDSIGHT_API_BANK_STATS_CACHE_TTL_SECONDS` | `bank_stats_cache_ttl_seconds` | `f64` | `60.0` | Compatibility only (D-096) | Time-to-live (seconds) for the `get_bank_stats` result cache. `0` disables caching, so every call runs the query. |
+| `HINDSIGHT_API_RETAIN_LLM_MAX_RETRIES` | `retain_llm_max_retries` | `i64` | `3` | Supported | Retries for fact extraction after an invalid model response. |
+| `HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT` | `retain_llm_max_concurrent` | `i64` | `32` | Supported | Maximum concurrent retain extraction requests. |
+| `HINDSIGHT_API_RETAIN_BATCH_TOKENS` | `retain_batch_tokens` | `i64` | `10000` | Supported | Target source-token limit for an extraction part. Queued documents remain intact; oversized chunks use extraction retry splitting. |
+| `HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS` | `retain_max_completion_tokens` | `i64` | `64000` | Supported | Max completion tokens for fact extraction LLM calls. |
+| `HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS` | `retain_chunk_context_tokens` | `i64` | `0` | Supported | Tokens of the neighbouring chunks — the end of the chunk before and the start of the chunk after — shown to fact extraction as read-only context. |
+| `HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS` | `retain_extract_causal_links` | `bool` | `true` | Supported | Extract causal relationships between facts. |
+| `HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS` | `retain_optional_fact_dimensions` | `bool` | `false` | Supported | Retain optional fact dimensions. |
+| `HINDSIGHT_API_RETAIN_MEMORY_BUDGET_MB` | `retain_memory_budget_mb` | `i64` | `128` | Supported | Estimated megabytes of response parsing, buffered facts, encoded payloads, embedding workspace and graph data allowed per retain part. Shared item fields are charged once per part. Streaming has at most two prepared parts in flight, with bounded provider concurrency. |
+| `HINDSIGHT_API_ENABLE_SESSIONS` | `enable_sessions` | `bool` | `false` | Supported | Live sessions on or off. |
+| `HINDSIGHT_API_ENABLE_KB` | `enable_kb` | `bool` | `true` | Supported | Enable knowledge banks. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_IMAGES` | `reflect_kb_search_images` | `bool` | `true` | Supported | Add linked knowledge pictures to vision-capable reflect turns. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_MAX_IMAGES` | `reflect_kb_search_max_images` | `i64` | `4` | Supported | Maximum linked knowledge pictures in a reflect retrieval. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET` | `reflect_kb_search_budget` | `String` | `"mid"` | Supported | Linked knowledge search depth (low, mid, high). |
+| `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER` | `kb_embeddings_provider` | `String` | `"text"` | Supported | Knowledge bank embedding provider. Native text is the default; local multimodal embedding is unsupported (D-108). |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MODEL` | `kb_embeddings_model` | `Option<String>` | Unset | Supported | Knowledge bank embedding model. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_API_KEY` | `kb_embeddings_api_key` | `Option<String>` | Unset | Supported | Knowledge bank embedding credential. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_BASE_URL` | `kb_embeddings_base_url` | `Option<String>` | Unset | Supported | Knowledge bank embedding endpoint. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_DIMENSIONS` | `kb_embeddings_dimensions` | `Option<i64>` | Unset | Supported | Knowledge bank embedding dimensions. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MODALITIES` | `kb_embeddings_modalities` | `Option<Vec<String>>` | Unset | Supported | Supported knowledge bank embedding modalities. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_BATCH_SIZE` | `kb_embeddings_batch_size` | `i64` | `32` | Supported | Knowledge bank embedding batch size. |
+| `HINDSIGHT_API_KB_EMBEDDINGS_MAX_IN_FLIGHT` | `kb_embeddings_max_in_flight` | `i64` | `16` | Supported | Knowledge bank embedding concurrency. |
+| `HINDSIGHT_API_KB_RERANKER_URL` | `kb_reranker_url` | `Option<String>` | Unset | Supported | Knowledge bank reranker endpoint. |
+| `HINDSIGHT_API_KB_RERANKER_API_KEY` | `kb_reranker_api_key` | `Option<String>` | Unset | Supported | Knowledge bank reranker credential. |
+| `HINDSIGHT_API_KB_RERANKER_MODEL` | `kb_reranker_model` | `Option<String>` | Unset | Supported | Knowledge bank reranker model. |
+| `HINDSIGHT_API_KB_RERANKER_MAX_TOKENS` | `kb_reranker_max_tokens` | `i64` | `120000` | Supported | Knowledge bank reranking token budget. |
+| `HINDSIGHT_API_KB_RERANKER_IMAGES` | `kb_reranker_images` | `bool` | `true` | Supported | Allow page and photo pictures in knowledge reranker inputs. |
+| `HINDSIGHT_API_KB_RERANKER_QUERY_IMAGES` | `kb_reranker_query_images` | `bool` | `false` | Supported | Allow image queries in multimodal reranking. |
+| `HINDSIGHT_API_KB_ENABLE_RERANKING` | `kb_enable_reranking` | `bool` | `true` | Supported | Rerank knowledge searches by default. |
+| `HINDSIGHT_API_KB_DISABLED_MEDIA_TYPES` | `kb_disabled_media_types` | `Vec<String>` | `[]` | Supported | Media types disabled for knowledge ingest. |
+| `HINDSIGHT_API_KB_IMAGE_TOKENS` | `kb_image_tokens` | `i64` | `280` | Supported | Image token budget. |
+| `HINDSIGHT_API_KB_MAX_IMAGE_MEGAPIXELS` | `kb_max_image_megapixels` | `i64` | `178` | Supported | Maximum image resolution in megapixels. |
+| `HINDSIGHT_API_KB_MAX_VIDEO_WORK_SECONDS` | `kb_max_video_work_seconds` | `i64` | `7200` | Supported | Maximum video frame processing work. |
+| `HINDSIGHT_API_KB_MAX_FILE_MB` | `kb_max_file_mb` | `i64` | `500` | Supported | Maximum knowledge file size in MiB. |
+| `HINDSIGHT_API_KB_MAX_MEDIA_SECONDS` | `kb_max_media_seconds` | `i64` | `7200` | Supported | Maximum audio or video duration. |
+| `HINDSIGHT_API_KB_MAX_PDF_PAGES` | `kb_max_pdf_pages` | `i64` | `2000` | Supported | Maximum PDF pages. |
+| `HINDSIGHT_API_KB_AUDIO_WINDOW_SECONDS` | `kb_audio_window_seconds` | `i64` | `60` | Supported | Audio passage window. |
+| `HINDSIGHT_API_KB_VIDEO_WINDOW_SECONDS` | `kb_video_window_seconds` | `i64` | `30` | Supported | Video passage window. |
+| `HINDSIGHT_API_KB_MEDIA_OVERLAP_SECONDS` | `kb_media_overlap_seconds` | `i64` | `5` | Supported | Overlap between media passages. |
+| `HINDSIGHT_API_KB_PDF_PAGE_PIXELS` | `kb_pdf_page_pixels` | `i64` | `1536` | Supported | PDF render size. |
+| `HINDSIGHT_API_KB_PDF_BANDS` | `kb_pdf_bands` | `bool` | `false` | Supported | Enable extra PDF band vectors. |
+| `HINDSIGHT_API_KB_PDF_TEXT_WEIGHT` | `kb_pdf_text_weight` | `f64` | `0.7` | Supported | Text weight for PDF search. |
+| `HINDSIGHT_API_KB_KEYWORD_WEIGHT` | `kb_keyword_weight` | `f64` | `0.2` | Supported | Keyword search fusion weight. |
+| `HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS` | `kb_text_passage_tokens` | `i64` | `512` | Supported | Target text passage size in tokens. |
+| `HINDSIGHT_API_KB_INGEST_CHILD_BYTES` | `kb_ingest_child_bytes` | `i64` | `1048576` | Supported | Preferred bytes per queued knowledge ingest child. |
+| `HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB` | `kb_ingest_memory_budget_mb` | `i64` | `128` | Supported | Bounded knowledge ingest preparation memory. |
+| `HINDSIGHT_API_ENABLE_OBSERVATION_HISTORY` | `enable_observation_history` | `bool` | `true` | Supported | Track history of changes to each observation (previous text/tags/dates + timestamp), stored one row per change in the `observation_history` table. |
+| `HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENTRIES` | `observation_history_max_entries` | `i64` | `50` | Supported | Max history rows kept per observation. |
+| `HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY` | `enable_mental_model_history` | `bool` | `true` | Supported | Track history of content changes to each mental model (previous content + timestamp), stored one row per change in the `mental_model_history` table. |
+| `HINDSIGHT_API_CONSOLIDATION_BATCH_SIZE` | `consolidation_batch_size` | `i64` | `50` | Compatibility only (D-114) | Memories to load per batch (internal optimization). |
+| `HINDSIGHT_API_CONSOLIDATION_DEDUP_THRESHOLD` | `consolidation_dedup_threshold` | `f64` | `0.97` | Supported | Cosine similarity at/above which a newly-created or freshly-updated observation is reconciled against an existing near-identical one via a focused 1-by-1 LLM "merge or keep" call (the model reads both texts, so a number/negation/entity difference is respected). |
+| `HINDSIGHT_API_CONSOLIDATION_MAX_TOKENS` | `consolidation_max_tokens` | `i64` | `512` | Supported | Max tokens for recall when finding related observations during consolidation. |
+| `HINDSIGHT_API_CONSOLIDATION_MAX_COMPLETION_TOKENS` | `consolidation_max_completion_tokens` | `Option<i64>` | Unset | Supported | Max completion tokens requested for each consolidation LLM batch call. |
+| `HINDSIGHT_API_CONSOLIDATION_RECALL_BUDGET` | `consolidation_recall_budget` | `String` | `"low"` | Supported | Budget level for the recall pass inside consolidation (`low`, `mid`, `high`). |
+| `HINDSIGHT_API_CONSOLIDATION_MAX_ATTEMPTS` | `consolidation_max_attempts` | `i64` | `3` | Supported | Outer retry attempts for the consolidation LLM batch call, used only for connection and rate-limit style failures (with backoff between attempts). |
+| `HINDSIGHT_API_CONSOLIDATION_MAX_OUTAGE_RETRIES` | `consolidation_max_outage_retries` | `i64` | `5` | Supported | How many times a provider outage (5xx, timeout, connection error, a 429 without a reset time, or 402) may stop consolidation on the same fact before that fact is marked failed. |
+| `HINDSIGHT_API_SKIP_LLM_VERIFICATION` | `skip_llm_verification` | `bool` | `false` | Compatibility only (D-114) | Skip LLM connection check on startup. |
+| `HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP` | `run_migrations_on_startup` | `bool` | `true` | Supported | Run database migrations on API startup. |
+| `HINDSIGHT_API_MIGRATION_ISOLATION` | `migration_isolation` | `String` | `"false"` | Compatibility only (D-114) | PostgreSQL migration isolation setting. |
+| `HINDSIGHT_API_MIGRATION_CONCURRENCY` | `migration_concurrency` | `i64` | `1` | Compatibility only (D-114) | Maximum tenant schemas migrated concurrently. |
+| `HINDSIGHT_API_DB_POOL_MIN_SIZE` | `db_pool_min_size` | `i64` | `5` | Supported | Minimum connections in the primary pool. |
+| `HINDSIGHT_API_DB_POOL_MAX_SIZE` | `db_pool_max_size` | `i64` | `100` | Supported | Maximum connections in the primary pool. |
+| `HINDSIGHT_API_DB_COMMAND_TIMEOUT` | `db_command_timeout` | `i64` | `60` | Supported | PostgreSQL command timeout in seconds (asyncpg client-side). |
+| `HINDSIGHT_API_DB_ACQUIRE_TIMEOUT` | `db_acquire_timeout` | `i64` | `30` | Supported | Connection acquisition timeout in seconds. |
+| `HINDSIGHT_API_DB_STATEMENT_TIMEOUT` | `db_statement_timeout` | `i64` | `600` | Supported | Postgres `statement_timeout` applied to every pool connection, in seconds. |
+| `HINDSIGHT_API_DB_MAX_PARALLEL_WORKERS_PER_GATHER` | `db_max_parallel_workers_per_gather` | `Option<i64>` | Unset | Supported | Optional Postgres `max_parallel_workers_per_gather` applied to every pool connection of this process. |
+| `HINDSIGHT_API_DB_SESSION_SETUP_ON_ACQUIRE` | `db_session_setup_on_acquire` | `bool` | `true` | Supported | Whether the per-connection session settings above (`statement_timeout`, `max_parallel_workers_per_gather`, `jit = off`, the trigram threshold, the vector-search tuning, and — on the `vchord` text-search backend — the search path) are re-applied every time a connection is taken from the pool, not only when it is first opened. |
+| `HINDSIGHT_API_RETAIN_ENTITY_RESOLUTION_BATCH_SIZE` | `retain_entity_resolution_batch_size` | `i64` | `100` | Supported | Maximum unique names per trigram entity lookup. |
+| `HINDSIGHT_API_RETAIN_ENTITY_RESOLUTION_MAX_CANDIDATES` | `retain_entity_resolution_max_candidates` | `i64` | `200` | Supported | Maximum trigram candidates per entity name. |
+| `HINDSIGHT_API_ENTITY_TRGM_SIMILARITY_THRESHOLD` | `entity_trgm_similarity_threshold` | `f64` | `0.3` | Supported | Postgres `pg_trgm.similarity_threshold` applied to every pool connection, governing how close a name must be for entity resolution's `%` trigram match to treat it as a candidate. |
+| `HINDSIGHT_API_ENTITY_INTRABATCH_MERGE_SIMILARITY` | `entity_intrabatch_merge_similarity` | `f64` | `0.5` | Supported | Trigram similarity (pg_trgm-equivalent, computed in-memory) at/above which two brand-new names created by the same retain are merged into a single entity (in-batch dedup of surface-form variants — e.g. the same name with different emoji/case/suffix). |
+| `HINDSIGHT_API_ENTITY_MERGE_MIN_SIMILARITY` | `entity_merge_min_similarity` | `f64` | `0.3` | Supported | Minimum trigram similarity a name must have with an existing entity before that entity can be reused for it, whatever the other resolution signals say. |
+| `HINDSIGHT_API_LAZY_RERANKER` | `lazy_reranker` | `bool` | `false` | Supported | Defer reranker initialization until the first recall. |
+| `HINDSIGHT_API_MODEL_INIT_TIMEOUT` | `model_init_timeout` | `f64` | `300.0` | Supported | Wall-clock cap (seconds) on startup model/connection initialization. |
+| `HINDSIGHT_API_WORKER_ENABLED` | `worker_enabled` | `bool` | `true` | Supported | Enable the internal worker in the API process. |
+| `HINDSIGHT_API_WORKER_ID` | `worker_id` | `Option<String>` | Unset | Supported | Unique worker identifier. |
+| `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | `worker_poll_interval_ms` | `i64` | `5000` | Supported | Fallback worker poll interval in milliseconds (D-021). |
+| `HINDSIGHT_API_SESSION_CHECK_QUIET_MS` | `session_check_quiet_ms` | `i64` | `1000` | Supported | Quiet time in milliseconds before a watcher checks the next session moment. |
+| `HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS` | `session_check_max_wait_ms` | `i64` | `3000` | Supported | Maximum wait in milliseconds before checking a pending session moment. |
+| `HINDSIGHT_API_SESSION_IDLE_MS` | `session_idle_ms` | `i64` | `600000` | Supported | Time in milliseconds until an idle session saves its unsaved turns. |
+| `HINDSIGHT_API_SESSION_RETENTION_DAYS` | `session_retention_days` | `i64` | `7` | Supported | Days to keep session turns and moments (0 keeps them indefinitely). |
+| `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` | `session_save_every_turns` | `i64` | `10` | Supported | With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle. |
+| `HINDSIGHT_API_WORKER_MAX_RETRIES` | `worker_max_retries` | `i64` | `3` | Supported | Max retries before marking task failed. |
+| `HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS` | `worker_task_retry_backoff_seconds` | `i64` | `60` | Supported | Seconds between retries on transient task failure. |
+| `HINDSIGHT_API_BACKPRESSURE_DEFER_SECONDS` | `backpressure_defer_seconds` | `i64` | `120` | Supported | Delay a worker operation when its storage is overloaded without spending a retry. |
+| `HINDSIGHT_API_WORKER_HTTP_PORT` | `worker_http_port` | `i64` | `8889` | Supported | HTTP port for worker metrics/health (worker CLI only). |
+| `HINDSIGHT_API_WORKER_MAX_SLOTS` | `worker_max_slots` | `i64` | `10` | Supported | Maximum concurrent tasks per worker (total across all operation types). |
+| `HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS` | `worker_shutdown_drain_seconds` | `f64` | `20.0` | Supported | On SIGTERM a worker (the API's embedded one included) stops claiming at once, then waits this long for in-flight tasks before cancelling them and handing them back to `pending` for another worker. |
+| `HINDSIGHT_API_OPERATION_RETENTION_DAYS` | `operation_retention_days` | `i64` | `0` | Supported | Static server-wide retention window for completed, failed, and cancelled operation rows, including their task payload and result metadata. `0` (the default) keeps them indefinitely; set a positive number of days to enable automatic pruning. |
+| `HINDSIGHT_API_AUDIT_LOG_ACTIONS` | `audit_log_actions` | `Vec<String>` | `[]` | Supported | Comma-separated audit action allowlist; empty audits all eligible actions. |
+| `HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS` | `audit_log_retention_days` | `i64` | `-1` | Supported | Retention of audit rows in days; nonpositive keeps them. |
+| `HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS` | `llm_trace_retention_days` | `i64` | `1` | Supported | Retention of LLM request traces in days; nonpositive keeps them. |
+| `HINDSIGHT_API_LLM_TRACE_ENABLED` | `llm_trace_enabled` | `bool` | `true` | Supported | Persist model call traces asynchronously. |
+| `HINDSIGHT_API_LLM_TRACE_DETAIL` | `llm_trace_detail` | `String` | `"full"` | Supported | Full model call payloads or metadata-only tracing (`full` or `metadata`). |
+| `HINDSIGHT_API_LLM_TRACE_SCOPES` | `llm_trace_scopes` | `Vec<String>` | `[]` | Supported | Comma-separated scopes to include; a trailing * matches a prefix. |
+| `HINDSIGHT_API_LLM_TRACE_EXCLUDE_SCOPES` | `llm_trace_exclude_scopes` | `Vec<String>` | `[]` | Supported | Comma-separated scopes to exclude; a trailing * matches a prefix. |
+| `HINDSIGHT_API_LLM_TRACE_MAX_CHARS` | `llm_trace_max_chars` | `i64` | `50000` | Supported | Maximum characters of each stored model request or response. |
+| `HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT` | `llm_trace_delete_with_document` | `bool` | `false` | Supported | Delete document-specific traces when deleting the document. |
+| `HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS` | `retention_sweep_interval_seconds` | `i64` | `3600` | Supported | Interval for retention pruning; zero disables the sweep. |
+| `HINDSIGHT_API_METRICS_INCLUDE_BANK_ID` | `metrics_include_bank_id` | `bool` | `false` | Supported | Include bank ID in operation metric labels. |
+| `HINDSIGHT_API_METRICS_INCLUDE_TENANT` | `metrics_include_tenant` | `bool` | `false` | Supported | Include tenant in metric labels. |
+| `HINDSIGHT_API_METRICS_BACKLOG_ENABLED` | `metrics_backlog_enabled` | `bool` | `false` | Supported | Collect periodic asynchronous operation and consolidation backlog metrics. |
+| `HINDSIGHT_API_METRICS_WORKER_LABEL` | `metrics_worker_label` | `bool` | `false` | Compatibility only (D-013) | Accepted for reference compatibility; the native runtime exports one recorder per process. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_ENABLED` | `loop_watchdog_enabled` | `bool` | `true` | Supported | Detect runtime-wide scheduling stalls with a watchdog thread. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_STALL_THRESHOLD_MS` | `loop_watchdog_stall_threshold_ms` | `i64` | `1000` | Supported | Watchdog stall threshold in milliseconds. |
+| `HINDSIGHT_API_LOOP_WATCHDOG_POLL_INTERVAL_MS` | `loop_watchdog_poll_interval_ms` | `i64` | `250` | Supported | Watchdog ping period in milliseconds. |
+| `HINDSIGHT_API_LOOP_LAG_METRIC` | `loop_lag_metric` | `bool` | `false` | Supported | Record runtime readiness delay in a histogram. |
+| `HINDSIGHT_API_LOOP_LAG_REPORT_SECONDS` | `loop_lag_report_seconds` | `f64` | `0.0` | Supported | Runtime lag summary reporting interval; zero disables reports. |
+| `HINDSIGHT_API_OTEL_TRACES_ENABLED` | `otel_traces_enabled` | `bool` | `false` | Supported | Export distributed traces using OTLP HTTP/protobuf. |
+| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_ENDPOINT` | `otel_exporter_otlp_endpoint` | `Option<String>` | Unset | Supported | Optional OTLP endpoint overriding the standard environment setting. |
+| `HINDSIGHT_API_OTEL_EXPORTER_OTLP_HEADERS` | `otel_exporter_otlp_headers` | `Option<String>` | Unset | Supported | Optional comma-separated OTLP exporter headers. |
+| `HINDSIGHT_API_OTEL_SERVICE_NAME` | `otel_service_name` | `Option<String>` | Unset | Supported | `OTel` service name (defaults to hindsight-api). |
+| `HINDSIGHT_API_OTEL_DEPLOYMENT_ENVIRONMENT` | `otel_deployment_environment` | `String` | `"development"` | Supported | Deployment environment attribute in OTLP resources. |
+| `HINDSIGHT_API_OPERATION_CLEANUP_BATCH_SIZE` | `operation_cleanup_batch_size` | `i64` | `1000` | Supported | Maximum expired terminal operation rows deleted per tenant schema during each cleanup cycle. |
+| `HINDSIGHT_API_RETAIN_MAX_CONCURRENT` | `retain_max_concurrent` | `i64` | `4` | Supported | Max concurrent retain DB phases (HNSW reads + writes). |
+| `HINDSIGHT_API_RETAIN_SUBBATCH_CONCURRENCY` | `retain_subbatch_concurrency` | `i64` | `1` | Compatibility only (D-114) | Sub-batches of one document processed at a time. |
+| `HINDSIGHT_API_RETAIN_STORE_MAX_CONCURRENT` | `retain_store_max_concurrent` | `i64` | `16` | Compatibility only (D-114) | Retain store max concurrent. |
+| `HINDSIGHT_API_RETAIN_WALL_TIMEOUT` | `retain_wall_timeout` | `i64` | `3600` | Supported | Wall-clock ceiling in seconds for one retain task in the worker. |
+| `HINDSIGHT_API_CONSOLIDATION_WALL_TIMEOUT` | `consolidation_wall_timeout` | `i64` | `7200` | Supported | Ceiling in seconds on how long one consolidation task in the worker may run without making progress. |
+| `HINDSIGHT_API_REFLECT_WALL_TIMEOUT` | `reflect_wall_timeout` | `i64` | `300` | Supported | Wall-clock ceiling in seconds for a reflect operation. |
+| `HINDSIGHT_API_REFLECT_MAX_ITERATIONS` | `reflect_max_iterations` | `i64` | `10` | Supported | Max tool call iterations before forcing a response. |
+| `HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS` | `reflect_max_context_tokens` | `i64` | `100000` | Supported | Max accumulated context tokens in the reflect loop before forcing final synthesis. |
+| `HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS` | `reflect_max_completion_tokens` | `Option<i64>` | Unset | Supported | Transport-level output cap (`max_completion_tokens`) for reflect's final synthesis call. |
+| `HINDSIGHT_API_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS` | `consolidation_reconcile_interval_seconds` | `i64` | `300` | Supported | Interval for the background sweep that re-schedules consolidation for banks with unconsolidated facts but no consolidation in progress — recovering facts left unscheduled when a consolidation operation failed terminally (e.g. the LLM provider was unavailable). |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE` | `embeddings_openai_batch_size` | `i64` | `100` | Supported | Max inputs per `embeddings.create` call for `openai`/`openrouter` providers — lower this when the upstream endpoint enforces stricter limits (for example `DashScope` caps at 10) |
+| `HINDSIGHT_API_EMBEDDINGS_TEI_BATCH_SIZE` | `embeddings_tei_batch_size` | `i64` | `32` | Supported | Max texts per TEI `/embed` request, and the unit the client fans out over (see `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS`). |
+| `HINDSIGHT_API_EMBEDDINGS_GEMINI_BATCH_SIZE` | `embeddings_gemini_batch_size` | `i64` | `100` | Supported | Max texts per `embed_content` request, and the unit the client fans out over (see `HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS`). |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS` | `embeddings_openai_dimensions` | `Option<i64>` | Unset | Supported | Optional requested output dimensions for `OpenAI` `text-embedding-3` models (e.g., `384` to match an existing pgvector schema). |
+| `HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY` | `embeddings_openai_extra_body` | `Option<JsonObject>` | Unset | Supported | JSON dict of extra request-body params sent on every embeddings call for the `openai`, `openrouter` and `requesty` providers — for example `OpenRouter` routing preferences `{"provider":{"zdr":true,"data_collection":"deny","only":["deepinfra/us"]}}`. |
+| `HINDSIGHT_API_BM25_MAX_QUERY_TERMS` | `bm25_max_query_terms` | `i64` | `16` | Supported | Cap on the number of terms in the native PostgreSQL BM25 `tsquery`. |
+| `HINDSIGHT_API_BM25_SELECTIVE_TERMS` | `bm25_selective_terms` | `bool` | `true` | Supported | When the cap above trims a query, whether to keep the most selective terms (lowest document frequency, from `pg_stats`) rather than the first N. `true` is strictly better for recall at no extra cost when stats exist; set `false` to opt out of the catalog read and cap by position. |
+| `HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ` | `text_search_extension_native_max_term_doc_freq` | `f64` | `1.0` | Supported | Drop native BM25 query terms found in more than this share of the searched table's rows (memories, and pages for page search) (tenant-wide document frequency from `pg_stats`, `0.0`–`1.0`), whatever the query length. |
+| `HINDSIGHT_API_WEBHOOK_URL` | `webhook_url` | `Option<String>` | Unset | Supported | Optional server-wide webhook destination. |
+| `HINDSIGHT_API_WEBHOOK_SECRET` | `webhook_secret` | `Option<String>` | Unset | Supported | Signing secret for the server-wide webhook. |
+| `HINDSIGHT_API_WEBHOOK_EVENT_TYPES` | `webhook_event_types` | `Vec<String>` | `["consolidation.completed"]` | Supported | Comma-separated events delivered to the server-wide webhook. |
+| `HINDSIGHT_API_WEBHOOK_EXPOSE_RESPONSE_BODY` | `webhook_expose_response_body` | `bool` | `false` | Supported | Allow storage of bounded upstream webhook response bodies for delivery history. |
+| `HINDSIGHT_API_WEBHOOK_ALLOWED_HOSTS` | `webhook_allowed_hosts` | `Vec<String>` | `[]` | Supported | Comma-separated hosts or IP/CIDR ranges permitted as webhook destinations in addition to public addresses. |
+| `HINDSIGHT_API_TENANT_EXTENSION` | `tenant_extension` | `Option<String>` | Unset | Supported | Compiled tenant extension: default, api-key, static-keys or the corresponding Python class path (D-006). |
+| `HINDSIGHT_API_TENANT_API_KEY` | `tenant_api_key` | `Option<String>` | Unset | Supported | Credential for the API-key tenant extension. |
+| `HINDSIGHT_API_TENANT_MCP_AUTH_DISABLED` | `tenant_mcp_auth_disabled` | `bool` | `false` | Supported | Allow unauthenticated MCP access with the single-tenant API-key extension. |
+| `HINDSIGHT_API_TENANT_USERS` | `tenant_users` | `Option<String>` | Unset | Supported | Comma-separated `user_id:api_key` entries for the static-keys tenant extension. |
+| `HINDSIGHT_API_TENANT_SCHEMA_PREFIX` | `tenant_schema_prefix` | `String` | `"user"` | Supported | Schema prefix used by static-keys tenants. |
+| `HINDSIGHT_API_TENANT_SCHEMA` | `tenant_schema` | `Option<String>` | Unset | Supported | Optional schema override for the default tenant extension. |
+| `HINDSIGHT_API_MCP_LOCAL_API_KEY` | `mcp_local_api_key` | `Option<String>` | Unset | Supported | Tenant credential for the native stdio MCP process (D-101). |
+| `HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION` | `operation_validator_extension` | `Option<String>` | Unset | Supported | Operation validator extension selection. Custom extensions require a compiled implementation (D-006). |
+| `HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION` | `memory_defense_extension` | `Option<String>` | Unset | Supported | Memory defense extension selection. Defaults to the built-in regex extension (D-006). |
+| `HINDSIGHT_API_LLM_REQUEST_EXTENSION` | `llm_request_extension` | `Option<String>` | Unset | Supported | Dynamic Python LLM request extensions are unsupported (D-007). |
+| `HINDSIGHT_API_MODEL_CALL_EXTENSION` | `model_call_extension` | `Option<String>` | Unset | Supported | Dynamic Python model-call extensions are unsupported (D-007). |
+| `HINDSIGHT_API_HTTP_EXTENSION` | `http_extension` | `Option<String>` | Unset | Supported | Dynamic Python HTTP extensions are unsupported (D-007). |
+| `HINDSIGHT_API_MCP_EXTENSION` | `mcp_extension` | `Option<String>` | Unset | Supported | Dynamic Python MCP extensions are unsupported (D-007). |
+| `HINDSIGHT_API_EXTENSION_PASSTHROUGH_HEADERS` | `extension_passthrough_headers` | `Vec<String>` | `[]` | Supported | Comma-separated request headers available to extensions. |
+| `HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS` | `maintenance_start_jitter_seconds` | `i64` | `60` | Supported | Upper bound on a random delay applied before a process runs its first maintenance tick. |
+| `HINDSIGHT_API_EMBEDDINGS_MAX_RETRIES` | `embeddings_max_retries` | `i64` | `4` | Supported | Retries after the first attempt when a remote embedding call fails transiently (5xx, timeout, connection error). `0` disables retrying. |
+| `HINDSIGHT_API_EMBEDDINGS_RETRY_BUDGET` | `embeddings_retry_budget` | `f64` | `15.0` | Supported | Total retry time in seconds shared across the batches of one Cohere, Google, NVIDIA, or `ZeroEntropy` embedding call. `0` disables retrying for these providers. |
+| `HINDSIGHT_API_RERANKER_MAX_RETRIES` | `reranker_max_retries` | `i64` | `3` | Supported | Retries after the first attempt when a remote rerank call fails transiently (5xx, timeout, connection error, `429` quota). `0` disables retrying. |
+| `HINDSIGHT_API_DECISION_MODEL_PROVIDER` | `decision_model_provider` | `String` | `"none"` | Supported | `none`, `hindsight`, `typesafe`, `cloudflare`, `openai` or `gemini` (see below). |
+| `HINDSIGHT_API_DECISION_MODEL_API_KEY` | `decision_model_api_key` | `Option<String>` | Unset | Supported | API key (Cloudflare: an API token with Workers AI access). |
+| `HINDSIGHT_API_DECISION_MODEL_BASE_URL` | `decision_model_base_url` | `Option<String>` | Unset | Supported | API base URL. |
+| `HINDSIGHT_API_DECISION_MODEL_MODEL` | `decision_model_model` | `Option<String>` | Unset | Supported | Override the provider's decision model. |
+| `HINDSIGHT_API_DECISION_MODEL_TIMEOUT` | `decision_model_timeout` | `f64` | `60.0` | Supported | Decision request timeout in seconds. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_CONCURRENT` | `decision_model_max_concurrent` | `i64` | `24` | Supported | Maximum concurrent decision requests. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS` | `decision_model_max_request_tokens` | `Option<i64>` | Unset | Supported | Override the provider's decision token window. |
+| `HINDSIGHT_API_DECISION_MODEL_MAX_QUESTIONS` | `decision_model_max_questions` | `Option<i64>` | Unset | Supported | Maximum questions per decision request. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK` | `recall_decision_model_fallback` | `bool` | `false` | Supported | When the decision model fails or refuses a recall's ranking after its retries, rank that recall with the configured `HINDSIGHT_API_RERANKER_*` reranker (failover chain included) instead of failing it. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER` | `recall_decision_model_provider` | `Option<String>` | Unset | Supported | Recall decision model provider. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_API_KEY` | `recall_decision_model_api_key` | `Option<String>` | Unset | Supported | Recall decision model credential. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_BASE_URL` | `recall_decision_model_base_url` | `Option<String>` | Unset | Supported | Recall decision model base URL. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_MODEL` | `recall_decision_model_model` | `Option<String>` | Unset | Supported | Recall decision model identifier. |
+| `HINDSIGHT_API_REFLECT_DECISION_MODEL_PROVIDER` | `reflect_decision_model_provider` | `Option<String>` | Unset | Supported | Reflect decision model provider. |
+| `HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY` | `reflect_decision_model_api_key` | `Option<String>` | Unset | Supported | Reflect decision model api key. |
+| `HINDSIGHT_API_REFLECT_DECISION_MODEL_BASE_URL` | `reflect_decision_model_base_url` | `Option<String>` | Unset | Supported | Reflect decision model base url. |
+| `HINDSIGHT_API_REFLECT_DECISION_MODEL_MODEL` | `reflect_decision_model_model` | `Option<String>` | Unset | Supported | Reflect decision model identifier. |
+| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_PROVIDER` | `consolidation_decision_model_provider` | `Option<String>` | Unset | Supported | Consolidation decision model provider. |
+| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_API_KEY` | `consolidation_decision_model_api_key` | `Option<String>` | Unset | Supported | Consolidation decision model api key. |
+| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL` | `consolidation_decision_model_base_url` | `Option<String>` | Unset | Supported | Consolidation decision model base url. |
+| `HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_MODEL` | `consolidation_decision_model_model` | `Option<String>` | Unset | Supported | Consolidation decision model identifier. |
 
 ## Bank settings
 
-| Environment variable | Field | Type | Default | Description |
-|---|---|---|---|---|
-| `HINDSIGHT_API_LLM_GEMINI_SAFETY_SETTINGS` | `llm_gemini_safety_settings` | `Option<Value>` | Unset | Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043). |
-| `HINDSIGHT_API_MCP_ENABLED_TOOLS` | `mcp_enabled_tools` | `Option<Vec<String>>` | Unset | Comma-separated allowlist of MCP tools (unset = all supported tools; empty list = none). |
-| `HINDSIGHT_API_RETAIN_CHUNK_SIZE` | `retain_chunk_size` | `i64` | `3000` | Max characters per chunk for fact extraction. |
-| `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` | `retain_structured_chunk_size` | `Option<i64>` | Unset | Maximum characters per structured extraction chunk. Unset uses the regular chunk size. |
-| `HINDSIGHT_API_RETAIN_EXTRACTION_MODE` | `retain_extraction_mode` | `String` | `"concise"` | Fact extraction mode: `concise`, `verbose`, `verbatim`, `chunks`, or `custom`. |
-| `HINDSIGHT_API_RETAIN_MISSION` | `retain_mission` | `Option<String>` | Unset | What this bank should pay attention to during extraction. |
-| `HINDSIGHT_API_RETAIN_CUSTOM_INSTRUCTIONS` | `retain_custom_instructions` | `Option<String>` | Unset | Full prompt override for fact extraction (only used when mode is `custom`). |
-| `HINDSIGHT_API_RETAIN_DEFAULT_STRATEGY` | `retain_default_strategy` | `Option<String>` | Unset | Named retain strategy used for items without an explicit strategy. |
-| `HINDSIGHT_API_RETAIN_STRATEGIES` | `retain_strategies` | `Option<RetainStrategies>` | Unset | JSON object of named retain configuration overrides. |
-| `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` | `retain_chunk_batch_size` | `i64` | `100` | Max chunks per streaming batch when retain ingests long documents. |
-| `HINDSIGHT_API_RETAIN_MAX_ATTACHMENTS_PER_CHUNK` | `retain_max_attachments_per_chunk` | `i64` | `8` | Max attachments in one extraction chunk. `HINDSIGHT_API_RETAIN_CHUNK_SIZE` budgets text only — a placeholder costs the ~22 characters it occupies and nothing more — so this is what bounds attachments, matching a provider's per-request limit. |
-| `HINDSIGHT_API_STORE_DOCUMENT_TEXT` | `store_document_text` | `bool` | `true` | Persist raw document and chunk text alongside extracted memories. When disabled, retain chunk hashes for delta comparison. |
-| `HINDSIGHT_API_DEFAULT_TIMEZONE` | `default_timezone` | `String` | `"UTC"` | IANA zone (e.g. `Europe/Rome`) a retain time with no UTC offset is read in: a `timestamp` sent without one, the current time when none is sent, and a clock time the LLM copies from the content. |
-| `HINDSIGHT_API_ENABLE_OBSERVATIONS` | `enable_observations` | `bool` | `true` | Enable observation consolidation. |
-| `HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION` | `enable_auto_consolidation` | `bool` | `true` | Automatically trigger consolidation after retain, delete, and update operations. |
-| `HINDSIGHT_API_CONSOLIDATION_USE_DECISION_MODEL` | `consolidation_use_decision_model` | `bool` | `true` | When a decision model is set up for consolidation (see Decision model), it settles the easy facts before the consolidation LLM call: a fact that restates an existing observation is attached as its evidence, and chatter next to existing observations is skipped. |
-| `HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS` | `mental_model_min_refresh_interval_seconds` | `i64` | `0` | Minimum seconds between two *automatic* refreshes of the same mental model — the after-consolidation trigger and the cron schedule. |
-| `HINDSIGHT_API_PAGE_DEFAULT_TRIGGER` | `page_default_trigger` | `Option<JsonObject>` | Unset | JSON defaults for page refresh scheduling and retrieval. |
-| `HINDSIGHT_API_CONSOLIDATION_MAX_MEMORIES_PER_ROUND` | `consolidation_max_memories_per_round` | `i64` | `100` | Maximum memories processed per consolidation round. |
-| `HINDSIGHT_API_CONSOLIDATION_LLM_BATCH_SIZE` | `consolidation_llm_batch_size` | `i64` | `8` | Number of facts sent to the LLM in a single consolidation call. |
-| `HINDSIGHT_API_CONSOLIDATION_LLM_PARALLELISM` | `consolidation_llm_parallelism` | `i64` | `4` | Maximum number of tag groups consolidated concurrently within one consolidation op. |
-| `HINDSIGHT_API_CONSOLIDATION_SOURCE_FACTS_MAX_TOKENS` | `consolidation_source_facts_max_tokens` | `i64` | `4096` | Total token budget for source facts included with observations in the consolidation prompt. `-1` = unlimited. |
-| `HINDSIGHT_API_CONSOLIDATION_SOURCE_FACTS_MAX_TOKENS_PER_OBSERVATION` | `consolidation_source_facts_max_tokens_per_observation` | `i64` | `256` | Per-observation token cap for source facts in the consolidation prompt. |
-| `HINDSIGHT_API_OBSERVATIONS_MISSION` | `observations_mission` | `Option<String>` | Unset | What this bank should synthesise into durable observations. |
-| `HINDSIGHT_API_MAX_OBSERVATIONS_PER_SCOPE` | `max_observations_per_scope` | `i64` | `-1` | Maximum number of observations allowed per tag scope. |
-| `HINDSIGHT_API_OBSERVATION_SCOPE_LIMITS` | `observation_scope_limits` | `Option<Vec<Value>>` | Unset | JSON list of per-scope observation limits. |
-| `HINDSIGHT_API_DEFAULT_OBSERVATION_SCOPES` | `default_observation_scopes` | `Option<ObservationScopes>` | Unset | Default observation scope mode or a JSON array of tag lists. |
-| `HINDSIGHT_API_CONSOLIDATION_STRATEGIES` | `consolidation_strategies` | `Option<Vec<Value>>` | Unset | Consolidation strategies. |
-| `HINDSIGHT_API_ENTITY_LABELS` | `entity_labels` | `Option<EntityLabels>` | Unset | Entity labels. |
-| `HINDSIGHT_API_ENTITIES_ALLOW_FREE_FORM` | `entities_allow_free_form` | `bool` | `true` | Entities allow free form. |
-| `HINDSIGHT_API_MEMORY_DEFENSE` | `memory_defense` | `Option<JsonObject>` | Unset | Memory defense. |
-| `HINDSIGHT_API_REFLECT_MISSION` | `reflect_mission` | `Option<String>` | Unset | Global reflect mission (identity and reasoning framing). |
-| `HINDSIGHT_API_REFLECT_SOURCE_FACTS_MAX_TOKENS` | `reflect_source_facts_max_tokens` | `i64` | `-1` | Token budget for source facts in `search_observations` during reflect. `-1` disables source facts (default), `0` enables with no limit, `>0` enables with a token budget. |
-| `HINDSIGHT_API_REFLECT_DEFAULT_OPTIONS` | `reflect_default_options` | `Option<JsonObject>` | Unset | JSON object of default reflect request options. |
-| `HINDSIGHT_API_ENABLE_TEXT_SEARCH` | `enable_text_search` | `bool` | `true` | Run the keyword (BM25) retrieval arm. `false` leaves pure vector search — the arm is left out of the query entirely rather than filtered to nothing, so its SQL, its query tokenization and its `pg_stats` term-selection lookup are all skipped. |
-| `HINDSIGHT_API_ENABLE_TEMPORAL_RETRIEVAL` | `enable_temporal_retrieval` | `bool` | `true` | Run the temporal retrieval arm. `false` also skips the date-aware query analysis that feeds it — without a detected constraint there is nothing to filter on. |
-| `HINDSIGHT_API_ENABLE_GRAPH_RETRIEVAL` | `enable_graph_retrieval` | `bool` | `true` | Run the entity/link graph traversal arm. `false` skips those queries and returns no graph results. |
-| `HINDSIGHT_API_ENABLE_RERANKING` | `enable_reranking` | `bool` | `true` | Rerank fused candidates with the cross-encoder. `false` returns the RRF-fused ordering directly — faster, but less precise. |
-| `HINDSIGHT_API_RECALL_PREFER_OBSERVATIONS` | `recall_prefer_observations` | `bool` | `false` | Value of recall's `prefer_observations` when a REST or MCP request leaves it out: drop raw facts that a returned observation was consolidated from, so results carry no duplicates. |
-| `HINDSIGHT_API_RECALL_INCLUDE_CHUNKS` | `recall_include_chunks` | `bool` | `true` | Whether the internal recall returns raw chunk text alongside facts. |
-| `HINDSIGHT_API_RECALL_MAX_TOKENS` | `recall_max_tokens` | `i64` | `2048` | Token budget for facts returned by the internal recall. |
-| `HINDSIGHT_API_RECALL_CHUNKS_MAX_TOKENS` | `recall_chunks_max_tokens` | `i64` | `1000` | Token budget for raw chunks returned by the internal recall. |
-| `HINDSIGHT_API_RECALL_BUDGET_FUNCTION` | `recall_budget_function` | `String` | `"fixed"` | Mapping function: `fixed` or `adaptive`. |
-| `HINDSIGHT_API_RECALL_BUDGET_FIXED_LOW` | `recall_budget_fixed_low` | `i64` | `100` | Items per retrieval method per fact type when `budget=low` and function is `fixed`. |
-| `HINDSIGHT_API_RECALL_BUDGET_FIXED_MID` | `recall_budget_fixed_mid` | `i64` | `300` | Items per retrieval method per fact type when `budget=mid` and function is `fixed`. |
-| `HINDSIGHT_API_RECALL_BUDGET_FIXED_HIGH` | `recall_budget_fixed_high` | `i64` | `1000` | Items per retrieval method per fact type when `budget=high` and function is `fixed`. |
-| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_LOW` | `recall_budget_adaptive_low` | `f64` | `0.025` | Ratio of request `max_tokens` used when `budget=low` and function is `adaptive`. |
-| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_MID` | `recall_budget_adaptive_mid` | `f64` | `0.075` | Ratio of request `max_tokens` used when `budget=mid` and function is `adaptive`. |
-| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_HIGH` | `recall_budget_adaptive_high` | `f64` | `0.25` | Ratio of request `max_tokens` used when `budget=high` and function is `adaptive`. |
-| `HINDSIGHT_API_RECALL_BUDGET_MIN` | `recall_budget_min` | `i64` | `20` | Floor for the adaptive function (after clamping). |
-| `HINDSIGHT_API_RECALL_BUDGET_MAX` | `recall_budget_max` | `i64` | `2000` | Ceiling for the adaptive function (after clamping). |
-| `HINDSIGHT_API_DISPOSITION_SKEPTICISM` | `disposition_skepticism` | `Option<i64>` | Unset | How skeptical vs trusting (1=trusting, 5=skeptical). |
-| `HINDSIGHT_API_DISPOSITION_LITERALISM` | `disposition_literalism` | `Option<i64>` | Unset | How literally to interpret information (1=flexible, 5=literal). |
-| `HINDSIGHT_API_DISPOSITION_EMPATHY` | `disposition_empathy` | `Option<i64>` | Unset | How much to consider emotional context (1=detached, 5=empathetic). |
-| `HINDSIGHT_API_SESSION_DOCUMENT` | `session_document` | `bool` | `true` | Save the session into its document, where memories are extracted from it. |
-| `HINDSIGHT_API_SESSION_THOUGHTS` | `session_thoughts` | `bool` | `false` | Follow the session live and send thoughts back when memory records a decision the work goes against. |
-| `HINDSIGHT_API_SESSION_DROP_SAVED_TURNS` | `session_drop_saved_turns` | `bool` | `false` | Delete a session's turns once they are saved into its document, for clients that only want the memories. |
-| `HINDSIGHT_API_SESSION_INDEX_TOOL_OUTPUT` | `session_index_tool_output` | `bool` | `true` | Make tool outputs searchable. |
-| `HINDSIGHT_API_REFLECT_USE_DECISION_MODEL` | `reflect_use_decision_model` | `bool` | `true` | When a decision model is set up for reflect (see Decision model), reflect is decision-orchestrated: one LLM call rewrites the request into a search query, the layers run in parallel with that query, and the decision model prunes the evidence and judges whether it already answers the request. |
-| `HINDSIGHT_API_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL` | `mental_model_refresh_use_decision_model` | `bool` | `true` | The same, for the reflect that refreshes a page. |
-| `HINDSIGHT_API_MENTAL_MODEL_DELTA_USE_DECISION_MODEL` | `mental_model_delta_use_decision_model` | `bool` | `true` | When a decision model is set up for reflect (see Decision model), a delta page refresh skips reflect: it asks the decision model which of the memories added since its last run could change the page, and edits the page from those alone. |
-| `HINDSIGHT_API_AUDIT_LOG_ENABLED` | `audit_log_enabled` | `bool` | `false` | Whether audit events are written. |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_PRUNE` | `recall_decision_model_prune` | `bool` | `false` | Also drop recall candidates judged no help, instead of only ordering them (see below). |
-| `HINDSIGHT_API_RECALL_DECISION_MODEL_DEDUP` | `recall_decision_model_dedup` | `bool` | `false` | Also drop recall candidates repeating a better-ranked one (see below). |
-| `HINDSIGHT_API_KNOWLEDGE_BANKS` | `knowledge_banks` | `Option<Vec<String>>` | Unset | Comma-separated knowledge bank identifiers. |
-| `HINDSIGHT_API_REFLECT_KB_SEARCH_MEDIA_TYPES` | `reflect_kb_search_media_types` | `Option<Vec<String>>` | Unset | Comma-separated media types the search may return: some of `document`, `image`, `audio`, `video`, `text`. |
-| `HINDSIGHT_API_REFLECT_KB_SEARCH_APPLY_TAGS` | `reflect_kb_search_apply_tags` | `bool` | `true` | Filter the knowledge-bank search by the reflect's `tags`, `tags_match` and `tag_groups`, with the same rules as its memories (`any`/`all` keep untagged documents, the `_strict` modes drop them). `false` searches every document, whatever the reflect's tags. |
-| `HINDSIGHT_API_MCP_SERVER_INSTRUCTIONS` | `mcp_server_instructions` | `Option<String>` | Unset | Instructions advertised by the single-bank MCP endpoint. |
+| Environment variable | Field | Type | Default | Support | Description |
+|---|---|---|---|---|---|
+| `HINDSIGHT_API_LLM_GEMINI_SAFETY_SETTINGS` | `llm_gemini_safety_settings` | `Option<Value>` | Unset | Supported | Gemini safety defaults as a JSON array of category/threshold entries or an object mapping categories to thresholds. Entries require nonempty string categories and thresholds (D-043). |
+| `HINDSIGHT_API_MCP_ENABLED_TOOLS` | `mcp_enabled_tools` | `Option<Vec<String>>` | Unset | Supported | Comma-separated allowlist of MCP tools (unset = all supported tools; empty list = none). |
+| `HINDSIGHT_API_RETAIN_CHUNK_SIZE` | `retain_chunk_size` | `i64` | `3000` | Supported | Max characters per chunk for fact extraction. |
+| `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` | `retain_structured_chunk_size` | `Option<i64>` | Unset | Supported | Maximum characters per structured extraction chunk. Unset uses the regular chunk size. |
+| `HINDSIGHT_API_RETAIN_EXTRACTION_MODE` | `retain_extraction_mode` | `String` | `"concise"` | Supported | Fact extraction mode: `concise`, `verbose`, `verbatim`, `chunks`, or `custom`. |
+| `HINDSIGHT_API_RETAIN_MISSION` | `retain_mission` | `Option<String>` | Unset | Supported | What this bank should pay attention to during extraction. |
+| `HINDSIGHT_API_RETAIN_CUSTOM_INSTRUCTIONS` | `retain_custom_instructions` | `Option<String>` | Unset | Supported | Full prompt override for fact extraction (only used when mode is `custom`). |
+| `HINDSIGHT_API_RETAIN_DEFAULT_STRATEGY` | `retain_default_strategy` | `Option<String>` | Unset | Supported | Named retain strategy used for items without an explicit strategy. |
+| `HINDSIGHT_API_RETAIN_STRATEGIES` | `retain_strategies` | `Option<RetainStrategies>` | Unset | Supported | JSON object of named retain configuration overrides. |
+| `HINDSIGHT_API_RETAIN_CHUNK_BATCH_SIZE` | `retain_chunk_batch_size` | `i64` | `100` | Supported | Max chunks per streaming batch when retain ingests long documents. |
+| `HINDSIGHT_API_RETAIN_MAX_ATTACHMENTS_PER_CHUNK` | `retain_max_attachments_per_chunk` | `i64` | `8` | Supported | Max attachments in one extraction chunk. `HINDSIGHT_API_RETAIN_CHUNK_SIZE` budgets text only — a placeholder costs the ~22 characters it occupies and nothing more — so this is what bounds attachments, matching a provider's per-request limit. |
+| `HINDSIGHT_API_STORE_DOCUMENT_TEXT` | `store_document_text` | `bool` | `true` | Supported | Persist raw document and chunk text alongside extracted memories. When disabled, retain chunk hashes for delta comparison. |
+| `HINDSIGHT_API_DEFAULT_TIMEZONE` | `default_timezone` | `String` | `"UTC"` | Supported | IANA zone (e.g. `Europe/Rome`) a retain time with no UTC offset is read in: a `timestamp` sent without one, the current time when none is sent, and a clock time the LLM copies from the content. |
+| `HINDSIGHT_API_ENABLE_OBSERVATIONS` | `enable_observations` | `bool` | `true` | Supported | Enable observation consolidation. |
+| `HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION` | `enable_auto_consolidation` | `bool` | `true` | Supported | Automatically trigger consolidation after retain, delete, and update operations. |
+| `HINDSIGHT_API_CONSOLIDATION_USE_DECISION_MODEL` | `consolidation_use_decision_model` | `bool` | `true` | Supported | When a decision model is set up for consolidation (see Decision model), it settles the easy facts before the consolidation LLM call: a fact that restates an existing observation is attached as its evidence, and chatter next to existing observations is skipped. |
+| `HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS` | `mental_model_min_refresh_interval_seconds` | `i64` | `0` | Supported | Minimum seconds between two *automatic* refreshes of the same mental model — the after-consolidation trigger and the cron schedule. |
+| `HINDSIGHT_API_PAGE_DEFAULT_TRIGGER` | `page_default_trigger` | `Option<JsonObject>` | Unset | Supported | JSON defaults for page refresh scheduling and retrieval. |
+| `HINDSIGHT_API_CONSOLIDATION_MAX_MEMORIES_PER_ROUND` | `consolidation_max_memories_per_round` | `i64` | `100` | Supported | Maximum memories processed per consolidation round. |
+| `HINDSIGHT_API_CONSOLIDATION_LLM_BATCH_SIZE` | `consolidation_llm_batch_size` | `i64` | `8` | Supported | Number of facts sent to the LLM in a single consolidation call. |
+| `HINDSIGHT_API_CONSOLIDATION_LLM_PARALLELISM` | `consolidation_llm_parallelism` | `i64` | `4` | Supported | Maximum number of tag groups consolidated concurrently within one consolidation op. |
+| `HINDSIGHT_API_CONSOLIDATION_SOURCE_FACTS_MAX_TOKENS` | `consolidation_source_facts_max_tokens` | `i64` | `4096` | Supported | Total token budget for source facts included with observations in the consolidation prompt. `-1` = unlimited. |
+| `HINDSIGHT_API_CONSOLIDATION_SOURCE_FACTS_MAX_TOKENS_PER_OBSERVATION` | `consolidation_source_facts_max_tokens_per_observation` | `i64` | `256` | Supported | Per-observation token cap for source facts in the consolidation prompt. |
+| `HINDSIGHT_API_OBSERVATIONS_MISSION` | `observations_mission` | `Option<String>` | Unset | Supported | What this bank should synthesise into durable observations. |
+| `HINDSIGHT_API_MAX_OBSERVATIONS_PER_SCOPE` | `max_observations_per_scope` | `i64` | `-1` | Supported | Maximum number of observations allowed per tag scope. |
+| `HINDSIGHT_API_OBSERVATION_SCOPE_LIMITS` | `observation_scope_limits` | `Option<Vec<Value>>` | Unset | Supported | JSON list of per-scope observation limits. |
+| `HINDSIGHT_API_DEFAULT_OBSERVATION_SCOPES` | `default_observation_scopes` | `Option<ObservationScopes>` | Unset | Supported | Default observation scope mode or a JSON array of tag lists. |
+| `HINDSIGHT_API_CONSOLIDATION_STRATEGIES` | `consolidation_strategies` | `Option<Vec<Value>>` | Unset | Supported | Consolidation strategies. |
+| `HINDSIGHT_API_ENTITY_LABELS` | `entity_labels` | `Option<EntityLabels>` | Unset | Supported | Entity labels. |
+| `HINDSIGHT_API_ENTITIES_ALLOW_FREE_FORM` | `entities_allow_free_form` | `bool` | `true` | Supported | Entities allow free form. |
+| `HINDSIGHT_API_MEMORY_DEFENSE` | `memory_defense` | `Option<JsonObject>` | Unset | Supported | Memory defense. |
+| `HINDSIGHT_API_REFLECT_MISSION` | `reflect_mission` | `Option<String>` | Unset | Supported | Global reflect mission (identity and reasoning framing). |
+| `HINDSIGHT_API_REFLECT_SOURCE_FACTS_MAX_TOKENS` | `reflect_source_facts_max_tokens` | `i64` | `-1` | Supported | Token budget for source facts in `search_observations` during reflect. `-1` disables source facts (default), `0` enables with no limit, `>0` enables with a token budget. |
+| `HINDSIGHT_API_REFLECT_DEFAULT_OPTIONS` | `reflect_default_options` | `Option<JsonObject>` | Unset | Supported | JSON object of default reflect request options. |
+| `HINDSIGHT_API_ENABLE_TEXT_SEARCH` | `enable_text_search` | `bool` | `true` | Supported | Run the keyword (BM25) retrieval arm. `false` leaves pure vector search — the arm is left out of the query entirely rather than filtered to nothing, so its SQL, its query tokenization and its `pg_stats` term-selection lookup are all skipped. |
+| `HINDSIGHT_API_ENABLE_TEMPORAL_RETRIEVAL` | `enable_temporal_retrieval` | `bool` | `true` | Supported | Run the temporal retrieval arm. `false` also skips the date-aware query analysis that feeds it — without a detected constraint there is nothing to filter on. |
+| `HINDSIGHT_API_ENABLE_GRAPH_RETRIEVAL` | `enable_graph_retrieval` | `bool` | `true` | Supported | Run the entity/link graph traversal arm. `false` skips those queries and returns no graph results. |
+| `HINDSIGHT_API_ENABLE_RERANKING` | `enable_reranking` | `bool` | `true` | Supported | Rerank fused candidates with the cross-encoder. `false` returns the RRF-fused ordering directly — faster, but less precise. |
+| `HINDSIGHT_API_RECALL_PREFER_OBSERVATIONS` | `recall_prefer_observations` | `bool` | `false` | Supported | Value of recall's `prefer_observations` when a REST or MCP request leaves it out: drop raw facts that a returned observation was consolidated from, so results carry no duplicates. |
+| `HINDSIGHT_API_RECALL_INCLUDE_CHUNKS` | `recall_include_chunks` | `bool` | `true` | Supported | Whether the internal recall returns raw chunk text alongside facts. |
+| `HINDSIGHT_API_RECALL_MAX_TOKENS` | `recall_max_tokens` | `i64` | `2048` | Supported | Token budget for facts returned by the internal recall. |
+| `HINDSIGHT_API_RECALL_CHUNKS_MAX_TOKENS` | `recall_chunks_max_tokens` | `i64` | `1000` | Supported | Token budget for raw chunks returned by the internal recall. |
+| `HINDSIGHT_API_RECALL_BUDGET_FUNCTION` | `recall_budget_function` | `String` | `"fixed"` | Supported | Mapping function: `fixed` or `adaptive`. |
+| `HINDSIGHT_API_RECALL_BUDGET_FIXED_LOW` | `recall_budget_fixed_low` | `i64` | `100` | Supported | Items per retrieval method per fact type when `budget=low` and function is `fixed`. |
+| `HINDSIGHT_API_RECALL_BUDGET_FIXED_MID` | `recall_budget_fixed_mid` | `i64` | `300` | Supported | Items per retrieval method per fact type when `budget=mid` and function is `fixed`. |
+| `HINDSIGHT_API_RECALL_BUDGET_FIXED_HIGH` | `recall_budget_fixed_high` | `i64` | `1000` | Supported | Items per retrieval method per fact type when `budget=high` and function is `fixed`. |
+| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_LOW` | `recall_budget_adaptive_low` | `f64` | `0.025` | Supported | Ratio of request `max_tokens` used when `budget=low` and function is `adaptive`. |
+| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_MID` | `recall_budget_adaptive_mid` | `f64` | `0.075` | Supported | Ratio of request `max_tokens` used when `budget=mid` and function is `adaptive`. |
+| `HINDSIGHT_API_RECALL_BUDGET_ADAPTIVE_HIGH` | `recall_budget_adaptive_high` | `f64` | `0.25` | Supported | Ratio of request `max_tokens` used when `budget=high` and function is `adaptive`. |
+| `HINDSIGHT_API_RECALL_BUDGET_MIN` | `recall_budget_min` | `i64` | `20` | Supported | Floor for the adaptive function (after clamping). |
+| `HINDSIGHT_API_RECALL_BUDGET_MAX` | `recall_budget_max` | `i64` | `2000` | Supported | Ceiling for the adaptive function (after clamping). |
+| `HINDSIGHT_API_DISPOSITION_SKEPTICISM` | `disposition_skepticism` | `Option<i64>` | Unset | Supported | How skeptical vs trusting (1=trusting, 5=skeptical). |
+| `HINDSIGHT_API_DISPOSITION_LITERALISM` | `disposition_literalism` | `Option<i64>` | Unset | Supported | How literally to interpret information (1=flexible, 5=literal). |
+| `HINDSIGHT_API_DISPOSITION_EMPATHY` | `disposition_empathy` | `Option<i64>` | Unset | Supported | How much to consider emotional context (1=detached, 5=empathetic). |
+| `HINDSIGHT_API_SESSION_DOCUMENT` | `session_document` | `bool` | `true` | Supported | Save the session into its document, where memories are extracted from it. |
+| `HINDSIGHT_API_SESSION_THOUGHTS` | `session_thoughts` | `bool` | `false` | Supported | Follow the session live and send thoughts back when memory records a decision the work goes against. |
+| `HINDSIGHT_API_SESSION_DROP_SAVED_TURNS` | `session_drop_saved_turns` | `bool` | `false` | Supported | Delete a session's turns once they are saved into its document, for clients that only want the memories. |
+| `HINDSIGHT_API_SESSION_INDEX_TOOL_OUTPUT` | `session_index_tool_output` | `bool` | `true` | Supported | Make tool outputs searchable. |
+| `HINDSIGHT_API_REFLECT_USE_DECISION_MODEL` | `reflect_use_decision_model` | `bool` | `true` | Deferred (D-083) | When a decision model is set up for reflect (see Decision model), reflect is decision-orchestrated: one LLM call rewrites the request into a search query, the layers run in parallel with that query, and the decision model prunes the evidence and judges whether it already answers the request. |
+| `HINDSIGHT_API_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL` | `mental_model_refresh_use_decision_model` | `bool` | `true` | Deferred (D-083) | The same, for the reflect that refreshes a page. |
+| `HINDSIGHT_API_MENTAL_MODEL_DELTA_USE_DECISION_MODEL` | `mental_model_delta_use_decision_model` | `bool` | `true` | Deferred (D-087) | When a decision model is set up for reflect (see Decision model), a delta page refresh skips reflect: it asks the decision model which of the memories added since its last run could change the page, and edits the page from those alone. |
+| `HINDSIGHT_API_AUDIT_LOG_ENABLED` | `audit_log_enabled` | `bool` | `false` | Supported | Whether audit events are written. |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_PRUNE` | `recall_decision_model_prune` | `bool` | `false` | Supported | Also drop recall candidates judged no help, instead of only ordering them (see below). |
+| `HINDSIGHT_API_RECALL_DECISION_MODEL_DEDUP` | `recall_decision_model_dedup` | `bool` | `false` | Supported | Also drop recall candidates repeating a better-ranked one (see below). |
+| `HINDSIGHT_API_KNOWLEDGE_BANKS` | `knowledge_banks` | `Option<Vec<String>>` | Unset | Supported | Comma-separated knowledge bank identifiers. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_MEDIA_TYPES` | `reflect_kb_search_media_types` | `Option<Vec<String>>` | Unset | Supported | Comma-separated media types the search may return: some of `document`, `image`, `audio`, `video`, `text`. |
+| `HINDSIGHT_API_REFLECT_KB_SEARCH_APPLY_TAGS` | `reflect_kb_search_apply_tags` | `bool` | `true` | Supported | Filter the knowledge-bank search by the reflect's `tags`, `tags_match` and `tag_groups`, with the same rules as its memories (`any`/`all` keep untagged documents, the `_strict` modes drop them). `false` searches every document, whatever the reflect's tags. |
+| `HINDSIGHT_API_MCP_SERVER_INSTRUCTIONS` | `mcp_server_instructions` | `Option<String>` | Unset | Supported | Instructions advertised by the single-bank MCP endpoint. |
 
 ## LLM slots
 

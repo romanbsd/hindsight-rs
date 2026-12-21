@@ -1951,7 +1951,7 @@ async fn directional_temporal_top_k_matches_range_sort_with_ties_and_exclusions(
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn queued_operation_removed_during_extraction_rolls_back_fact_writes() {
     for batch in [1, 100] {
-        assert_removed_operation_rolls_back(batch).await;
+        Box::pin(assert_removed_operation_rolls_back(batch)).await;
     }
 }
 

@@ -91,6 +91,44 @@ tool_ids! {
 }
 
 impl ToolId {
+    pub(super) fn read_only(self) -> bool {
+        matches!(
+            self,
+            Self::ListSessions
+                | Self::SearchSessions
+                | Self::GetSession
+                | Self::GetBank
+                | Self::GetBankStats
+                | Self::GetDocument
+                | Self::GetPageTree
+                | Self::GetPage
+                | Self::GetMemory
+                | Self::GetMentalModel
+                | Self::GetOperation
+                | Self::ListBanks
+                | Self::ListDirectives
+                | Self::ListDocuments
+                | Self::ListMemories
+                | Self::ListMentalModels
+                | Self::SearchMentalModels
+                | Self::ListOperations
+                | Self::ListTags
+                | Self::SearchPages
+                | Self::ListKnowledgeBanks
+                | Self::GetKnowledgeBank
+                | Self::SearchKnowledgeBank
+                | Self::ListKnowledgeDocuments
+                | Self::GetKnowledgeDocument
+                | Self::ListKnowledgeTags
+                | Self::Recall
+                | Self::Reflect
+        )
+    }
+
+    pub(super) fn audited(self) -> bool {
+        !self.read_only() || matches!(self, Self::Recall | Self::Reflect)
+    }
+
     pub(super) fn is_knowledge(self) -> bool {
         matches!(
             self,

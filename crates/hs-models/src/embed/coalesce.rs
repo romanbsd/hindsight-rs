@@ -1,4 +1,12 @@
-use std::{borrow::Cow, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use hs_core::{
@@ -7,25 +15,33 @@ use hs_core::{
 };
 use serde_json::json;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::Instant,
 };
 
 use super::{Embedder, EmbeddingBatch, ProviderInfo, check_vectors, single_vector};
 
 const QUEUE_CAPACITY: usize = 64;
+const QUEUE_KIB: u32 = 64 * 1024;
+const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const EMBEDDINGS_DOWN_DELAY: Duration = Duration::from_secs(60);
 
 type Vectors = Vec<Vec<f32>>;
 
 struct Request {
     texts: Vec<String>,
     reply: oneshot::Sender<Result<EmbeddingBatch>>,
+    permit: OwnedSemaphorePermit,
 }
 
 /// Shares document batches among concurrent callers. Queries bypass the queue.
 pub struct CoalescingEmbedder {
     inner: Arc<dyn Embedder>,
     requests: mpsc::Sender<Request>,
+    queue_bytes: Arc<Semaphore>,
+    chunk_rows: usize,
+    degraded: Arc<AtomicBool>,
+    probe: Mutex<Option<Instant>>,
 }
 
 impl CoalescingEmbedder {
@@ -39,8 +55,22 @@ impl CoalescingEmbedder {
             Error::BadRequest("Embedding coalescing requires a Tokio runtime".into())
         })?;
         let (requests, recv) = mpsc::channel(QUEUE_CAPACITY);
-        runtime.spawn(worker(inner.clone(), recv, max_batch.get(), flush));
-        Ok(Self { inner, requests })
+        let degraded = Arc::new(AtomicBool::new(false));
+        runtime.spawn(worker(
+            inner.clone(),
+            recv,
+            max_batch.get(),
+            flush,
+            degraded.clone(),
+        ));
+        Ok(Self {
+            inner,
+            requests,
+            queue_bytes: Arc::new(Semaphore::new(QUEUE_KIB as usize)),
+            chunk_rows: max_batch.get().saturating_mul(4),
+            degraded,
+            probe: Mutex::new(None),
+        })
     }
 
     async fn enqueue(&self, texts: Cow<'_, [String]>) -> Result<Vectors> {
@@ -50,25 +80,135 @@ impl CoalescingEmbedder {
         let mut trace =
             embedding_call(&self.inner.describe(), "embedding_document", texts.as_ref());
         let count = texts.len();
+        // D-059: yield between provider waves so small document calls and recovery
+        // probes are not queued behind all the inputs of a bulk retain.
+        let plan = chunk_plan(texts.as_ref(), self.chunk_rows);
+        let result = if let [(_, kib)] = plan.as_slice() {
+            self.enqueue_batch(*kib, || texts.into_owned()).await
+        } else {
+            match texts {
+                Cow::Borrowed(texts) => {
+                    self.enqueue_chunks(plan, texts.iter().cloned(), count)
+                        .await
+                }
+                Cow::Owned(texts) => self.enqueue_chunks(plan, texts.into_iter(), count).await,
+            }
+        };
+        record_embedding(&mut trace, &result, count, self.dimension());
+        result.map(|batch| batch.vectors)
+    }
+
+    async fn enqueue_chunks(
+        &self,
+        plan: Vec<(usize, u32)>,
+        mut texts: impl Iterator<Item = String> + Send,
+        count: usize,
+    ) -> Result<EmbeddingBatch> {
+        let mut result = EmbeddingBatch::unmetered(Vec::with_capacity(count));
+        for (rows, kib) in plan {
+            let batch = self
+                .enqueue_batch(kib, || texts.by_ref().take(rows).collect())
+                .await?;
+            result.usage.merge(batch.usage);
+            result.vectors.extend(batch.vectors);
+        }
+        Ok(result)
+    }
+
+    async fn enqueue_batch(
+        &self,
+        kib: u32,
+        texts: impl FnOnce() -> Vec<String> + Send,
+    ) -> Result<EmbeddingBatch> {
+        let permit = self
+            .queue_bytes
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(|_| Error::Cancelled)?;
         let (reply, answer) = oneshot::channel();
         self.requests
             .reserve()
             .await
             .map_err(|_| Error::Cancelled)?
             .send(Request {
-                texts: texts.into_owned(),
+                texts: texts(),
                 reply,
+                permit,
             });
-        let result = answer.await.map_err(|_| Error::Cancelled)?;
-        record_embedding(&mut trace, &result, count, self.dimension());
-        result.map(|batch| batch.vectors)
+        answer.await.map_err(|_| Error::Cancelled)?
     }
+}
+
+fn chunk_plan(texts: &[String], max_rows: usize) -> Vec<(usize, u32)> {
+    let mut plan = Vec::new();
+    let mut batch = texts;
+    while !batch.is_empty() {
+        let mut bytes = 0usize;
+        let mut count = 0;
+        for text in batch.iter().take(max_rows) {
+            let next = bytes
+                .saturating_add(text.len())
+                .saturating_add(size_of::<String>());
+            if count > 0 && next > CHUNK_BYTES {
+                break;
+            }
+            count += 1;
+            bytes = next;
+        }
+        // A single oversized caller-owned string is admitted exclusively, preserving
+        // the existing accepted input range without cloning it into other chunks.
+        let kib = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, QUEUE_KIB);
+        plan.push((count, kib));
+        batch = &batch[count..];
+    }
+    plan
 }
 
 #[async_trait]
 impl Embedder for CoalescingEmbedder {
     fn dimension(&self) -> usize {
         self.inner.dimension()
+    }
+
+    async fn ensure_documents_reachable(&self) -> Result<()> {
+        if !self.degraded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Serialize only recovery probes. Ordinary embeddings continue and can
+        // independently establish that this document backend is reachable.
+        let mut next_probe = self.probe.lock().await;
+        if !self.degraded.load(Ordering::Acquire) {
+            *next_probe = None;
+            return Ok(());
+        }
+        if let Some(deadline) = *next_probe
+            && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+        {
+            return Err(embedding_deferred(
+                remaining,
+                anyhow::anyhow!("Embedding recovery probe is cooling down"),
+            ));
+        }
+        match self.embed_documents_owned(vec!["ping".into()]).await {
+            Err(error) if transient_embedding_error(&error) => {
+                let delay = match &error {
+                    Error::ProviderDeferred { retry_after, .. } => {
+                        (*retry_after).max(EMBEDDINGS_DOWN_DELAY)
+                    }
+                    _ => EMBEDDINGS_DOWN_DELAY,
+                };
+                *next_probe = Instant::now().checked_add(delay);
+                Err(embedding_deferred(delay, anyhow::Error::new(error)))
+            }
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            _ => {
+                *next_probe = None;
+                Ok(())
+            }
+        }
     }
 
     async fn embed_documents(&self, texts: &[String]) -> Result<Vectors> {
@@ -110,6 +250,7 @@ async fn worker(
     mut queue: mpsc::Receiver<Request>,
     max_batch: usize,
     flush: Duration,
+    degraded: Arc<AtomicBool>,
 ) {
     let mut pending = None;
     loop {
@@ -127,6 +268,7 @@ async fn worker(
         let Request {
             texts: mut batch,
             reply,
+            permit,
         } = first;
         let weight = |texts: &[String]| {
             texts
@@ -134,7 +276,7 @@ async fn worker(
                 .map(|text| u64::try_from(text.len().max(1)).unwrap_or(u64::MAX))
                 .fold(0, u64::saturating_add)
         };
-        let mut replies = vec![(batch.len(), weight(&batch), reply)];
+        let mut replies = vec![(batch.len(), weight(&batch), reply, permit)];
         while batch.len() < max_batch {
             let Ok(Some(next)) = tokio::time::timeout_at(deadline, queue.recv()).await else {
                 break;
@@ -146,7 +288,12 @@ async fn worker(
                 pending = Some(next);
                 break;
             }
-            replies.push((next.texts.len(), weight(&next.texts), next.reply));
+            replies.push((
+                next.texts.len(),
+                weight(&next.texts),
+                next.reply,
+                next.permit,
+            ));
             batch.extend(next.texts);
         }
         let count = batch.len();
@@ -157,15 +304,21 @@ async fn worker(
                 check_vectors(&vectors.vectors, count, embedder.dimension())?;
                 Ok(vectors)
             });
+        if !matches!(&result, Err(Error::Cancelled)) {
+            degraded.store(
+                result.as_ref().is_err_and(transient_embedding_error),
+                Ordering::Release,
+            );
+        }
         match result {
             Ok(batch) => {
                 let total = replies
                     .iter()
-                    .map(|(_, weight, _)| *weight)
+                    .map(|(_, weight, _, _)| *weight)
                     .fold(0, u64::saturating_add);
                 let mut start = 0u64;
                 let mut vectors = batch.vectors.into_iter();
-                for (count, weight, reply) in replies {
+                for (count, weight, reply, _permit) in replies {
                     let end = start.saturating_add(weight);
                     let _ = reply.send(Ok(EmbeddingBatch {
                         vectors: vectors.by_ref().take(count).collect(),
@@ -175,17 +328,44 @@ async fn worker(
                 }
             }
             Err(error) if replies.len() == 1 => {
-                if let Some((_, _, reply)) = replies.pop() {
+                if let Some((_, _, reply, _permit)) = replies.pop() {
                     let _ = reply.send(Err(error));
                 }
             }
             Err(error) => {
                 let error = Arc::new(error);
-                for (_, _, reply) in replies {
+                for (_, _, reply, _permit) in replies {
                     let _ = reply.send(Err(shared_failure(&error)));
                 }
             }
         }
+    }
+}
+
+fn embedding_deferred(retry_after: Duration, source: anyhow::Error) -> Error {
+    Error::ProviderDeferred {
+        retry_after,
+        reason: "Embeddings backend is temporarily unavailable".into(),
+        source,
+    }
+}
+
+fn transient_embedding_error(error: &Error) -> bool {
+    match error {
+        Error::Rejected { status, .. } => *status == 429 || (500..600).contains(status),
+        Error::Overloaded(_) | Error::ProviderDeferred { .. } => true,
+        Error::Other(error) => error.chain().any(|source| {
+            source
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| {
+                    error.is_connect()
+                        || error.is_timeout()
+                        || error.status().is_some_and(|status| {
+                            status.is_server_error() || status.as_u16() == 429
+                        })
+                })
+        }),
+        _ => false,
     }
 }
 

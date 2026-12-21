@@ -38,7 +38,8 @@ impl RetryBudget {
     }
 }
 
-pub(crate) struct ModelHttp {
+/// Bounded JSON transport for embedding and reranking provider protocols.
+pub struct ModelHttp {
     client: Client,
     base: Url,
     provider: &'static str,
@@ -53,7 +54,10 @@ impl ModelHttp {
         self.provider
     }
 
-    pub(crate) fn new(
+    /// Build a client with one validated provider origin, concurrency limit, and retry policy.
+    /// # Errors
+    /// Rejects invalid URLs, limits, timeouts or client initialization failures.
+    pub fn new(
         provider: &'static str,
         base: &str,
         timeout: f64,
@@ -103,16 +107,17 @@ impl ModelHttp {
         })
     }
 
-    pub(crate) fn with_bearer(self, key: Option<&str>) -> Result<Self> {
+    /// Attach a sensitive bearer credential to this provider only.
+    /// # Errors
+    /// Rejects invalid header values.
+    pub fn with_bearer(self, key: Option<&str>) -> Result<Self> {
         self.with_key(reqwest::header::AUTHORIZATION, "Bearer ", key)
     }
 
-    pub(crate) fn with_key(
-        mut self,
-        name: HeaderName,
-        prefix: &str,
-        key: Option<&str>,
-    ) -> Result<Self> {
+    /// Attach a sensitive provider-specific credential.
+    /// # Errors
+    /// Rejects invalid header values.
+    pub fn with_key(mut self, name: HeaderName, prefix: &str, key: Option<&str>) -> Result<Self> {
         if let Some(key) = key.filter(|key| !key.trim().is_empty()) {
             let mut header = HeaderValue::from_str(&format!("{prefix}{key}"))
                 .map_err(|_| Error::BadRequest(format!("Invalid {} credential", self.provider)))?;
@@ -134,6 +139,13 @@ impl ModelHttp {
     ) -> Result<T> {
         self.send(self.request(Method::POST, path).json(body), None, budget)
             .await
+    }
+
+    /// Post a bounded JSON request to this provider using the configured retry policy.
+    /// # Errors
+    /// Propagates HTTP, quota, response-size and JSON decoding errors.
+    pub async fn post_json<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        self.post(path, body, None).await
     }
 
     pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {

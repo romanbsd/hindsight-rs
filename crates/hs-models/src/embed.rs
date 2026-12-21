@@ -10,6 +10,7 @@ use hs_core::telemetry::ModelUsage;
 use hs_core::{Error, Result, config::HindsightConfig};
 
 pub use coalesce::{CoalescingEmbedder, embedding_call};
+pub use remote::decode_indexed_vectors;
 
 /// Document embedding model used to identify a stored vector space.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,6 +47,13 @@ impl ProviderInfo {
 pub trait Embedder: Send + Sync {
     fn dimension(&self) -> usize;
     async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    /// Check a known document-provider outage before starting paid extraction.
+    /// # Errors
+    /// Returns a deferral when a previously degraded provider is still unavailable.
+    async fn ensure_documents_reachable(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Embed an owned batch so a backend can move it into a worker.
     ///
@@ -111,7 +119,8 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-pub(crate) fn normalize_vector(vector: &mut [f32]) {
+/// L2-normalize a finite vector in place, preserving a zero vector.
+pub fn normalize_vector(vector: &mut [f32]) {
     let norm = vector
         .iter()
         .map(|&coordinate| f64::from(coordinate).powi(2))

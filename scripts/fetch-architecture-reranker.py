@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the pinned public reranker snapshot for the manual architecture gate."""
+"""Fetch checksum-pinned model snapshots for architecture and real ONNX gates."""
 
 import argparse
 import hashlib
@@ -15,6 +15,21 @@ FILES = {
     "config.json": "e251098b9dd6498b2086bb1c21934a755cb41459001b80ffc19b9a6d9c030747",
     "tokenizer_config.json": "57a9e0f1129870478cb711c8a0b3734f04a1b8467d54ffe71563c2a1c7cd4589",
 }
+MODELS = {
+    "reranker": (REPOSITORY, REVISION, FILES),
+    "e5": (
+        "intfloat/multilingual-e5-small",
+        "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        {
+            "config.json": "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959",
+            "onnx/model.onnx": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+            "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+            "special_tokens_map.json": "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7",
+            "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+            "tokenizer_config.json": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+        },
+    ),
+}
 
 
 def valid(root, filename, expected):
@@ -28,13 +43,16 @@ def valid(root, filename, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    output = parser.parse_args().output
-    missing = [name for name, expected in FILES.items() if not valid(output, name, expected)]
+    parser.add_argument("--model", choices=MODELS, default="reranker")
+    args = parser.parse_args()
+    output = args.output
+    repository, revision, files = MODELS[args.model]
+    missing = [name for name, expected in files.items() if not valid(output, name, expected)]
     if missing:
-        snapshot_download(repo_id=REPOSITORY, revision=REVISION, allow_patterns=missing, local_dir=output)
-    for name, expected in FILES.items():
+        snapshot_download(repo_id=repository, revision=revision, allow_patterns=missing, local_dir=output)
+    for name, expected in files.items():
         if not valid(output, name, expected):
-            raise SystemExit(f"Reranker checksum mismatch: {name}")
+            raise SystemExit(f"Model checksum mismatch: {name}")
     print(output)
 
 

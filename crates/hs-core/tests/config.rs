@@ -769,6 +769,44 @@ async fn hierarchy_fallback_freshness_normalization_and_permissions() {
 }
 
 #[tokio::test]
+async fn tenant_fallback_shares_bank_projection_without_leaking_other_tenant_settings() {
+    let context = RequestContext {
+        schema: Some("test".into()),
+        tenant_id: Some("unavailable".into()),
+        ..Default::default()
+    };
+    let store = Arc::new(Store::default());
+    store
+        .mutate(
+            "bank",
+            &context,
+            true,
+            Box::new(|_| Ok(object(json!({"recall_max_tokens": 512})))),
+        )
+        .await
+        .unwrap();
+    let resolver = ConfigResolver::new(
+        Arc::new(HindsightConfig::default()),
+        store,
+        Some(Arc::new(Tenant { restricted: false })),
+    );
+    let first = resolver.resolve("bank", &context).await.unwrap();
+    let other = resolver
+        .resolve(
+            "bank",
+            &context.derive(|ctx| ctx.tenant_id = Some("other".into())),
+        )
+        .await
+        .unwrap();
+    let again = resolver.resolve("bank", &context).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(first.retain_chunk_size, 3000);
+    assert_eq!(first.recall_max_tokens, 512);
+    assert_eq!(other.retain_chunk_size, 2100);
+    assert_eq!(other.recall_max_tokens, 512);
+}
+
+#[tokio::test]
 async fn rejects_invalid_types_shapes_and_cross_field_updates_without_creating_bank() {
     let store = Arc::new(Store::default());
     let resolver = ConfigResolver::new(Arc::new(HindsightConfig::default()), store.clone(), None);

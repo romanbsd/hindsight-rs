@@ -389,8 +389,7 @@ repeatable-read transaction. Graph nodes and their bounded edges, document detai
 and fact counts, operation detail and child summaries, and webhook existence and
 delivery history share a database snapshot (D-098). Parent operation details
 stream narrow child rows with the parent in the same statement. Operation lists
-select only public metadata keys, including explicit nulls and legacy submission
-fallbacks. Existence checks avoid reading operation payloads.
+select only public metadata keys, including explicit nulls on nullable fields and legacy submission fallbacks. The required integer `items_count` is normalized to zero when its legacy value is unavailable (D-095). Existence checks avoid reading operation payloads.
 
 Mental-model reads and mutations serialize through a shared projection. Bank
 updates move configuration patches into the existing map and reuse a serialized
@@ -525,3 +524,7 @@ coherent detail reads have behavioral assertions in the live or benchmark suites
 | hs-store/src/operations.rs | 69.33% |
 | hs-store/src/pages.rs | 87.85% |
 | hs-store/src/webhooks.rs | 92.02% |
+
+### Shared request-buffer admission (D-116)
+
+The process buffer budget reserves request-body capacity before HTTP and streamable MCP read the body. Unknown-length multipart requests reserve their configured aggregate limit. Bulk file, knowledge and transfer workers use the same capacity with estimated input/preparation weights. The per-request timeout and individual size bounds remain in effect.

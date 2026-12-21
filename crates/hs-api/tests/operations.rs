@@ -69,7 +69,7 @@ async fn operations_and_webhooks_are_scoped_and_payloads_redacted() {
         .request(Method::GET, &format!("{BANK}/operations?type=retain"), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
-    assert!(list["operations"][0]["items_count"].is_null());
+    assert_eq!(list["operations"][0]["items_count"], 0);
     assert!(!list.to_string().contains("large metadata"));
 
     let (_, empty, _) = fixture

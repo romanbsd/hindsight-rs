@@ -288,7 +288,7 @@ impl Server {
             crate::extract::authorize_operation(
                 &self.state,
                 &scope.bank.bank,
-                contract::OperationPolicy::new(id.name(), true),
+                contract::OperationPolicy::new(id.name(), !id.read_only()),
                 scope.bank.identity.is_none(),
                 &mut scope.ctx,
                 None,
@@ -609,10 +609,7 @@ impl Server {
                     let path = path!();
                     let query =
                         ApiQuery::from_values(args, Some(endpoints::CLEAR_MEMORIES.operation()))?;
-                    self.state
-                        .local_executor
-                        .execute(move || memory::clear(state, path, query))
-                        .await?
+                    memory::clear(state, path, query).await
                 })
                 .0;
                 value["status"] = json!("cleared");

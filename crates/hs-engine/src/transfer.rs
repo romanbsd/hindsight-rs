@@ -743,7 +743,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<JsonObject> {
         let bytes = self
-            .load_bank_bytes(bank, key, ctx)
+            .load_bank_bytes_bounded(bank, key, MAX_TRANSFER_BYTES, ctx)
             .await?
             .ok_or_else(|| Error::NotFound("Transfer archive not found".into()))?;
         let cancel = ctx.cancel.clone();

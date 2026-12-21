@@ -9,7 +9,12 @@ use sqlx::{PgConnection, Row};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
-const EXCLUDED_TABLES: &[&str] = &["alembic_version", "_sqlx_migrations", "bank_stats_cache"];
+const EXCLUDED_TABLES: &[&str] = &[
+    "alembic_version",
+    "_sqlx_migrations",
+    "bank_stats_cache",
+    "cloud_file_cleanup",
+];
 
 async fn catalog_tables(conn: &mut PgConnection, s: &Schema<'_>) -> Result<Vec<String>> {
     let tables:Vec<String>=sqlx::query_scalar("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r' ORDER BY c.relname").bind(s.as_str()).fetch_all(&mut *conn).await.map_err(db)?;
@@ -85,7 +90,7 @@ impl PgStore {
     /// # Errors
     /// Propagates PostgreSQL errors.
     pub async fn admin_worker_status(&self, s: &Schema<'_>) -> Result<Vec<WorkerTask>> {
-        let rows=sqlx::query(&format!("SELECT worker_id,operation_id,operation_type,bank_id,claimed_at,updated_at FROM {} WHERE status='processing' ORDER BY worker_id,claimed_at,operation_id",s.qualify("async_operations"))).fetch_all(&self.pool).await.map_err(db)?;
+        let rows=sqlx::query(&format!("SELECT worker_id,operation_id,operation_type,bank_id,claimed_at,updated_at FROM {} WHERE status='processing' ORDER BY worker_id,claimed_at,operation_id",s.qualify("async_operations"))).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         rows.iter()
             .map(|r| {
                 Ok(WorkerTask {
@@ -127,7 +132,7 @@ impl PgStore {
             "SELECT bank_id FROM {} WHERE kind='memory' ORDER BY bank_id",
             s.qualify("banks")
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.acquire().await?)
         .await
         .map_err(db)
     }
@@ -174,7 +179,7 @@ impl PgStore {
                         .bind(bank).bind(hashes).bind(docs).execute(&mut **tx).await.map_err(db)?;
                     let unreferenced=Self::unreferenced_file_keys_in(tx,s,bank,&keys).await?;
                     if self.native_file_storage{sqlx::query(&format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage"))).bind(&unreferenced).execute(&mut **tx).await.map_err(db)?;}
-                    else{result.retired_cloud_keys=unreferenced;}
+                    else{Self::queue_cloud_cleanup_in(tx,s,bank,&unreferenced).await?;result.retired_cloud_keys=unreferenced;}
                 }
             }
             Ok(())
@@ -457,6 +462,10 @@ impl PgStore {
             }
         }
         for table in tables {
+            if table == "cloud_file_cleanup" {
+                // Retired keys retain their original bank scope across a rename.
+                continue;
+            }
             let relation = s.qualify(&table);
             if table == "bank_stats_cache" {
                 sqlx::query(&format!("DELETE FROM {relation} WHERE bank_id IN($1,$2)"))
@@ -494,6 +503,7 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        Self::queue_cloud_cleanup_in(&mut tx, s, old, &result.moved_cloud_keys).await?;
         for (table, name) in &fks {
             sqlx::query(&format!(
                 "ALTER TABLE {} ALTER CONSTRAINT {} NOT DEFERRABLE",

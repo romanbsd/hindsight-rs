@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use moka::future::Cache;
@@ -130,7 +133,10 @@ type BankCache = Cache<CacheKey, Arc<OnceCell<Option<CachedBank>>>>;
 
 enum CachedBank {
     Resolved(Arc<HindsightConfig>),
-    Overrides(Box<BankValues>),
+    Overrides {
+        values: Box<BankValues>,
+        shared_global_projection: OnceLock<Arc<HindsightConfig>>,
+    },
 }
 
 fn cache_key(bank: &str, ctx: &RequestContext) -> CacheKey {
@@ -234,8 +240,24 @@ impl ConfigResolver {
                 .into_value();
             match cell.get_or_try_init(|| self.load_cached(bank, ctx)).await? {
                 Some(CachedBank::Resolved(config)) => parent = Arc::clone(config),
-                Some(CachedBank::Overrides(values)) if !values.is_empty() => {
-                    (**values).clone().apply(Arc::make_mut(&mut parent));
+                Some(CachedBank::Overrides {
+                    values,
+                    shared_global_projection,
+                }) if !values.is_empty() => {
+                    // Tenant hooks still run per caller. When they return the
+                    // global settings, share the exact immutable bank projection
+                    // instead of repeatedly copying all infrastructure fields.
+                    if Arc::ptr_eq(&parent, &self.global) {
+                        parent = shared_global_projection
+                            .get_or_init(|| {
+                                let mut config = Arc::clone(&self.global);
+                                (**values).clone().apply(Arc::make_mut(&mut config));
+                                config
+                            })
+                            .clone();
+                    } else {
+                        (**values).clone().apply(Arc::make_mut(&mut parent));
+                    }
                 }
                 None => self.apply_initial_bank_overrides(&mut parent),
                 _ => {}
@@ -528,7 +550,10 @@ impl ConfigResolver {
             return Ok(None);
         };
         if self.tenant.is_some() {
-            return Ok(Some(CachedBank::Overrides(Box::new(values))));
+            return Ok(Some(CachedBank::Overrides {
+                values: Box::new(values),
+                shared_global_projection: OnceLock::new(),
+            }));
         }
         let mut config = Arc::clone(&self.global);
         overlay(values, &mut config);

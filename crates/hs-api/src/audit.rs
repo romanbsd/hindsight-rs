@@ -16,62 +16,6 @@ use std::{
     task::{Context, Poll},
 };
 
-// Reference HTTP @audited decorator actions, keyed by OpenAPI operation id.
-fn action(op: &Operation) -> Option<&'static str> {
-    Some(match op.policy.name {
-        "recall_memories" => "recall",
-        "retain_memories" => "retain",
-        "create_or_update_bank" => "create_bank",
-        "create_knowledge_folder" => "create_page_folder",
-        "create_knowledge_page" => "create_page",
-        "update_knowledge_node" => "update_page_node",
-        "delete_knowledge_node" => "delete_page_node",
-        "trigger_consolidation" => "consolidation",
-        "clear_bank_memories" => "clear_memories",
-        name @ ("update_memory"
-        | "reflect"
-        | "create_mental_model"
-        | "refresh_mental_model"
-        | "dry_run_refresh_mental_model"
-        | "clear_mental_model"
-        | "update_mental_model"
-        | "delete_mental_model"
-        | "create_page_folder"
-        | "create_page"
-        | "update_page_node"
-        | "delete_page_node"
-        | "create_directive"
-        | "update_directive"
-        | "delete_directive"
-        | "reprocess_document"
-        | "update_document"
-        | "delete_documents"
-        | "delete_document"
-        | "cancel_operation"
-        | "retry_operation"
-        | "delete_operation"
-        | "create_bank_alias"
-        | "set_bank_alias_primary"
-        | "delete_bank_alias"
-        | "update_bank"
-        | "delete_bank"
-        | "import_bank_template"
-        | "import_documents"
-        | "import_bank_transfer"
-        | "clone_bank"
-        | "clear_observations"
-        | "recover_consolidation"
-        | "clear_memory_observations"
-        | "update_bank_config"
-        | "reset_bank_config"
-        | "create_webhook"
-        | "delete_webhook"
-        | "update_webhook"
-        | "file_retain") => name,
-        _ => return None,
-    })
-}
-
 #[derive(Clone)]
 pub(crate) struct Capture {
     action: &'static str,
@@ -79,7 +23,7 @@ pub(crate) struct Capture {
 }
 impl Capture {
     pub fn new(config: &HindsightConfig, op: Option<&Operation>) -> Option<Self> {
-        let action = action(op?)?;
+        let action = op?.policy.audit_action?;
         (audit::allowed(config, action) || audit::destructive(action)).then(|| Self {
             action,
             event: Arc::new(Mutex::new(None)),
@@ -250,38 +194,6 @@ impl HttpBody for AuditBody {
 }
 
 /// Python excludes the explicit read-only tool list from MCP audit rows.
-pub(crate) fn mcp_audited(name: &str) -> bool {
-    !matches!(
-        name,
-        "list_sessions"
-            | "search_sessions"
-            | "get_session"
-            | "get_bank"
-            | "get_bank_stats"
-            | "get_document"
-            | "get_page_tree"
-            | "get_page"
-            | "get_memory"
-            | "get_mental_model"
-            | "get_operation"
-            | "list_banks"
-            | "list_directives"
-            | "list_documents"
-            | "list_memories"
-            | "list_mental_models"
-            | "search_mental_models"
-            | "list_operations"
-            | "list_tags"
-            | "search_pages"
-            | "list_knowledge_banks"
-            | "get_knowledge_bank"
-            | "search_knowledge_bank"
-            | "list_knowledge_documents"
-            | "get_knowledge_document"
-            | "list_knowledge_tags"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

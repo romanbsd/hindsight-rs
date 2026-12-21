@@ -18,7 +18,8 @@ pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
     pub(crate) file_storage: tokio::sync::OnceCell<Option<Arc<dyn object_store::ObjectStore>>>,
     pub(crate) file_parser_client: OnceCell<reqwest::Client>,
-    pub(crate) knowledge_client: OnceCell<reqwest::Client>,
+    pub(crate) knowledge_embedding_client: OnceCell<hs_models::http::ModelHttp>,
+    pub(crate) knowledge_reranker_client: OnceCell<hs_models::http::ModelHttp>,
     pub(crate) knowledge_slots: Semaphore,
     pub(crate) tenants: crate::ext::TenantRuntime,
     pub(crate) defense: Arc<dyn crate::ext::MemoryDefense>,
@@ -28,12 +29,12 @@ pub struct MemoryEngine {
     pub(crate) resolver: Arc<ConfigResolver>,
     pub(crate) models: LlmModels,
     pub(crate) embedder: Arc<dyn Embedder>,
-    pub(crate) embeddings_degraded: std::sync::atomic::AtomicBool,
     pub(crate) consolidation_decision: OnceCell<Option<hs_models::decide::DecisionModel>>,
     pub(crate) session_decision: OnceCell<Option<hs_models::decide::DecisionModel>>,
     pub(crate) structured_schemas: crate::reflect::StructuredSchemaCache,
     pub(crate) recall_models: crate::recall::RecallModels,
     pub(crate) cpu_slots: Arc<Semaphore>,
+    buffer_budget: Option<Arc<Semaphore>>,
     pub(crate) llm_slots: Semaphore,
     pub(crate) db_slots: Semaphore,
 }
@@ -129,10 +130,15 @@ impl MemoryEngine {
         )?;
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let cpu_slots = Arc::new(Semaphore::new(workers));
+        let buffer_budget = usize::try_from(config.process_buffer_budget_mb)
+            .ok()
+            .filter(|limit| *limit <= Semaphore::MAX_PERMITS && u32::try_from(*limit).is_ok())
+            .ok_or_else(|| Error::BadRequest("Invalid PROCESS_BUFFER_BUDGET_MB".into()))?;
         Ok(Self {
             file_storage: tokio::sync::OnceCell::new(),
             file_parser_client: OnceCell::new(),
-            knowledge_client: OnceCell::new(),
+            knowledge_embedding_client: OnceCell::new(),
+            knowledge_reranker_client: OnceCell::new(),
             knowledge_slots,
             store,
             tenants,
@@ -145,15 +151,50 @@ impl MemoryEngine {
             resolver: Arc::new(resolver),
             models,
             embedder,
-            embeddings_degraded: std::sync::atomic::AtomicBool::new(false),
             consolidation_decision: OnceCell::new(),
             session_decision: OnceCell::new(),
             structured_schemas: crate::reflect::structured_schema_cache(),
             recall_models: crate::recall::RecallModels::default(),
             cpu_slots,
+            buffer_budget: (buffer_budget > 0).then(|| Arc::new(Semaphore::new(buffer_budget))),
             llm_slots,
             db_slots,
         })
+    }
+
+    /// Reserve an estimated number of bytes from the shared process buffer budget (D-116).
+    /// # Errors
+    /// Returns overload if the request exceeds the budget or the admission deadline.
+    pub async fn reserve_buffers(
+        &self,
+        bytes: usize,
+        wait: Option<Duration>,
+        ctx: &RequestContext,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(slots) = &self.buffer_budget else {
+            return Ok(None);
+        };
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let units = u32::try_from(bytes.div_ceil(1024 * 1024))
+            .ok()
+            .filter(|units| {
+                u64::from(*units)
+                    <= u64::try_from(self.config.process_buffer_budget_mb).unwrap_or_default()
+            })
+            .ok_or_else(|| Error::Overloaded("Work exceeds the process buffer budget".into()))?;
+        let acquire = async {
+            match wait {
+                Some(wait) => tokio::time::timeout(wait, slots.clone().acquire_many_owned(units))
+                    .await
+                    .map_err(|_| Error::Overloaded("Process buffer budget is busy".into()))?,
+                None => slots.clone().acquire_many_owned(units).await,
+            }
+            .map(Some)
+            .map_err(|_| Error::Cancelled)
+        };
+        tokio::select! {()=ctx.cancel.cancelled()=>Err(Error::Cancelled),result=acquire=>result}
     }
 
     /// Initialize configured, already-provisioned tenant schemas before serving requests.

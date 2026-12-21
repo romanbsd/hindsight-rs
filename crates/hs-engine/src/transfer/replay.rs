@@ -543,13 +543,11 @@ impl MemoryEngine {
             }
         };
         match result {
-            Ok((receipt, retired_files, identity)) => {
+            Ok((receipt, _, identity)) => {
                 if let Some(deferred) = deferred {
                     deferred.publish(identity);
                 }
                 self.resolver.invalidate_bank(bank, ctx).await;
-                self.cleanup_unreferenced_files(bank, &retired_files, ctx)
-                    .await;
                 Ok(receipt)
             }
             Err(error) => {
@@ -884,6 +882,7 @@ impl MemoryEngine {
         skipped.sort_unstable_by_key(|(index, _)| *index);
         receipt.documents_skipped = skipped.len();
         receipt.skipped_document_ids = skipped.into_iter().map(|(_, id)| id).collect();
+        PgStore::queue_cloud_cleanup_in(tx, schema, bank, &retired_files).await?;
         Ok((receipt, retired_files))
     }
 

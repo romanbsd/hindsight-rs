@@ -824,6 +824,141 @@ async fn shared_embedding_failures_keep_the_backend_error_types() {
 }
 
 #[tokio::test]
+async fn embedding_recovery_probes_are_shared_during_an_outage() {
+    let backend = Arc::new(RecordingEmbedder {
+        failure: Some(|| Error::Overloaded("offline".into())),
+        ..Default::default()
+    });
+    let embedder = CoalescingEmbedder::new(
+        backend.clone(),
+        NonZeroUsize::new(4).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    embedder.ensure_documents_reachable().await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
+    assert!(embedder.embed_documents(&["1".into()]).await.is_err());
+    let (one, two, three) = tokio::join!(
+        embedder.ensure_documents_reachable(),
+        embedder.ensure_documents_reachable(),
+        embedder.ensure_documents_reachable()
+    );
+    for result in [one, two, three] {
+        assert!(matches!(result, Err(Error::ProviderDeferred { .. })));
+    }
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(embedder.embed_query("query").await.unwrap(), [42.0]);
+}
+
+/// A deterministic provider with cost proportional to its internal request batches.
+struct MixedBatchEmbedder;
+#[async_trait]
+impl Embedder for MixedBatchEmbedder {
+    fn dimension(&self) -> usize {
+        1
+    }
+    async fn embed_documents(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
+        let groups = u32::try_from(docs.len().div_ceil(64)).unwrap();
+        tokio::time::sleep(Duration::from_millis(3) * groups).await;
+        Ok(docs
+            .iter()
+            .map(|doc| vec![doc.parse::<f32>().unwrap()])
+            .collect())
+    }
+    async fn embed_query(&self, _: &str) -> Result<Vec<f32>> {
+        Ok(vec![42.0])
+    }
+    fn describe(&self) -> ProviderInfo {
+        ProviderInfo {
+            provider: "fixture",
+            model: "mixed-batch".into(),
+            dimension: 1,
+        }
+    }
+}
+
+async fn mixed_batch_trial(split_large: bool) -> (Duration, Duration) {
+    let embedder = CoalescingEmbedder::new(
+        Arc::new(MixedBatchEmbedder),
+        NonZeroUsize::new(if split_large { 64 } else { 2048 }).unwrap(),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let requests = (0..2048).map(|value| value.to_string()).collect::<Vec<_>>();
+    let large = async {
+        let vectors = embedder.embed_documents_owned(requests).await.unwrap();
+        assert_eq!(
+            vectors,
+            (0..2048_u16)
+                .map(|value| vec![f32::from(value)])
+                .collect::<Vec<_>>()
+        );
+    };
+    let small = async {
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        let mut samples = Vec::new();
+        for i in 0..16_u16 {
+            let next = std::time::Instant::now();
+            assert_eq!(
+                embedder.embed_documents(&[i.to_string()]).await.unwrap(),
+                [[f32::from(i)]]
+            );
+            samples.push(next.elapsed());
+        }
+        samples.sort_unstable();
+        samples[15]
+    };
+    let ((), small_tail) = tokio::join!(large, small);
+    (started.elapsed(), small_tail)
+}
+
+#[tokio::test]
+async fn large_document_calls_yield_in_ordered_bounded_chunks() {
+    let inner = Arc::new(RecordingEmbedder::default());
+    let embedder =
+        CoalescingEmbedder::new(inner.clone(), NonZeroUsize::new(2).unwrap(), Duration::ZERO)
+            .unwrap();
+    let texts = (0..19_u16)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>();
+    let expected = (0..19_u16)
+        .map(|value| vec![f32::from(value)])
+        .collect::<Vec<_>>();
+    assert_eq!(embedder.embed_documents(&texts).await.unwrap(), expected);
+    assert_eq!(inner.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        embedder.embed_documents_owned(texts).await.unwrap(),
+        expected
+    );
+    assert_eq!(inner.calls.load(Ordering::Relaxed), 6);
+}
+
+#[tokio::test]
+#[ignore = "release mixed embedding batch fairness benchmark"]
+async fn benchmark_mixed_embedding_fairness() {
+    let mut totals = [Vec::new(), Vec::new()];
+    let mut tails = [Vec::new(), Vec::new()];
+    for trial in 0..6 {
+        for split in [trial % 2 == 0, trial % 2 != 0] {
+            let (total, tail) = mixed_batch_trial(split).await;
+            if trial > 0 {
+                totals[usize::from(split)].push(total);
+                tails[usize::from(split)].push(tail);
+            }
+        }
+    }
+    for (i, (total, tail)) in totals.iter_mut().zip(&mut tails).enumerate() {
+        total.sort_unstable();
+        tail.sort_unstable();
+        eprintln!(
+            "mixed batch variant={i}: total median {:?}, short-call tail median {:?}",
+            total[2], tail[2]
+        );
+    }
+}
+
+#[tokio::test]
 #[ignore = "release query-role batching benchmark"]
 async fn benchmark_query_role_batching() {
     use futures_util::{StreamExt, TryStreamExt, stream};

@@ -1036,6 +1036,25 @@ async fn assert_size_checked_file(store: &PgStore, schema: &Schema<'_>, key: &st
         store.get_file_of_size(schema, key, 4).await,
         Err(Error::Conflict(_))
     ));
+    assert!(matches!(
+        store.get_file_up_to_size(schema, key, 4).await,
+        Err(Error::BadRequest(_))
+    ));
+    assert_eq!(
+        store
+            .get_file_up_to_size(schema, key, 6)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&b"hello"[..])
+    );
+    assert!(
+        store
+            .get_file_up_to_size(schema, missing, 6)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         store
             .get_file_of_size(schema, missing, 5)

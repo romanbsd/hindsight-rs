@@ -35,7 +35,7 @@ use wire::{HttpRecall, HttpReflect};
 
 pub(crate) fn register(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::RETAIN, local(retain));
-    routes.endpoint(&crate::contract::endpoints::CLEAR_MEMORIES, local(clear));
+    routes.endpoint(&crate::contract::endpoints::CLEAR_MEMORIES, clear);
     routes.endpoint(&crate::contract::endpoints::RECALL, recall);
     routes.endpoint(&crate::contract::endpoints::REFLECT, local(reflect));
     routes.endpoint(&crate::contract::endpoints::LIST_MEMORIES, list_memories);
@@ -185,13 +185,16 @@ pub(crate) async fn clear(
     ApiQuery(q): ApiQuery<TypeQuery>,
 ) -> Payload {
     let fact = fact_type(q.fact_type.as_deref())?;
-    let (deleted, files) = s
+    let config = s.resolver.resolve(&path.bank, &path.ctx).await?;
+    let (deleted, _) = s
         .store
-        .clear_bank_memories_with_files(&s.schema(&path.ctx)?, &path.bank, fact)
+        .clear_bank_memories_configured(
+            &s.schema(&path.ctx)?,
+            &path.bank,
+            fact,
+            config.enable_auto_consolidation,
+        )
         .await?;
-    s.engine
-        .cleanup_unreferenced_files(&path.bank, &files, &path.ctx)
-        .await;
     let scope = q
         .fact_type
         .as_ref()

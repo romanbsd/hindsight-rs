@@ -2,7 +2,7 @@
 # from the pinned reference submodule; see docs/11-http-api.md).
 #
 #   make            # both
-#   make agent      # target/$(PROFILE)/hindsight-{api,worker,admin}
+#   make agent      # target/$(PROFILE)/hindsight-{api,worker,admin,mcp-local}
 #   make ui         # hindsight/hindsight-control-plane/standalone (run: node standalone/server.js)
 #   make PROFILE=dev agent
 #   make test       # Rust tests (default + all features) and the UI's vitest suite
@@ -55,14 +55,15 @@ systest:
 	$(CARGO) build --locked --release --package hindsight --bins
 	python3 scripts/systest.py
 
-# Rust only. The unmodified reference UI has its own coverage.
+# Rust only. The unmodified reference UI has its own coverage. Serial execution
+# keeps process-wide runtime metric assertions independent of other tests.
 coverage:
-	$(CARGO) llvm-cov --locked --workspace --all-features --html
+	$(CARGO) llvm-cov --locked --workspace --all-features --html -- --test-threads=1
 	$(CARGO) llvm-cov report --summary-only
 
 coverage-live:
 	$(CARGO) llvm-cov clean --workspace --locked
-	$(CARGO) llvm-cov --locked --workspace --all-features --no-report
+	$(CARGO) llvm-cov --locked --workspace --all-features --no-report -- --test-threads=1
 	@skips=$$(python3 scripts/live_test_args.py) && \
 	  $(CARGO) llvm-cov --locked --workspace --all-features --no-report -- $(LIVE_TEST_ARGS) $$skips
 	$(MAKE) coverage-report

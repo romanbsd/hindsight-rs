@@ -285,7 +285,7 @@ impl PgStore {
         let sessions = s.qualify("sessions");
         let moments = s.qualify("session_moments");
         let found=sqlx::query(&format!("SELECT s.acked_thought,coalesce((s.settings->>'thoughts')::boolean,false) AND (s.pending_since IS NOT NULL OR coalesce(s.checking_since>now()-interval '300 seconds',false)) AS checking,n.notes,n.undelivered FROM {sessions} s CROSS JOIN LATERAL(SELECT coalesce(jsonb_agg(jsonb_build_object('seq',thought->'seq','number',thought->'number','text',thought->'text','source',thought->'source') ORDER BY thought_seq),'[]'::jsonb) AS notes,coalesce(bool_or(thought->>'delivered_at' IS NULL),false) AS undelivered FROM {moments} m WHERE m.bank_id=s.bank_id AND m.session_id=s.session_id AND m.thought_seq>greatest(s.acked_thought,$3)) n WHERE s.bank_id=$1 AND s.session_id=$2"))
-            .bind(bank).bind(id).bind(ack.unwrap_or(0)).fetch_optional(&self.pool).await.map_err(db)?;
+            .bind(bank).bind(id).bind(ack.unwrap_or(0)).fetch_optional(&mut *self.acquire().await?).await.map_err(db)?;
         let Some(row) = found else {
             return Ok(Some(json!({"thoughts":[],"checking":false})));
         };
@@ -496,7 +496,7 @@ impl PgStore {
         limit: i64,
     ) -> Result<Vec<SessionTurn>> {
         let rows=sqlx::query(&format!("SELECT {TURN_COLUMNS} FROM {} WHERE bank_id=$1 AND session_id=$2 AND role<>'dropped' AND seq >= $3 AND ($4::bigint IS NULL OR seq <= $4) ORDER BY seq LIMIT $5",s.qualify("session_turns")))
-          .bind(bank).bind(id).bind(from).bind(to).bind(limit).fetch_all(&self.pool).await.map_err(db)?;
+          .bind(bank).bind(id).bind(from).bind(to).bind(limit).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         rows.iter().map(SessionTurn::from_row).collect()
     }
     /// Drop saved content while preserving the most recent resend identities.
@@ -700,7 +700,7 @@ impl PgStore {
         ))
         .bind(bank)
         .bind(id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.acquire().await?)
         .await
         .map_err(db)
     }
@@ -714,7 +714,7 @@ impl PgStore {
             s.qualify("memory_units")
         ))
         .bind(bank)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.acquire().await?)
         .await
         .map_err(db)
     }
@@ -733,7 +733,7 @@ impl PgStore {
         }
         let table = s.qualify("memory_units");
         sqlx::query_scalar(&format!("WITH wanted AS (SELECT unnest($2::uuid[]) AS id UNION SELECT unnest(source_memory_ids) FROM {table} WHERE bank_id=$1 AND id=ANY($2)) SELECT jsonb_build_object('id',m.id,'text',m.text,'chunk_id',m.chunk_id,'document_id',m.document_id,'mentioned_at',m.mentioned_at,'source_memory_ids',m.source_memory_ids) FROM wanted JOIN {table} m ON m.bank_id=$1 AND m.id=wanted.id"))
-            .bind(bank).bind(ids).fetch_all(&self.pool).await.map_err(db)
+            .bind(bank).bind(ids).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// Read note wording, chronology and feedback without the reasoning trace.
     ///
@@ -745,7 +745,7 @@ impl PgStore {
         bank: &str,
         id: &str,
     ) -> Result<Vec<Value>> {
-        sqlx::query_scalar(&format!("SELECT jsonb_build_object('number',thought_number,'text',thought->'text','memory_ids',thought->'memory_ids','feedback',thought->'feedback','created_at',thought->'created_at') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq IS NOT NULL ORDER BY thought_seq",s.qualify("session_moments"))).bind(bank).bind(id).fetch_all(&self.pool).await.map_err(db)
+        sqlx::query_scalar(&format!("SELECT jsonb_build_object('number',thought_number,'text',thought->'text','memory_ids',thought->'memory_ids','feedback',thought->'feedback','created_at',thought->'created_at') FROM {} WHERE bank_id=$1 AND session_id=$2 AND thought_seq IS NOT NULL ORDER BY thought_seq",s.qualify("session_moments"))).bind(bank).bind(id).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// Load earlier set-aside thought wording by bank-wide number.
     ///
@@ -760,7 +760,7 @@ impl PgStore {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_scalar(&format!("SELECT jsonb_build_object('text',thought->'text') FROM {} WHERE bank_id=$1 AND thought_number=ANY($2) ORDER BY thought_number",s.qualify("session_moments"))).bind(bank).bind(numbers).fetch_all(&self.pool).await.map_err(db)
+        sqlx::query_scalar(&format!("SELECT jsonb_build_object('text',thought->'text') FROM {} WHERE bank_id=$1 AND thought_number=ANY($2) ORDER BY thought_number",s.qualify("session_moments"))).bind(bank).bind(numbers).fetch_all(&mut *self.acquire().await?).await.map_err(db)
     }
     /// List session summaries and count the bank-wide matching sessions and verdicts.
     ///
@@ -792,7 +792,7 @@ impl PgStore {
             "s.bank_id=$1 AND ($2::text IS NULL OR lower(s.session_id) LIKE $2 ESCAPE '\\' OR EXISTS (SELECT 1 FROM {moments} m WHERE m.bank_id=$1 AND m.session_id=s.session_id AND m.thought_number=$3)) AND ($4::timestamptz IS NULL OR s.updated_at >= $4) AND ($5::timestamptz IS NULL OR s.updated_at < $5)"
         );
         let agg=sqlx::query(&format!("SELECT count(*) AS n,coalesce(sum(thought_count),0) AS thoughts,coalesce(sum((verdicts->>'used')::bigint),0)::bigint AS used,coalesce(sum((verdicts->>'known')::bigint),0)::bigint AS known,coalesce(sum((verdicts->>'all_clear')::bigint),0)::bigint AS all_clear,coalesce(sum((verdicts->>'outdated')::bigint),0)::bigint AS outdated FROM {table} s WHERE {filter}"))
-            .bind(bank).bind(&like).bind(number).bind(start).bind(end).fetch_one(&self.pool).await.map_err(db)?;
+            .bind(bank).bind(&like).bind(number).bind(start).bind(end).fetch_one(&mut *self.acquire().await?).await.map_err(db)?;
         let mut totals = BTreeMap::new();
         for verdict in ["used", "known", "all_clear", "outdated"] {
             let n: i64 = agg.try_get(verdict).map_err(db)?;
@@ -800,7 +800,7 @@ impl PgStore {
                 totals.insert(verdict, n);
             }
         }
-        let rows=sqlx::query(&format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7")).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&self.pool).await.map_err(db)?;
+        let rows=sqlx::query(&format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7")).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         let now = Timestamp::now();
         let items = rows
             .into_iter()
@@ -852,7 +852,11 @@ impl PgStore {
         }
         query.push(" ORDER BY t.created_at DESC LIMIT 2000), ranked AS(SELECT t.session_id,t.seq,row_number() OVER(ORDER BY (SELECT coalesce(sum(w.idf),0) FROM terms w WHERE t.search_vector @@ to_tsquery('simple',quote_literal(w.w))) DESC,ts_rank_cd(t.search_vector,(SELECT q FROM tq)) DESC,t.created_at DESC,t.session_id,t.seq DESC) AS rnk FROM pool p JOIN ")
             .push(&turns).push(" t ON t.bank_id=").push_bind(bank).push(" AND t.session_id=p.session_id AND t.seq=p.seq), page AS(SELECT * FROM ranked ORDER BY rnk LIMIT ").push_bind(f.limit+1).push(") SELECT t.session_id,t.seq,t.role,t.created_at,t.text,p.rnk FROM page p JOIN ").push(&turns).push(" t ON t.bank_id=").push_bind(bank).push(" AND t.session_id=p.session_id AND t.seq=p.seq ORDER BY p.rnk");
-        let rows = query.build().fetch_all(&self.pool).await.map_err(db)?;
+        let rows = query
+            .build()
+            .fetch_all(&mut *self.acquire().await?)
+            .await
+            .map_err(db)?;
         let more = rows.len() > usize::try_from(f.limit).unwrap_or(0);
         let texts = rows
             .iter()
@@ -863,7 +867,7 @@ impl PgStore {
             })
             .collect::<Result<Vec<_>>>()?;
         let snippets:Vec<Option<String>>=sqlx::query_scalar("SELECT ts_headline('simple',x,(SELECT to_tsquery('simple',string_agg(quote_literal(w),' | ')) FROM unnest(tsvector_to_array(to_tsvector('simple',$1))) w),'MaxWords=32, MinWords=16, StartSel=\"\", StopSel=\"\"') FROM unnest($2::text[]) WITH ORDINALITY u(x,i) ORDER BY i")
-            .bind(&f.query).bind(texts).fetch_all(&self.pool).await.map_err(db)?;
+            .bind(&f.query).bind(texts).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
         let mut hits = Vec::new();
         for (r, snippet) in rows
             .into_iter()
@@ -982,7 +986,7 @@ impl PgStore {
         Ok(sqlx::query(&sql)
             .bind(cutoff)
             .bind(limit)
-            .execute(&self.pool)
+            .execute(&mut *self.acquire().await?)
             .await
             .map_err(db)?
             .rows_affected())

@@ -73,10 +73,22 @@ impl PgStore {
         bank: &str,
         facts: &[FactType],
     ) -> Result<()> {
+        self.enqueue_vector_maintenance_in(tx, s, bank, facts, false)
+            .await
+    }
+
+    pub(crate) async fn enqueue_vector_maintenance_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+        facts: &[FactType],
+        allow_shrink: bool,
+    ) -> Result<()> {
         if self.vector_index_min_rows == 0
             || facts.is_empty()
             || self
-                .index_candidates(tx, s, Some(bank), facts, true)
+                .index_candidates(tx, s, Some(bank), facts, true, allow_shrink)
                 .await?
                 .is_empty()
         {
@@ -94,7 +106,8 @@ impl PgStore {
         bank: Option<&str>,
         facts: &[FactType],
         for_enqueue: bool,
-    ) -> Result<Vec<(String, Uuid, PgFactType, bool)>> {
+        allow_shrink: bool,
+    ) -> Result<Vec<(String, Uuid, PgFactType, Option<bool>)>> {
         let table = s.qualify("memory_units");
         let banks = s.qualify("banks");
         let operations = s.qualify("async_operations");
@@ -116,12 +129,15 @@ impl PgStore {
                         AND status IN ('pending', 'processing')
                   ))
              )
-             SELECT target.bank_id, target.internal_id, request.fact_type, i.indisvalid IS FALSE
+             SELECT target.bank_id, target.internal_id, request.fact_type, i.indisvalid
              FROM target CROSS JOIN unnest($6::text[], $7::text[]) request(fact_type, prefix)
              LEFT JOIN pg_catalog.pg_index i ON i.indrelid = $1::regclass
                AND i.indexrelid = to_regclass(format('%I.%I', $8::text,
                    request.prefix || left(replace(target.internal_id::text, '-', ''), 16)))
-             WHERE CASE WHEN i.indisvalid IS TRUE THEN false ELSE
+             WHERE CASE WHEN i.indisvalid IS TRUE THEN CASE WHEN $11 THEN
+                 (SELECT count(*) FROM (SELECT 1 FROM {table}
+                     WHERE bank_id = target.bank_id AND fact_type = request.fact_type AND embedding IS NOT NULL
+                     LIMIT $12) eligible) < $12 ELSE false END ELSE
                  (SELECT count(*) FROM (SELECT 1 FROM {table}
                      WHERE bank_id = target.bank_id AND fact_type = request.fact_type AND embedding IS NOT NULL
                      LIMIT $9) eligible) >= $9
@@ -138,12 +154,14 @@ impl PgStore {
         .bind(s.as_str())
         .bind(self.vector_index_min_rows)
         .bind((for_enqueue && bank.is_some()).then_some(1_i64))
+        .bind(allow_shrink)
+        .bind(self.vector_index_min_rows / 2 + self.vector_index_min_rows % 2)
         .fetch_all(conn)
         .await
         .map_err(db)
     }
 
-    /// Reconcile only banks with an eligible missing or invalid index.
+    /// Reconcile banks with a missing, invalid, or substantially undersized index.
     /// Recheck eligibility under each bank's commit lock before scheduling.
     /// # Errors
     /// Propagates database errors.
@@ -153,7 +171,7 @@ impl PgStore {
         }
         let banks = {
             let mut conn = self.acquire().await?;
-            self.index_candidates(&mut conn, s, None, &FACT_TYPES, true)
+            self.index_candidates(&mut conn, s, None, &FACT_TYPES, true, true)
                 .await?
                 .into_iter()
                 .map(|(bank, _, _, _)| bank)
@@ -161,7 +179,7 @@ impl PgStore {
         };
         for bank in banks {
             self.with_bank_commit(s, &bank, async |tx| {
-                self.enqueue_vector_indexes_in(tx, s, &bank, &FACT_TYPES)
+                self.enqueue_vector_maintenance_in(tx, s, &bank, &FACT_TYPES, true)
                     .await
             })
             .await?;
@@ -169,7 +187,7 @@ impl PgStore {
         Ok(())
     }
 
-    /// Build missing eligible vector indexes without holding open a bank write transaction.
+    /// Build missing eligible vector indexes and reclaim indexes below half the cutoff (D-020).
     ///
     /// # Errors
     ///
@@ -187,13 +205,23 @@ impl PgStore {
             return Ok(0);
         }
         let candidates = self
-            .index_candidates(&mut conn, s, Some(bank), &FACT_TYPES, false)
+            .index_candidates(
+                &mut conn,
+                s,
+                Some(bank),
+                &FACT_TYPES,
+                false,
+                self.vector_index_min_rows > 0,
+            )
             .await?;
         let mut built = 0;
-        for (_, id, PgFactType(fact), invalid) in candidates {
+        for (_, id, PgFactType(fact), valid) in candidates {
             let index = bank_index_name(fact, id);
-            if invalid {
+            if valid.is_some() {
                 drop_index(&mut conn, s, &index).await?;
+            }
+            if valid == Some(true) {
+                continue;
             }
             create_index(&mut conn, s, bank, id, fact, true).await?;
             if bank_uuid(&mut conn, s, bank).await? != Some(id) {

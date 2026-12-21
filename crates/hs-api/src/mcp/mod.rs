@@ -329,7 +329,7 @@ impl ServerHandler for Server {
             config,
             ctx: scope.ctx,
         };
-        let audit = begin_tool_audit(&self.state, &scope, name, &arguments.body);
+        let audit = begin_tool_audit(&self.state, &scope, id, &arguments.body);
         let result = Box::pin(self.dispatch(id, scope, arguments.body, structured)).await;
         let status = if result.is_ok() { "ok" } else { "error" };
         finish_tool_audit(audit, &result, status);
@@ -345,10 +345,10 @@ impl ServerHandler for Server {
 fn begin_tool_audit(
     state: &AppState,
     scope: &CallScope,
-    name: &str,
+    id: ToolId,
     arguments: &hs_core::types::JsonObject,
 ) -> Option<hs_engine::audit::Event> {
-    if !crate::audit::mcp_audited(name) {
+    if !id.audited() {
         return None;
     }
     let schema = state.schema(&scope.ctx).ok()?;
@@ -357,7 +357,7 @@ fn begin_tool_audit(
         &schema,
         &scope.config,
         &scope.bank.bank,
-        name,
+        id.name(),
         "mcp",
         &scope.ctx,
     )?;

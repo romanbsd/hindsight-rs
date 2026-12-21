@@ -1,0 +1,60 @@
+name: Installable distributions
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  archives:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo build --locked --release -p hindsight --bins
+      - name: Package and verify executables
+        run: |
+          set -eu
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          bundle="hindsight-rs-${version}-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+          mkdir -p "dist/$bundle"
+          cp target/release/hindsight-{api,worker,admin,mcp-local} "dist/$bundle/"
+          cp LICENSE README.md "dist/$bundle/"
+          python3 scripts/fetch-text2date-model.py --output "dist/$bundle/text2date.safetensors"
+          chmod 644 "dist/$bundle/text2date.safetensors"
+          "dist/$bundle/hindsight-admin" --help >/dev/null
+          (cd dist && tar -czf "$bundle.tar.gz" "$bundle" && shasum -a 256 "$bundle.tar.gz" > "$bundle.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hindsight-rs-${{ matrix.os }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build remote-provider image
+        run: docker build -t hindsight-rs:${{ github.sha }} .
+      - run: docker run --rm hindsight-rs:${{ github.sha }} hindsight-admin --help
+      - name: Package image
+        run: |
+          docker save hindsight-rs:${{ github.sha }} | gzip > hindsight-rs-container.tar.gz
+          sha256sum hindsight-rs-container.tar.gz > hindsight-rs-container.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hindsight-rs-container
+          path: hindsight-rs-container.tar.gz*

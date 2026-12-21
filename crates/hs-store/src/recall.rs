@@ -189,7 +189,7 @@ impl PgStore {
         if query.fact_types.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.acquire().await?;
+        let mut conn = self.acquire_recall().await?;
         let terms = if let Some(text) = query.text {
             self.keyword_terms(&mut conn, s, text).await
         } else {
@@ -381,7 +381,7 @@ impl PgStore {
         }
         // D-079: keep returned pool ties deterministic across batched fact types.
         sql.push(") pools ORDER BY fact_type,score DESC,id");
-        let mut conn = self.acquire().await?;
+        let mut conn = self.acquire_recall().await?;
         let rows = match mode {
             TemporalMatch::EffectiveDate => sql.build().fetch_all(&mut *conn).await.map_err(db)?,
             TemporalMatch::Overlap => {
@@ -435,7 +435,7 @@ impl PgStore {
             .push(" AND m.fact_type=src.fact_type AND m.embedding IS NOT NULL AND (m.embedding OPERATOR(public.<=>) p.embedding) <= 1 - ")
             .push_bind(query.min_similarity);
         push_filters(&mut sql, query.filter)?;
-        let mut conn = self.acquire().await?;
+        let mut conn = self.acquire_recall().await?;
         let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
         rows.iter()
             .map(|row| {
@@ -552,7 +552,7 @@ impl PgStore {
         mut sql: QueryBuilder<'_, Postgres>,
         timeout: Duration,
     ) -> Result<Vec<RecallCandidate>> {
-        let mut conn = self.acquire().await?;
+        let mut conn = self.acquire_recall().await?;
         let mut tx = conn.begin().await.map_err(db)?;
         sqlx::query(
             "SELECT set_config('statement_timeout',
@@ -592,7 +592,7 @@ impl PgStore {
         &self,
         mut sql: QueryBuilder<'_, Postgres>,
     ) -> Result<Vec<RecallCandidate>> {
-        let mut conn = self.acquire().await?;
+        let mut conn = self.acquire_recall().await?;
         let rows = sql.build().fetch_all(&mut *conn).await.map_err(db)?;
         rows.iter()
             .map(|row| candidate(row, RecallSource::Graph))
@@ -835,25 +835,38 @@ fn combined_recall_sql<'a>(
             .push_bind(query.min_keyword)
             .push("::float8 AS min_keyword");
     }
+    let facts: Vec<_> = crate::vectors::FACT_TYPES
+        .into_iter()
+        .filter(|fact| query.fact_types.contains(fact))
+        .collect();
+    // Across multiple fact types, score lexical hits once and preserve each
+    // type's exact independent top-k. Keep the semantic arms index-specific.
+    let batch_keywords = !terms.is_empty() && facts.len() > 1;
+    if batch_keywords {
+        sql.push("), keyword_scored AS MATERIALIZED (SELECT m.id,m.fact_type,ts_rank_cd(m.search_vector,p.ts_query)::float8 AS score FROM ")
+            .push(&table)
+            .push(" m CROSS JOIN params p WHERE m.bank_id=p.bank_id AND m.fact_type=ANY(")
+            .push_bind(facts.iter().map(|fact| fact.as_str()).collect::<Vec<_>>())
+            .push("::text[]) AND m.search_vector @@ p.ts_query");
+        push_filters(&mut sql, query.filter)?;
+    }
     sql.push(") SELECT * FROM (");
-
     let active_arms = [true, false].into_iter().filter(|&semantic| {
         if semantic {
             query.embedding.is_some()
         } else {
-            !terms.is_empty()
+            !terms.is_empty() && !batch_keywords
         }
     });
-    let facts = crate::vectors::FACT_TYPES
+    let mut has_arm = false;
+    for (fact, semantic) in facts
         .into_iter()
-        .filter(|fact| query.fact_types.contains(fact));
-    for (index, (fact, semantic)) in facts
         .flat_map(|fact| active_arms.clone().map(move |semantic| (fact, semantic)))
-        .enumerate()
     {
-        if index > 0 {
+        if has_arm {
             sql.push(" UNION ALL ");
         }
+        has_arm = true;
         let (projection, predicate, order) = if semantic {
             (
                 "'semantic'::text AS source,1-(m.embedding OPERATOR(public.<=>) p.embedding) AS score",
@@ -879,6 +892,13 @@ fn combined_recall_sql<'a>(
             .push(" LIMIT ")
             .push_bind(limits[usize::from(!semantic)])
             .push(")");
+    }
+    if batch_keywords {
+        if has_arm {
+            sql.push(" UNION ALL ");
+        }
+        sql.push("SELECT id,fact_type,'keyword'::text AS source,score FROM (SELECT k.*,row_number() OVER(PARTITION BY fact_type ORDER BY score DESC,id) AS position FROM keyword_scored k CROSS JOIN params p WHERE score>=p.min_keyword) ranked_keyword WHERE position<=")
+            .push_bind(limits[1]);
     }
     sql.push(") combined ORDER BY fact_type,source,score DESC,id");
     Ok(sql)
