@@ -158,7 +158,9 @@ pub struct DirectivePatch {
 
 fn validate_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > 192 || id.chars().any(|c| c.is_control() || c == '/') {
-        return Err(Error::BadRequest("Invalid mental model ID".into()));
+        return Err(Error::Validation(json!([{
+            "loc": ["body", "id"], "msg": "Invalid mental model ID", "type": "value_error"
+        }])));
     }
     Ok(())
 }
@@ -471,16 +473,14 @@ impl MemoryEngine {
                 self.build_mental_model(bank, request, scope, &config, false),
             ))
             .await?;
-        let (created, identity) = self
+        let (created, identity, new_bank) = self
             .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                let identity = self
+                let (row, new_bank) = self
                     .store
-                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?
-                    .0
-                    .internal_id;
+                    .ensure_bank_for_context_in(tx, &schema, bank, &BankDefaults::default(), &ctx)
+                    .await?;
                 let model = PgStore::insert_mental_model_in(tx, &schema, &model).await?;
                 let operation_id = PgStore::enqueue_authorized_mental_model_refresh_in(
                     tx, &schema, bank, &model.id, None, &ctx,
@@ -491,13 +491,16 @@ impl MemoryEngine {
                         model,
                         operation_id,
                     },
-                    identity,
+                    row.internal_id,
+                    new_bank,
                 ))
             })
             .await?;
         if let Some(deferred) = deferred {
             deferred.publish(identity);
         }
+        self.apply_default_bank_resources(bank, new_bank.then_some(identity), &ctx)
+            .await;
         Ok(created)
     }
 
@@ -811,7 +814,7 @@ impl MemoryEngine {
     }
 }
 
-fn page_snippet(content: &str) -> String {
+pub(crate) fn page_snippet(content: &str) -> String {
     let end = content
         .char_indices()
         .nth(280)
@@ -1071,19 +1074,27 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         let node = new_node(bank, request.name, request.parent_id, request.managed, None);
-        self.store
+        let (node, bank_receipt) = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                self.store
+                let (row, created) = self
+                    .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
                 if let Some(parent) = node.parent_id.as_deref() {
                     let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[parent]).await?;
                     PageTreeIndex::new(&tree, scope).validate_parent(Some(parent))?;
                 }
-                PgStore::upsert_page_in(tx, &schema, &node).await
+                Ok((
+                    PgStore::upsert_page_in(tx, &schema, &node).await?,
+                    created.then_some(row.internal_id),
+                ))
             })
-            .await
+            .await?;
+        self.apply_default_bank_resources(bank, bank_receipt, &ctx)
+            .await;
+        Ok(node)
     }
 
     /// Atomically create a page, its backing model, and its initial refresh job.
@@ -1121,16 +1132,14 @@ impl MemoryEngine {
             request.managed,
             Some(model.id.clone()),
         );
-        let (created, identity) = self
+        let (created, identity, new_bank) = self
             .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                let identity = self
+                let (row, new_bank) = self
                     .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?
-                    .0
-                    .internal_id;
+                    .await?;
                 if let Some(parent) = node.parent_id.as_deref() {
                     let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[parent]).await?;
                     PageTreeIndex::new(&tree, scope).validate_parent(Some(parent))?;
@@ -1147,13 +1156,16 @@ impl MemoryEngine {
                         model,
                         operation_id,
                     },
-                    identity,
+                    row.internal_id,
+                    new_bank,
                 ))
             })
             .await?;
         if let Some(deferred) = deferred {
             deferred.publish(identity);
         }
+        self.apply_default_bank_resources(bank, new_bank.then_some(identity), &ctx)
+            .await;
         Ok(created)
     }
 
@@ -1513,15 +1525,29 @@ impl MemoryEngine {
             created_at: now,
             updated_at: now,
         };
-        self.store
+        let (directive, bank_receipt) = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 ctx.check_cancelled()?;
-                self.store
-                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                let (row, created) = self
+                    .store
+                    .ensure_bank_for_context_in(tx, &schema, bank, &BankDefaults::default(), &ctx)
                     .await?;
-                PgStore::upsert_directive_in(tx, &schema, &directive).await
+                if ctx.template_bank_identity.is_some()
+                    && let Some(existing) =
+                        PgStore::directive_by_name_in(tx, &schema, bank, &directive.name).await?
+                {
+                    return Ok((existing, None));
+                }
+                Ok((
+                    PgStore::upsert_directive_in(tx, &schema, &directive).await?,
+                    created.then_some(row.internal_id),
+                ))
             })
-            .await
+            .await?;
+        self.apply_default_bank_resources(bank, bank_receipt, &ctx)
+            .await;
+        Ok(directive)
     }
 
     /// List visible directives, including bank-wide untagged directives.

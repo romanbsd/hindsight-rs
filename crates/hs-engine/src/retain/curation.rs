@@ -226,7 +226,11 @@ impl MemoryEngine {
                     if retracts
                         && let Err(error) = self
                             .store
-                            .queue_retracted_mental_models(&schema, bank)
+                            .queue_retracted_mental_models_configured(
+                                &schema,
+                                bank,
+                                Some(config.enable_observations),
+                            )
                             .await
                     {
                         tracing::warn!(%error,"Could not queue mental models after curation");

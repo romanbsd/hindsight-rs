@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from common import write_outputs
+
 ROOT = Path(__file__).resolve().parents[2]
 RETAIN = "retain/fact_extraction.py"
 REFLECT = "reflect/prompts.py"
@@ -319,19 +321,7 @@ def main():
     parser.add_argument("--reference", type=Path, default=ROOT / "hindsight")
     parser.add_argument("--check", action="store_true", help="compare without writing")
     options = parser.parse_args()
-    changed = []
-    for path, text in render(options.reference).items():
-        destination = ROOT / path
-        content = text.encode("utf-8")
-        if destination.is_file() and destination.read_bytes() == content:
-            continue
-        if options.check:
-            changed.append(str(path))
-        else:
-            destination.write_bytes(content)
-    if changed:
-        parser.exit(1, "Prompt assets differ from the reference:\n" + "\n".join(changed) + "\n")
-
+    write_outputs({ROOT / path:text for path,text in render(options.reference).items()},options.check)
 
 if __name__ == "__main__":
     main()

@@ -1104,35 +1104,42 @@ impl Evidence {
     pub fn based_on(&mut self, done: Option<&Call>, directives: Vec<DirectiveEvidence>) -> BasedOn {
         let mut available_memories = std::mem::take(&mut self.memories);
         let mut available_pages = std::mem::take(&mut self.pages);
-        let mut memories = Vec::new();
-        let mut mental_models = Vec::new();
         if let Some(done) = done {
-            for (key, observation) in [("memory_ids", false), ("observation_ids", true)] {
-                for id in ids(&done.arguments, key) {
-                    let Some(id) = canonical_uuid(self.resolve(id)) else {
-                        continue;
+            // The reference uses an empty or entirely invalid ID selection as
+            // all retrieved evidence in that category, not as no grounding.
+            let selected = |key, observation| {
+                ids(&done.arguments, key)
+                    .filter_map(|id| canonical_uuid(self.resolve(id)))
+                    .filter(|id| {
+                        available_memories.get(id).is_some_and(|fact| {
+                            (fact.fact_type == FactType::Observation) == observation
+                        })
+                    })
+                    .collect::<HashSet<_>>()
+            };
+            let memories = selected("memory_ids", false);
+            let observations = selected("observation_ids", true);
+            if !memories.is_empty() || !observations.is_empty() {
+                available_memories.retain(|id, fact| {
+                    let selection = if fact.fact_type == FactType::Observation {
+                        &observations
+                    } else {
+                        &memories
                     };
-                    if available_memories.get(&id).is_some_and(|memory| {
-                        (memory.fact_type == FactType::Observation) == observation
-                    }) && let Some(memory) = available_memories.swap_remove(&id)
-                    {
-                        memories.push(memory);
-                    }
-                }
+                    selection.is_empty() || selection.contains(id)
+                });
             }
-            for id in ids(&done.arguments, "mental_model_ids") {
-                let id = self.ids.get(id).map_or(id, String::as_str);
-                if let Some(page) = available_pages.swap_remove(id) {
-                    mental_models.push(page);
-                }
+            let pages: HashSet<_> = ids(&done.arguments, "mental_model_ids")
+                .map(|id| self.resolve(id))
+                .filter(|id| available_pages.contains_key(*id))
+                .collect();
+            if !pages.is_empty() {
+                available_pages.retain(|id, _| pages.contains(id.as_str()));
             }
-        } else {
-            memories.extend(available_memories.into_values());
-            mental_models.extend(available_pages.into_values());
         }
         BasedOn {
-            memories,
-            mental_models,
+            memories: available_memories.into_values().collect(),
+            mental_models: available_pages.into_values().collect(),
             directives,
         }
     }
@@ -1294,6 +1301,85 @@ mod tests {
     use super::*;
     use crate::recall::{Attachment, RecallScores};
     use hs_store::recall::RecallHydratedFact;
+
+    #[test]
+    fn done_citations_filter_each_category_only_when_a_valid_id_was_selected() {
+        let fact_ids = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+        let fixture = || {
+            let mut evidence = Evidence::default();
+            for (id, fact_type) in fact_ids.into_iter().zip([
+                FactType::World,
+                FactType::Experience,
+                FactType::Observation,
+            ]) {
+                evidence.memories.insert(
+                    id,
+                    ReflectFact {
+                        id,
+                        fact_type,
+                        text: id.to_string(),
+                        context: None,
+                        occurred_start: None,
+                        occurred_end: None,
+                        mentioned_at: None,
+                        document_id: None,
+                        chunk_id: None,
+                        tags: vec![],
+                        metadata: JsonObject::new(),
+                        attachments: vec![],
+                    },
+                );
+            }
+            for id in ["first", "second"] {
+                evidence.pages.insert(
+                    id.into(),
+                    MentalModelEvidence {
+                        id: id.into(),
+                        text: id.into(),
+                        context: None,
+                    },
+                );
+            }
+            evidence.ids.insert("f1".into(), fact_ids[0].to_string());
+            evidence.ids.insert("o1".into(), fact_ids[2].to_string());
+            evidence
+        };
+        let done = |arguments: Value| Call {
+            name: super::super::protocol::ToolName::Done,
+            arguments: arguments.as_object().unwrap().clone(),
+        };
+        for args in [
+            json!({}),
+            json!({"memory_ids":["o1","unknown"],"observation_ids":["f1"],"mental_model_ids":["unknown"]}),
+        ] {
+            let result = fixture().based_on(Some(&done(args)), Vec::new());
+            assert_eq!(
+                result
+                    .memories
+                    .iter()
+                    .map(|fact| fact.id)
+                    .collect::<Vec<_>>(),
+                fact_ids
+            );
+            assert_eq!(result.mental_models.len(), 2);
+        }
+        let result = fixture().based_on(
+            Some(&done(
+                json!({"memory_ids":["f1","f1","unknown"],"mental_model_ids":["second"]}),
+            )),
+            Vec::new(),
+        );
+        assert_eq!(
+            result
+                .memories
+                .iter()
+                .map(|fact| fact.id)
+                .collect::<Vec<_>>(),
+            [fact_ids[0], fact_ids[2]]
+        );
+        assert_eq!(result.mental_models[0].id, "second");
+        assert_eq!(result.mental_models.len(), 1);
+    }
 
     fn benchmark_output(count: usize, repeats: usize, version: usize) -> ToolOutput {
         let mut chunks = JsonObject::new();

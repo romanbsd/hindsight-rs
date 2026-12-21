@@ -77,6 +77,8 @@ pub struct RequestContext {
     pub request_id: Option<Arc<str>>,
     /// Canonical bank and incarnation observed by the trusted transport.
     pub trace_bank_identity: Option<(String, uuid::Uuid)>,
+    /// Creation receipt for applying server-owned template resources to this bank incarnation.
+    pub template_bank_identity: Option<(String, uuid::Uuid)>,
     pub worker_claim: Option<WorkerClaim>,
     /// Trusted AND-ed scope from the compiled validator, never from a request body.
     pub tag_scope: Arc<[crate::types::TagGroup]>,

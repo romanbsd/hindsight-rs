@@ -454,7 +454,7 @@ async fn create_webhook(
     let now = Timestamp::now();
     let hook = Webhook {
         id: Uuid::new_v4(),
-        bank_id: Some(path.bank),
+        bank_id: Some(path.bank.clone()),
         url: request.url,
         secret: request.secret,
         event_types: request.event_types,
@@ -463,10 +463,14 @@ async fn create_webhook(
         updated_at: now,
         http_config: config_object(&request.http_config)?,
     };
-    let hook = state
+    let (hook, created) = state
         .store
         .create_bank_webhook(&state.schema(&path.ctx)?, &hook)
         .await?;
+    state
+        .engine
+        .apply_default_bank_resources(&path.bank, created, &path.ctx)
+        .await;
     Ok((StatusCode::CREATED, Json(webhook_response(hook)?)))
 }
 async fn list_webhooks(

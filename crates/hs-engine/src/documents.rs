@@ -72,7 +72,13 @@ impl MemoryEngine {
         let config = self.resolver.resolve(bank, &ctx).await?;
         let (deleted, keys) = self
             .store
-            .delete_document_counted_with_files(&schema, bank, id, &ctx)
+            .delete_document_counted_with_files_configured(
+                &schema,
+                bank,
+                id,
+                &ctx,
+                Some(config.enable_observations),
+            )
             .await?;
         if deleted.is_some() {
             self.cleanup_unreferenced_files(bank, &keys, &ctx).await;
@@ -199,15 +205,22 @@ impl MemoryEngine {
                 break progress;
             }
         };
+        let config = if progress.counts.memory_units > 0 {
+            match self.resolver.resolve(bank, &ctx).await {
+                Ok(config) => Some(config),
+                Err(error) if progress.finalized => {
+                    tracing::warn!(%error,"Could not resolve configuration after document deletion");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         if !progress.finalized {
-            let auto_consolidate = if progress.counts.memory_units > 0 {
-                self.resolver
-                    .resolve(bank, &ctx)
-                    .await?
-                    .enable_auto_consolidation
-            } else {
-                false
-            };
+            let auto_consolidate = config
+                .as_ref()
+                .is_some_and(|config| config.enable_auto_consolidation);
             progress = self
                 .store
                 .finish_document_delete(&schema, bank, op.operation_id, auto_consolidate, &ctx)
@@ -216,7 +229,11 @@ impl MemoryEngine {
         if progress.counts.memory_units > 0
             && let Err(error) = self
                 .store
-                .queue_retracted_mental_models(&schema, bank)
+                .queue_retracted_mental_models_configured(
+                    &schema,
+                    bank,
+                    config.as_ref().map(|config| config.enable_observations),
+                )
                 .await
         {
             tracing::warn!(%error,"Could not queue mental models after document deletion");

@@ -33,9 +33,10 @@ pub struct PgStore {
     pub(crate) bm25_max_query_terms: usize,
     pub(crate) bm25_selective_terms: bool,
     pub(crate) ann_scan_tuples: Option<i32>,
-    pub(crate) observation_history: bool,
-    pub(crate) observation_history_limit: i64,
+    pub(crate) enable_observations: bool,
+    pub(crate) observation_history_limit: Option<i64>,
     pub(crate) global_webhook_events: Option<Vec<String>>,
+    default_bank_template: Option<Arc<hs_core::config::bank_template::BankTemplateManifest>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,14 +199,33 @@ impl PgStore {
             },
             bm25_selective_terms: config.bm25_selective_terms,
             ann_scan_tuples,
-            observation_history: config.enable_observation_history,
-            observation_history_limit: config.observation_history_max_entries.max(0),
+            enable_observations: config.enable_observations,
+            observation_history_limit: config
+                .enable_observation_history
+                .then_some(config.observation_history_max_entries.max(0)),
             global_webhook_events: config
                 .webhook_url
                 .as_ref()
                 .filter(|url| !url.is_empty())
                 .map(|_| config.webhook_event_types.clone()),
+            default_bank_template: match hs_core::config::bank_template::load_default_bank_template(
+                config,
+            ) {
+                Ok(manifest) => manifest.map(Arc::new),
+                Err(error) => {
+                    tracing::warn!(%error,"Ignoring invalid DEFAULT_BANK_TEMPLATE");
+                    None
+                }
+            },
         })
+    }
+
+    /// Validated server-owned settings and definitions for new memory banks.
+    #[must_use]
+    pub fn default_bank_template(
+        &self,
+    ) -> Option<&hs_core::config::bank_template::BankTemplateManifest> {
+        self.default_bank_template.as_deref()
     }
 
     /// The shared pool, for direct integration with the PostgreSQL worker.

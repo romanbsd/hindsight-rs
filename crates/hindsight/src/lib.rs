@@ -207,6 +207,18 @@ pub async fn supervise_service(
         shutdown.cancel();
         state.stop_mcp();
     };
+    // The HTTP request drain and the worker hand-back share the signal time.
+    // After the reference server's five-second HTTP grace, abandon slow requests
+    // without spending the worker's independent drain budget.
+    let drain_http = async |mut service: std::pin::Pin<&mut _>| {
+        tokio::select! {
+            result=&mut service=>result,
+            ()=tokio::time::sleep(Duration::from_secs(5))=>{
+                state.cancel_http();
+                service.await
+            }
+        }
+    };
     let result = tokio::select! {
         result = &mut service => {
             stop();
@@ -215,16 +227,16 @@ pub async fn supervise_service(
         }
         result = &mut worker_run => {
             stop();
-            let service_result = service.await;
+            let service_result = drain_http(service.as_mut()).await;
             result.and(service_result)
         }
         () = shutdown.cancelled() => {
             stop();
             if worker.is_some() {
-                let (result, worker_result) = tokio::join!(service, worker_run);
+                let (result, worker_result) = tokio::join!(drain_http(service.as_mut()), worker_run);
                 result.and(worker_result)
             } else {
-                service.await
+                drain_http(service.as_mut()).await
             }
         }
     };

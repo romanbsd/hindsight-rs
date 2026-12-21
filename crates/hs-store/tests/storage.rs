@@ -1829,6 +1829,92 @@ fn mental_model(bank: &str) -> MentalModel {
 
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enabled() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    for (bank_id, observations, pending) in [
+        ("defer", true, true),
+        ("disabled", false, true),
+        ("quiet", true, false),
+    ] {
+        bank(&store, &schema, bank_id).await;
+        store
+            .set_config_overrides(
+                &schema,
+                bank_id,
+                &JsonObject::from_iter([("enable_observations".into(), json!(observations))]),
+            )
+            .await
+            .unwrap();
+        let mut model = mental_model(bank_id);
+        model.tags = Some(vec!["person:ananya".into()]);
+        model.trigger = json!({"refresh_after_consolidation":true,"fact_types":["world"]});
+        model.reflect_response = Some(
+            json!({"based_on":{"world":[{"id":Uuid::new_v4(),"type":"world","text":"Retired phone number"}]}}),
+        );
+        store.upsert_mental_model(&schema, &model).await.unwrap();
+        if pending {
+            store
+                .with_bank_commit(&schema, bank_id, async |tx| {
+                    store
+                        .insert_facts_batch(
+                            tx,
+                            &schema,
+                            bank_id,
+                            &[fact("Unrelated tea preference", FactType::World)],
+                        )
+                        .await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let queued = store
+            .queue_retracted_mental_models(&schema, bank_id)
+            .await
+            .unwrap();
+        assert_eq!(queued, usize::from(!(observations && pending)), "{bank_id}");
+        if observations && pending {
+            // Consolidation's unrelated tag scope still notices the retracted page.
+            let count = store
+                .with_bank_commit(&schema, bank_id, async |tx| {
+                    sqlx::query(&format!(
+                        "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1",
+                        schema.qualify("memory_units")
+                    ))
+                    .bind(bank_id)
+                    .execute(&mut **tx)
+                    .await
+                    .unwrap();
+                    store
+                        .queue_consolidation_completion_in(
+                            tx,
+                            &schema,
+                            bank_id,
+                            &[],
+                            &json!({}),
+                            Uuid::new_v4(),
+                        )
+                        .await
+                })
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(
+            store
+                .queue_retracted_mental_models_configured(&schema, bank_id, Some(observations))
+                .await
+                .unwrap(),
+            0,
+            "in-flight refresh deduplication"
+        );
+    }
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
 async fn cross_schema_maintenance() {
     let (store, name) = fixture().await;
     let schema = Schema::new(&name).unwrap();
@@ -3573,6 +3659,11 @@ async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result()
                             metadata: JsonObject::new(),
                             label: false,
                         },
+                        NewEntity {
+                            canonical_name: "Survivor".into(),
+                            metadata: JsonObject::new(),
+                            label: false,
+                        },
                     ],
                 )
                 .await?;
@@ -3581,7 +3672,19 @@ async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result()
                 .await?;
             let mut unit = fact("Entity-only graph victim", FactType::World);
             unit.entity_ids = entities.clone();
-            let ids = store.insert_facts_batch(tx, &s, bank_id, &[unit]).await?;
+            let mut survivor = fact("Unchanged entity mention", FactType::World);
+            survivor.entity_ids = vec![entities[2]];
+            let ids = store
+                .insert_facts_batch(tx, &s, bank_id, &[unit, survivor])
+                .await?;
+            store
+                .bump_entity_stats(
+                    tx,
+                    &s,
+                    bank_id,
+                    &[entities[0], entities[1], entities[2], entities[2]],
+                )
+                .await?;
             Ok((ids[0], entities))
         })
         .await
@@ -3592,11 +3695,11 @@ async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result()
         .await
         .unwrap();
     assert_eq!(repaired.relink_units_processed, 0);
-    assert_eq!(repaired.entities_examined, 2);
+    assert_eq!(repaired.entities_examined, 3);
     assert_eq!(repaired.orphan_entities_pruned, 2);
     assert_eq!(repaired.stale_cooccurrences_pruned, 1);
     assert!(repaired.queues_drained);
-    for entity in &entities {
+    for entity in &entities[..2] {
         assert!(
             store
                 .get_entity(&s, bank_id, *entity)
@@ -3605,6 +3708,12 @@ async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result()
                 .is_none()
         );
     }
+    let survivor = store
+        .get_entity(&s, bank_id, entities[2])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(survivor.mention_count, 1);
     let empty = store
         .graph_maintenance_batch(&s, bank_id, None, 0.5)
         .await

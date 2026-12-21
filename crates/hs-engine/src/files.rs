@@ -599,7 +599,8 @@ impl MemoryEngine {
             self.store
                 .with_bank_commit(&s, bank, async |tx| {
                     ctx.check_cancelled()?;
-                    self.store
+                    let (bank_row, created) = self
+                        .store
                         .ensure_bank_in(tx, &s, bank, &BankDefaults::default())
                         .await?;
                     for job in &jobs {
@@ -619,7 +620,8 @@ impl MemoryEngine {
                             .collect::<Vec<_>>();
                         PgStore::put_files_in(tx, &s, &files).await?;
                     }
-                    PgStore::insert_operations_in(tx, &s, bank, &work).await
+                    let ids = PgStore::insert_operations_in(tx, &s, bank, &work).await?;
+                    Ok((ids, created.then_some(bank_row.internal_id)))
                 })
                 .await;
         if result.is_err()
@@ -628,7 +630,9 @@ impl MemoryEngine {
         {
             tracing::warn!(%error, "Could not clean unqueued uploads");
         }
-        result
+        let (ids, created) = result?;
+        self.apply_default_bank_resources(bank, created, &ctx).await;
+        Ok(ids)
     }
 
     async fn file_conversion_content(

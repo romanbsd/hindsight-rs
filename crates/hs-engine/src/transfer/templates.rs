@@ -3,59 +3,18 @@ use crate::{
     MemoryEngine,
     mental_models::{CreateDirective, CreateMentalModel, DirectivePatch, MentalModelPatch},
 };
+pub use hs_core::config::bank_template::BankTemplateManifest;
 use hs_core::{
     Error, RequestContext, Result,
-    config::{normalize_config_key, validate_mental_model_trigger},
-    types::JsonObject,
+    config::bank_template::{
+        TemplateDirective, TemplateModel, normalized_trigger, template_config, validate_manifest,
+    },
 };
 use hs_store::{BankDefaults, tags::TagFilter};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::OnceLock,
-};
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BankTemplateManifest {
-    pub version: String,
-    #[serde(default)]
-    pub bank: Option<JsonObject>,
-    #[serde(default)]
-    pub mental_models: Option<Vec<TemplateModel>>,
-    #[serde(default)]
-    pub directives: Option<Vec<TemplateDirective>>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TemplateModel {
-    pub id: String,
-    pub name: String,
-    pub source_query: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default = "default_tokens")]
-    pub max_tokens: i32,
-    #[serde(default)]
-    pub trigger: JsonObject,
-}
-const fn default_tokens() -> i32 {
-    2048
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TemplateDirective {
-    pub name: String,
-    pub content: String,
-    #[serde(default)]
-    pub priority: i32,
-    #[serde(default = "yes")]
-    pub is_active: bool,
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-const fn yes() -> bool {
-    true
-}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TemplateImportResult {
@@ -68,100 +27,100 @@ pub struct TemplateImportResult {
     pub operation_ids: Vec<Uuid>,
     pub dry_run: bool,
 }
-fn schema_properties(name: &str) -> &'static JsonObject {
-    static SCHEMAS: OnceLock<Value> = OnceLock::new();
-    let schemas = SCHEMAS.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../../docs/reference/openapi.json"))
-            .expect("checked-in template OpenAPI is valid JSON")
-    });
-    schemas["components"]["schemas"][name]["properties"]
-        .as_object()
-        .expect("checked-in template property schema")
-}
-fn template_config(values: JsonObject) -> JsonObject {
-    values
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let key = normalize_config_key(&key);
-            (!value.is_null() && schema_properties("BankTemplateConfig").contains_key(&key))
-                .then_some((key, value))
-        })
-        .collect()
-}
-fn normalized_trigger(raw: &JsonObject) -> JsonObject {
-    schema_properties("MentalModelTrigger-Output")
-        .iter()
-        .filter_map(|(key, spec)| {
-            let value = raw.get(key).or_else(|| spec.get("default"))?;
-            Some((key.clone(), value.clone()))
-        })
-        .collect()
-}
 fn parsed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value)
         .map_err(|error| Error::BadRequest(format!("Template validation failed: {error}")))
-}
-fn valid_template_text(value: &str) -> bool {
-    !value.trim().is_empty() && !value.contains('\0')
-}
-fn validate_manifest(manifest: &mut BankTemplateManifest) -> Result<()> {
-    if manifest.version.parse::<u32>() != Ok(1) {
-        return Err(Error::BadRequest(
-            "Unsupported bank template version".into(),
-        ));
-    }
-    let mut ids = BTreeSet::new();
-    for model in manifest.mental_models.iter_mut().flatten() {
-        if !valid_template_text(&model.name)
-            || model.name.chars().count() > 256
-            || !valid_template_text(&model.source_query)
-            || model.id.is_empty()
-            || model.id.len() > 192
-            || model.id.chars().any(|c| c == '/' || c.is_control())
-            || !(256..=8192).contains(&model.max_tokens)
-            || !ids.insert(model.id.clone())
-        {
-            return Err(Error::BadRequest(
-                "Invalid or duplicate template mental model".into(),
-            ));
-        }
-        model.trigger = normalized_trigger(&model.trigger);
-        validate_mental_model_trigger(&model.trigger)?;
-    }
-    let mut names = BTreeSet::new();
-    for directive in manifest.directives.iter().flatten() {
-        if !valid_template_text(&directive.name)
-            || directive.name.chars().count() > 256
-            || !valid_template_text(&directive.content)
-            || !names.insert(&directive.name)
-        {
-            return Err(Error::BadRequest(
-                "Invalid or duplicate template directive".into(),
-            ));
-        }
-    }
-    if let Some(config) = manifest.bank.as_mut() {
-        *config = template_config(std::mem::take(config));
-        if config
-            .get("retain_custom_instructions")
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.is_empty())
-            && config.get("retain_extraction_mode").and_then(Value::as_str) != Some("custom")
-        {
-            return Err(Error::BadRequest(
-                "retain_custom_instructions requires retain_extraction_mode='custom'".into(),
-            ));
-        }
-        if let Some(value) = config.remove("knowledge_page_default_trigger") {
-            config.entry("page_default_trigger").or_insert(value);
-        }
-    }
-    Ok(())
 }
 fn tags_equal(left: &[String], right: &[String]) -> bool {
     left.is_empty() || left.iter().collect::<BTreeSet<_>>() == right.iter().collect::<BTreeSet<_>>()
 }
 impl MemoryEngine {
+    /// Apply trusted resource definitions after an exact newly-created bank receipt.
+    /// The configuration is installed by the store in the provisioning transaction.
+    /// Errors are logged because a server template must not invalidate a committed user write.
+    pub async fn apply_default_bank_resources(
+        &self,
+        bank: &str,
+        created: Option<Uuid>,
+        ctx: &RequestContext,
+    ) {
+        let Some(identity) = created else {
+            return;
+        };
+        let Some(template) = self.store.default_bank_template() else {
+            return;
+        };
+        if template.mental_models.as_ref().is_none_or(Vec::is_empty)
+            && template.directives.as_ref().is_none_or(Vec::is_empty)
+        {
+            return;
+        }
+        let trusted = ctx.derive(|derived| {
+            derived.internal = true;
+            derived.tag_scope = std::sync::Arc::default();
+            derived.write_tag_scope = None;
+            derived.resolved_access = None;
+            derived.operation_id = None;
+            derived.worker_claim = None;
+            derived.template_bank_identity = Some((bank.to_owned(), identity));
+        });
+        // Resource creation also traverses the provisioning hook; the existing-bank
+        // receipt makes that nested hook a no-op. Boxing breaks the async call cycle.
+        if let Err(error) =
+            Box::pin(self.apply_default_template_definitions(bank, identity, template, &trusted))
+                .await
+        {
+            tracing::warn!(%bank,%error,"Could not apply default bank template resources");
+        }
+    }
+
+    async fn apply_default_template_definitions(
+        &self,
+        bank: &str,
+        identity: Uuid,
+        template: &BankTemplateManifest,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let schema = self.schema(ctx)?;
+        if self.store.get_bank_identity(&schema, bank).await? != Some(identity) {
+            return Err(Error::NotFound(
+                "Bank was deleted or recreated during template application".into(),
+            ));
+        }
+        let rows = self.store.transfer_template_rows(&schema, bank).await?;
+        let existing_ids: BTreeSet<_> = rows
+            .mental_models
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        let existing_names: BTreeSet<_> = rows
+            .directives
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        // Preserve definitions explicitly supplied by the caller of the first write.
+        let models = template
+            .mental_models
+            .iter()
+            .flatten()
+            .filter(|model| !existing_ids.contains(model.id.as_str()))
+            .cloned()
+            .collect();
+        let directives = template
+            .directives
+            .iter()
+            .flatten()
+            .filter(|directive| !existing_names.contains(directive.name.as_str()))
+            .cloned()
+            .collect();
+        let mut result = TemplateImportResult::default();
+        self.apply_template_models(bank, models, &HashMap::new(), ctx, &mut result)
+            .await?;
+        self.apply_template_directives(bank, directives, &HashMap::new(), ctx, &mut result)
+            .await?;
+        Ok(())
+    }
+
     /// Export only explicitly stored, portable configuration and standalone model/directive definitions.
     /// # Errors
     /// Returns authorization, model parsing or storage errors.
@@ -284,17 +243,25 @@ impl MemoryEngine {
             .await?;
         self.authorize_template_directives(bank, &directives, &previous_directives, &mut ctx)
             .await?;
-        if !updates.is_empty() {
-            self.resolver.update(bank, updates, &ctx).await?;
+        let created = if !updates.is_empty() {
+            self.resolver
+                .update_with_creation(bank, updates, &ctx)
+                .await?
+                .1
         } else if !existing {
-            self.store
+            let (row, new) = self
+                .store
                 .ensure_bank(&self.schema(&ctx)?, bank, &BankDefaults::default())
                 .await?;
-        }
+            new.then_some(row.internal_id)
+        } else {
+            None
+        };
         self.apply_template_models(bank, models, &previous_models, &ctx, &mut result)
             .await?;
         self.apply_template_directives(bank, directives, &previous_directives, &ctx, &mut result)
             .await?;
+        self.apply_default_bank_resources(bank, created, &ctx).await;
         Ok(result)
     }
 

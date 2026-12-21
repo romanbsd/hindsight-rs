@@ -28,6 +28,7 @@ pub(super) struct Delete {
 pub(super) struct Actions {
     pub writes: Vec<Write>,
     pub deletes: Vec<Delete>,
+    pub unaddressed: Vec<MemoryId>,
 }
 
 #[derive(Default, Deserialize)]
@@ -65,6 +66,7 @@ pub(super) struct AnswerContext<'a> {
     pub index: &'a Arc<BatchIndex>,
     pub zone: &'a TimeZone,
     pub no_capacity: bool,
+    pub scope_tags: &'a [String],
 }
 
 impl AnswerContext<'_> {
@@ -123,7 +125,7 @@ pub(super) fn normalize(body: &str, ctx: &AnswerContext<'_>) -> Result<Actions> 
     for decision in decisions {
         state.process(decision)?;
     }
-    state.finish(deletes)
+    Ok(state.finish(deletes))
 }
 
 struct Assembler<'a, 'b> {
@@ -315,7 +317,7 @@ impl<'a, 'b> Assembler<'a, 'b> {
         self.settled.insert(fid);
     }
 
-    fn finish(mut self, deletes: Vec<DeleteAnswer>) -> Result<Actions> {
+    fn finish(mut self, deletes: Vec<DeleteAnswer>) -> Actions {
         let mut gone = HashSet::new();
         for delete in deletes {
             if let Some(id) = self
@@ -346,22 +348,42 @@ impl<'a, 'b> Assembler<'a, 'b> {
                 write.text = states.render();
             }
         }
-        // There is no need to normalize displayed observations for a rewrite-only answer.
+        // Exact same-scope creates become evidence on the surviving observation,
+        // including its final rewrite from this answer. Dropping a duplicate
+        // sentence must not orphan the facts that produced it.
         if !self.creates.is_empty() {
-            let mut seen: HashSet<_> = self
-                .ctx
-                .observations
-                .iter()
-                .filter(|unit| !gone.contains(&unit.id))
-                .map(|unit| normalized_text(&unit.text))
-                .collect();
-            seen.extend(
-                self.updates
-                    .values()
-                    .map(|write| normalized_text(&write.text)),
-            );
-            self.creates
-                .retain(|normalized, _| !seen.contains(normalized));
+            let mut seen = HashMap::new();
+            for observation in self.ctx.observations.iter().filter(|unit| {
+                !gone.contains(&unit.id)
+                    && unit.tags.len() == self.ctx.scope_tags.len()
+                    && self
+                        .ctx
+                        .scope_tags
+                        .iter()
+                        .all(|tag| unit.tags.contains(tag))
+            }) {
+                let text = self
+                    .updates
+                    .get(&observation.id)
+                    .map_or(observation.text.as_str(), |write| write.text.as_str());
+                seen.entry(normalized_text(text)).or_insert(observation);
+            }
+            self.creates.retain(|normalized, write| {
+                if let Some(observation) = seen.get(normalized) {
+                    self.updates
+                        .entry(observation.id)
+                        .or_insert_with(|| Write {
+                            target: Some(observation.id),
+                            text: observation.text.clone(),
+                            sources: IndexSet::new(),
+                        })
+                        .sources
+                        .extend(write.sources.iter().copied());
+                    false
+                } else {
+                    true
+                }
+            });
         }
         self.actions.writes.extend(self.updates.into_values());
         self.actions.writes.extend(self.creates.into_values());
@@ -370,22 +392,14 @@ impl<'a, 'b> Assembler<'a, 'b> {
         if self.ctx.facts.len() == 1 && self.settled.is_empty() {
             self.settled.insert(self.ctx.facts[0].id);
         }
-        if self.settled.len() != self.ctx.facts.len() {
-            // A repeat of an observation deleted in this answer is still a settled fact, but missing entries are not.
-            let missing = self
-                .ctx
-                .facts
-                .iter()
-                .enumerate()
-                .filter(|(_, fact)| !self.settled.contains(&fact.id))
-                .map(|(i, _)| format!("F{}", i + 1))
-                .collect::<Vec<_>>();
-            return Err(Error::Upstream(format!(
-                "Consolidation omitted judgments for {}",
-                missing.join(", ")
-            )));
-        }
-        Ok(self.actions)
+        self.actions.unaddressed = self
+            .ctx
+            .facts
+            .iter()
+            .filter(|fact| !self.settled.contains(&fact.id))
+            .map(|fact| fact.id)
+            .collect();
+        self.actions
     }
 }
 
@@ -474,6 +488,7 @@ mod tests {
             index: &index,
             zone: &zone,
             no_capacity: false,
+            scope_tags: &[],
         };
         let actions=normalize(&json!({"facts":[{"kind":"lasting","new":["Alpha"]},
             {"kind":"lasting","adds":"no","existing":[{"observation_id":"invented","effect":"repeats","observation_text":"Alpha"}]},
@@ -515,6 +530,7 @@ mod tests {
             index: &index,
             zone: &zone,
             no_capacity: false,
+            scope_tags: &[],
         };
         let actions=normalize(&json!({"facts":[{"fact_id":"F1","adds":"no","existing":[{"observation_id":"O1","effect":"ends","text":"Bar"}]},{"fact_id":"F2","adds":"no","existing":[{"observation_id":"O1","effect":"repeats"}]}]}).to_string(),&ctx).unwrap();
         assert_eq!(actions.writes.len(), 1);
@@ -530,7 +546,58 @@ mod tests {
         assert_eq!(actions.writes[0].target, Some(observations[0].id));
         assert!(normalize(&json!({"facts":[{"fact_id":"F1","existing":[{"observation_id":"O1","effect":"changes"}]}]}).to_string(),&ctx).is_err());
         assert!(normalize("[]", &ctx).is_err());
-        assert!(normalize("{\"facts\":[]}", &ctx).is_err());
+        let ignored = normalize("{\"facts\":[]}", &ctx).unwrap();
+        assert_eq!(ignored.unaddressed, [facts[0].id, facts[1].id]);
+        assert!(ignored.writes.is_empty());
+    }
+
+    #[test]
+    fn partial_reply_preserves_decisions_and_marks_only_omitted_facts_for_retry() {
+        let facts = [
+            test_fact("Known", &["scope"], FactType::World),
+            test_fact("Chatter", &["scope"], FactType::World),
+            test_fact("Forgotten", &["scope"], FactType::World),
+        ];
+        let observations = [
+            test_fact("Same claim", &["scope", "private"], FactType::Observation),
+            test_fact("Same claim", &["scope"], FactType::Observation),
+        ];
+        let closest = Arc::new(HashMap::new());
+        let tags = vec!["scope".to_owned()];
+        let index = Arc::new(BatchIndex::new(&facts, &observations));
+        let ctx = AnswerContext {
+            facts: &facts,
+            observations: &observations,
+            index: &index,
+            closest: &closest,
+            zone: &TimeZone::UTC,
+            no_capacity: false,
+            scope_tags: &tags,
+        };
+        let answer = normalize(
+            &json!({"facts":[{"fact_id":"F1","new":["Same claim"]},
+            {"fact_id":"F2","kind":"momentary"}]})
+            .to_string(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(answer.unaddressed, [facts[2].id]);
+        assert_eq!(answer.writes.len(), 1);
+        assert_eq!(answer.writes[0].target, Some(observations[1].id));
+        assert_eq!(
+            answer.writes[0].sources.iter().copied().collect::<Vec<_>>(),
+            [facts[0].id]
+        );
+        let index = Arc::new(BatchIndex::new(&facts[2..], &observations));
+        let singleton = AnswerContext {
+            facts: &facts[2..],
+            index: &index,
+            ..ctx
+        };
+        assert_eq!(
+            normalize("{\"facts\":[]}", &singleton).unwrap().unaddressed,
+            [] as [MemoryId; 0]
+        );
     }
 
     #[test]
@@ -570,6 +637,7 @@ mod tests {
             closest: &closest,
             zone: &TimeZone::UTC,
             no_capacity: false,
+            scope_tags: &[],
         };
         let changes: Vec<_>=(1..=4).map(|n|json!({"fact_id":format!("F{n}"),"adds":"no","existing":[{"observation_id":"O1","effect":"changes","text":"Replacement"}]})).collect();
         let result = normalize(&json!({"facts":changes}).to_string(), &ctx).unwrap();
@@ -617,6 +685,7 @@ mod tests {
             closest: &closest,
             zone: &TimeZone::UTC,
             no_capacity: false,
+            scope_tags: &[],
         };
         let body = json!({"facts":[
             {"fact_id":"F1","adds":"no","existing":[{"observation_id":"O1","effect":"changes","text":"Replacement text"}]},
@@ -627,6 +696,10 @@ mod tests {
         assert_eq!(result.writes.len(), 2);
         assert_eq!(result.writes[0].target, Some(observations[0].id));
         assert_eq!(result.writes[0].text, "Replacement text");
+        assert_eq!(
+            result.writes[0].sources.iter().copied().collect::<Vec<_>>(),
+            [facts[0].id, facts[1].id]
+        );
         assert_eq!(result.writes[1].text, "Fresh text");
         assert_eq!(
             result.writes[1].sources.iter().copied().collect::<Vec<_>>(),

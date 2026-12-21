@@ -895,3 +895,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prompt_golden.rs"]
+mod golden;

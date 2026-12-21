@@ -1,10 +1,11 @@
 """Regenerate W0 counts via the vendored Python token_encoding implementation."""
 
 import importlib.util
-import json
 import sys
 import types
 from pathlib import Path
+
+from common import check_mode, json_text, write_outputs
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "hindsight/hindsight-api-slim"
@@ -21,6 +22,7 @@ SAMPLES = (
 
 
 def main():
+    check = check_mode(__doc__)
     # Load the standalone tokenizer module without the engine's model providers.
     sys.path.insert(0, str(REFERENCE))
     sys.modules["hindsight_api.engine"] = types.ModuleType("hindsight_api.engine")
@@ -39,9 +41,6 @@ def main():
         }}
         for text in SAMPLES
     ]
-    (fixtures / "token_counts.json").write_text(
-        json.dumps(counts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
     cuts = [
         {"encoding": encoding, "text": text, "limit": limit,
          "prefix": module.truncate_to_tokens(text, limit, encoding).text}
@@ -49,9 +48,8 @@ def main():
         for text in (SAMPLES[9], SAMPLES[17])
         for limit in range(8)
     ]
-    (fixtures / "token_truncations.json").write_text(
-        json.dumps(cuts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    write_outputs({fixtures / "token_counts.json":json_text(counts),
+                   fixtures / "token_truncations.json":json_text(cuts)},check)
 
 
 if __name__ == "__main__":

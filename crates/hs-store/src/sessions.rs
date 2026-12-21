@@ -342,12 +342,13 @@ impl PgStore {
         id: &str,
         document: &str,
         settings: &SessionSettings,
-    ) -> Result<()> {
-        self.ensure_bank_in(tx, s, bank, &BankDefaults::default())
+    ) -> Result<Option<uuid::Uuid>> {
+        let (bank_row, created) = self
+            .ensure_bank_in(tx, s, bank, &BankDefaults::default())
             .await?;
         sqlx::query(&format!("INSERT INTO {}(bank_id,session_id,document_id,settings) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",s.qualify("sessions")))
           .bind(bank).bind(id).bind(document).bind(sqlx::types::Json(settings)).execute(&mut **tx).await.map_err(db)?;
-        Ok(())
+        Ok(created.then_some(bank_row.internal_id))
     }
     /// Load a session, optionally locking its row in the current transaction.
     ///

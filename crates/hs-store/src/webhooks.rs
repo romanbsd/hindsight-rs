@@ -267,19 +267,26 @@ impl PgStore {
     ///
     /// # Errors
     /// Propagates bank and webhook validation, conflict, and database errors.
-    pub async fn create_bank_webhook(&self, s: &Schema<'_>, hook: &Webhook) -> Result<Webhook> {
+    pub async fn create_bank_webhook(
+        &self,
+        s: &Schema<'_>,
+        hook: &Webhook,
+    ) -> Result<(Webhook, Option<uuid::Uuid>)> {
         let bank = hook
             .bank_id
             .as_deref()
             .ok_or_else(|| Error::BadRequest("A bank webhook requires a bank ID".into()))?;
         self.with_bank_commit(s, bank, async |tx| {
-            let (row, _) = self
+            let (row, created) = self
                 .ensure_bank_in(tx, s, bank, &crate::BankDefaults::default())
                 .await?;
             if row.kind != "memory" {
                 return Err(Error::BadRequest("Expected a memory bank".into()));
             }
-            upsert_webhook_in(tx, s, hook).await
+            Ok((
+                upsert_webhook_in(tx, s, hook).await?,
+                created.then_some(row.internal_id),
+            ))
         })
         .await
     }
@@ -506,6 +513,17 @@ impl PgStore {
         if recipients.values().all(Vec::is_empty) {
             return Ok(());
         }
+        // Async retain exposes its parent receipt. Correlate delivery to that
+        // receipt while leaving the child operation's durable commit fence intact.
+        let source = if let Some(id) = source {
+            let parent:Option<Option<String>>=sqlx::query_scalar(&format!("SELECT result_metadata->>'parent_operation_id' FROM {} WHERE bank_id=$1 AND operation_id=$2",s.qualify("async_operations"))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+            parent
+                .flatten()
+                .and_then(|value| Uuid::parse_str(&value).ok())
+                .or(Some(id))
+        } else {
+            None
+        };
         let ids: Vec<_> = documents.iter().map(|(id, _)| *id).collect();
         let counts:std::collections::HashMap<String,i64>=sqlx::query_as::<_,(String,i64)>(&format!("SELECT document_id,count(*) FROM {} WHERE bank_id=$1 AND document_id=ANY($2) GROUP BY document_id",s.qualify("memory_units"))).bind(bank).bind(ids).fetch_all(&mut **tx).await.map_err(db)?.into_iter().collect();
         let mut tasks = Vec::new();

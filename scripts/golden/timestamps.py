@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from common import write_outputs
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "crates/hs-core/tests/golden/timestamps.json"
 BANK_ZONE = ZoneInfo("America/New_York")
@@ -49,12 +51,7 @@ def main():
 
     cases = [{"input": text, "utc": reference_timestamp(text)} for text in INPUTS]
     content = json.dumps(cases, indent=2) + "\n"
-    if args.check:
-        if FIXTURE.read_text() != content:
-            parser.error(f"{FIXTURE} differs from the reference")
-    else:
-        FIXTURE.write_text(content)
-
+    write_outputs({FIXTURE:content},args.check)
 
 if __name__ == "__main__":
     main()

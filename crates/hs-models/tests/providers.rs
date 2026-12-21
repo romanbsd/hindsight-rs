@@ -393,7 +393,31 @@ async fn remote_rerank_indices_preserve_input_order_and_missing_scores_stay_zero
         .unwrap();
     assert_eq!(response.provider, "siliconflow");
     assert!(response.normalized && response.scores[2] > response.scores[0]);
-    assert_eq!(response.scores[1].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(response.scores[1].to_bits(), 0.0_f64.to_bits());
+}
+
+#[tokio::test]
+async fn remote_rerank_preserves_provider_score_precision() {
+    let server = MockServer::start().await;
+    let expected = 0.429_166_253_879_994_3_f64;
+    Mock::given(method("POST"))
+        .and(path("/v1/rerank"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"results":[{"index":0,"relevance_score":expected}]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = rerank::from_config(&config(json!({
+        "reranker_provider":"siliconflow",
+        "reranker_siliconflow_base_url":format!("{}/v1",server.uri()),
+        "reranker_siliconflow_api_key":"fixture"
+    })))
+    .await
+    .unwrap();
+    let reply = model.rerank("query", &["fact".into()]).await.unwrap();
+    assert_eq!(reply.scores[0].to_bits(), expected.to_bits());
 }
 
 #[tokio::test]
@@ -417,7 +441,7 @@ async fn rerank_failover_returns_fusion_order_when_a_member_fails() {
     let chain = rerank::FailoverReranker(vec![member]);
     let fallback = chain.rerank("query", &["a".into()]).await.unwrap();
     assert_eq!(fallback.provider, "rrf");
-    assert_eq!(fallback.scores, Vec::<f32>::new());
+    assert_eq!(fallback.scores, Vec::<f64>::new());
     assert!(!chain.is_passthrough());
 }
 
@@ -458,7 +482,7 @@ async fn tei_rerank_splits_requests_and_normalizes_the_whole_pool() {
         .rerank("what?", &["a".into(), "b".into(), "c".into()])
         .await
         .unwrap();
-    assert_eq!(response.scores[0].to_bits(), 0.5_f32.to_bits());
+    assert_eq!(response.scores[0].to_bits(), 0.5_f64.to_bits());
     assert!(response.scores.as_slice().is_sorted());
 }
 

@@ -554,8 +554,7 @@ impl PgStore {
             bank,
             id,
             observation,
-            self.observation_history
-                .then_some(self.observation_history_limit),
+            self.observation_history_limit,
         )
         .await
     }

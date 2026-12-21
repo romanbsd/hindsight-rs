@@ -2,6 +2,7 @@
 
 mod telemetry;
 mod transport;
+mod workload_identity;
 pub use telemetry::model_call;
 #[cfg(feature = "vertexai")]
 mod vertex;
@@ -38,9 +39,53 @@ pub use rig_core::{
     operation::Completion,
 };
 
+/// Interpret Rig's native response metadata before attempting output repair.
+/// # Errors
+/// A content-filtered turn is permanent, even if the provider returned 200.
+pub fn completion_policy(reply: &CompletionResponse) -> Result<()> {
+    if reply.finish_reason() == Some(FinishReason::ContentFilter) {
+        return Err(Error::ProviderContentPolicy);
+    }
+    Ok(())
+}
+
+/// Preserve Rig's error and provider-directed retry delay while classifying
+/// failures that the operation worker can act on.
+#[must_use]
+pub fn classify_provider_error(error: ProviderError) -> Error {
+    let status = error
+        .provider_response_status()
+        .map(|status| status.as_u16());
+    if let Some(status @ (401 | 403)) = status {
+        return Error::ProviderAuth {
+            status,
+            source: anyhow::Error::new(error),
+        };
+    }
+    let report = error.report();
+    if matches!(
+        report.code.as_deref(),
+        Some("content_filter" | "content_policy_violation")
+    ) {
+        return Error::ProviderContentPolicy;
+    }
+    if status == Some(429)
+        && let Some(retry_after) = report.retry_after(std::time::SystemTime::now())
+        && !retry_after.is_zero()
+    {
+        return Error::ProviderDeferred {
+            retry_after,
+            reason: "ProviderRateLimitResetError: provider requested a retry delay".into(),
+            source: anyhow::Error::new(error),
+        };
+    }
+    Error::Other(anyhow::Error::new(error))
+}
+
 #[derive(Default)]
 struct ModelBuilder<'a> {
     http: HttpTransports,
+    workload_identities: Vec<(String, Option<workload_identity::WorkloadIdentity>)>,
     #[cfg(feature = "vertexai")]
     vertex: vertex::VertexClients,
     raw_safety: Option<&'a Value>,
@@ -53,6 +98,52 @@ impl<'a> ModelBuilder<'a> {
             raw_safety,
             ..Self::default()
         }
+    }
+
+    fn anthropic(
+        &mut self,
+        config: &LlmSlotConfig,
+        timeouts: LlmTimeouts,
+        key: &str,
+        model: &str,
+    ) -> Result<SlotModel> {
+        let (base, client) =
+            self.http
+                .connect(config, timeouts, Some("https://api.anthropic.com"))?;
+        let provider = AnthropicConfig::new(key).with_base_url(base);
+        let identity = if key.is_empty() {
+            let base = &provider.base_url;
+            if let Some((_, identity)) = self
+                .workload_identities
+                .iter()
+                .find(|(endpoint, _)| endpoint == base)
+            {
+                identity.clone()
+            } else {
+                let http = client
+                    .inner()
+                    .ok_or_else(|| Error::BadRequest("Invalid Anthropic HTTP transport".into()))?;
+                let identity = workload_identity::WorkloadIdentity::from_env(base, http.clone())?;
+                self.workload_identities
+                    .push((base.clone(), identity.clone()));
+                identity
+            }
+        } else {
+            None
+        };
+        let model = if let Some(identity) = identity {
+            if config.default_headers.iter().flatten().any(|(name, _)| {
+                name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+            }) {
+                return Err(Error::BadRequest("Anthropic workload identity cannot be combined with configured authentication headers".into()));
+            }
+            let transport =
+                rig_core::http_client::DynHttpClient::new(client).with_middleware(identity);
+            provider.connect(transport).completion(model).erase()
+        } else {
+            provider.connect(client).completion(model).erase()
+        };
+        Ok(SlotModel::Completion(model))
     }
 
     fn gemini_safety(&mut self) -> Result<Option<&Value>> {
@@ -305,17 +396,7 @@ fn connect(
                 cache: client.cached_contents(),
             });
         }
-        P::Anthropic => {
-            let (base, client) =
-                transports.connect(config, timeouts, Some("https://api.anthropic.com"))?;
-            return Ok(SlotModel::Completion(
-                AnthropicConfig::new(key)
-                    .with_base_url(base)
-                    .connect(client)
-                    .completion(model)
-                    .erase(),
-            ));
-        }
+        P::Anthropic => return builder.anthropic(config, timeouts, key, model),
         P::Ollama => {
             let (base, client) =
                 transports.connect(config, timeouts, Some("http://localhost:11434"))?;

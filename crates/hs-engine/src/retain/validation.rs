@@ -38,6 +38,9 @@ impl MemoryEngine {
         for item in &items {
             let mut tags = item.tags.clone().unwrap_or_default();
             tags.extend_from_slice(document_tags);
+            if item.update_mode == Some(super::UpdateMode::Append) && item.tags.is_none() {
+                continue; // The locked document version determines inherited tags.
+            }
             Self::validate_tags(ctx, &tags)?;
             if let Some(scopes) = &item.observation_scopes {
                 hs_core::scopes::check_observation_write_scopes(ctx, &tags, Some(scopes))?;
@@ -72,12 +75,20 @@ impl MemoryEngine {
         for (_, items) in items {
             for item in &**items {
                 Self::validate_labels(&item.profile.labels, ctx)?;
-                Self::validate_effective_tags(ctx, &item.tags, item.effective_scopes())?;
+                if item.input.update_mode != Some(super::UpdateMode::Append)
+                    || item.input.tags.is_some()
+                {
+                    Self::validate_effective_tags(ctx, &item.tags, item.effective_scopes())?;
+                }
             }
         }
         Ok(())
     }
-    pub(super) fn validate_prior_tags(plan: &Plan, ctx: &RequestContext) -> Result<()> {
+    pub(super) fn validate_prior_tags(
+        plan: &Plan,
+        items: &[Item],
+        ctx: &RequestContext,
+    ) -> Result<()> {
         if !ctx.has_tag_scope() {
             return Ok(());
         }
@@ -87,7 +98,11 @@ impl MemoryEngine {
             }
             check_write_tags(ctx, &prior.tags)?;
         }
-        Self::validate_tags(ctx, &plan.document.tags)
+        Self::validate_tags(ctx, &plan.document.tags)?;
+        for item in items {
+            Self::validate_effective_tags(ctx, plan.tags_for(item), item.effective_scopes())?;
+        }
+        Ok(())
     }
     pub(super) fn validate_effective_tags(
         ctx: &RequestContext,
@@ -111,11 +126,15 @@ impl MemoryEngine {
 
 // Keep reviewed tags with the fact so storage and subsequent retries see the
 // approved scope rather than regenerating automatic labels.
-pub(super) fn fact_tags<'a>(item: &'a Item, fact: &'a super::normalize::Fact) -> Cow<'a, [String]> {
+pub(super) fn fact_tags<'a>(
+    item: &'a Item,
+    fact: &'a super::normalize::Fact,
+    base_tags: &'a [String],
+) -> Cow<'a, [String]> {
     if let Some(tags) = &fact.reviewed_tags {
         return Cow::Borrowed(tags);
     }
-    let mut tags = Cow::Borrowed(item.tags.as_slice());
+    let mut tags = Cow::Borrowed(base_tags);
     for label in item.profile.labels.tags(fact) {
         tags.to_mut().push(label);
     }
@@ -131,6 +150,7 @@ impl MemoryEngine {
         &self,
         facts: &mut Vec<super::normalize::Fact>,
         item: &Item,
+        base_tags: &[String],
         scope: &super::CommitScope<'_>,
     ) -> Result<()> {
         if facts.is_empty() {
@@ -142,7 +162,7 @@ impl MemoryEngine {
                 .map(|fact| crate::ext::ReviewedFact {
                     text: &fact.text,
                     fact_type: fact.kind,
-                    tags: fact_tags(item, fact),
+                    tags: fact_tags(item, fact, base_tags),
                     entities: fact
                         .entities
                         .iter()
@@ -199,7 +219,7 @@ impl MemoryEngine {
         }
         if scope.ctx.has_tag_scope() {
             for fact in facts {
-                Self::validate_tags(scope.ctx, &fact_tags(item, fact))?;
+                Self::validate_tags(scope.ctx, &fact_tags(item, fact, base_tags))?;
             }
         }
         Ok(())

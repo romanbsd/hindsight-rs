@@ -218,11 +218,16 @@ impl DocumentCursor {
 pub(crate) async fn get(State(s): State<Arc<AppState>>, path: BankPath) -> Payload {
     let id = path.name("document_id")?;
     let schema = s.schema(&path.ctx)?;
-    let (doc, counts) = s
+    let (doc, mut counts) = s
         .store
         .document_details_scoped(&schema, &path.bank, id, &path.scope())
         .await?
         .ok_or_else(|| missing("Document not found"))?;
+    for kind in ["world", "experience", "observation"] {
+        if !counts.contains_key(kind) {
+            counts.insert(kind.into(), 0);
+        }
+    }
     let total: i64 = counts.values().sum();
     let attachments = s
         .store

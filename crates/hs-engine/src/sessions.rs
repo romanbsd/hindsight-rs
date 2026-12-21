@@ -621,8 +621,10 @@ impl MemoryEngine {
         // Resolve defaults outside the write lock. Existing session settings
         // stay fixed unless the append supplies an explicit override.
         let config = self.resolver.resolve(bank, &ctx).await?;
-        self.store
+        let (response, created) = self
+            .store
             .with_bank_commit(&s, bank, async |tx| {
+                let mut created = None;
                 let mut row = if let Some(row) = PgStore::session_in(tx, &s, bank, id, true).await?
                 {
                     row
@@ -637,7 +639,8 @@ impl MemoryEngine {
                         .and_then(|s| s.document_id.as_deref())
                         .filter(|d| !d.is_empty())
                         .map_or_else(|| format!("session:{id}"), str::to_owned);
-                    self.store
+                    created = self
+                        .store
                         .create_session_in(tx, &s, bank, id, &doc, &settings)
                         .await?;
                     PgStore::session_in(tx, &s, bank, id, true)
@@ -771,9 +774,11 @@ impl MemoryEngine {
                 let out = poll_in(tx, &s, bank, &mut row, request.acked_thought, now).await?;
                 PgStore::update_session_in(tx, &s, bank, &row, true).await?;
                 queue_if_needed(tx, &s, bank, &row, &config, &ctx).await?;
-                Ok(out)
+                Ok((out, created))
             })
-            .await
+            .await?;
+        self.apply_default_bank_resources(bank, created, &ctx).await;
+        Ok(response)
     }
 
     /// Read a session summary, watcher context and retained thought log.

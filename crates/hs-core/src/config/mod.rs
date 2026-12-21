@@ -1,5 +1,6 @@
 //! Environment configuration and tenant/bank overrides.
 
+pub mod bank_template;
 mod docs;
 mod env;
 mod llm;

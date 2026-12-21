@@ -309,12 +309,45 @@ pub(crate) async fn write_profile(
         .resolver
         .prepare_bank_profile(bank, updates, ctx)
         .await?;
-    let profile = state
+    let (profile, created) = state
         .store
         .write_bank_profile(&state.schema(ctx)?, bank, create, name, prepared, ctx)
         .await?;
     state.resolver.invalidate_bank(bank, ctx).await;
+    apply_created_resources(state, bank, created, ctx).await;
     Ok(profile)
+}
+
+// Only configured new-bank resource templates need the LocalSet transaction
+// adapter. Ordinary profile/config writes preserve the native Send path.
+async fn apply_created_resources(
+    state: &AppState,
+    bank: &str,
+    created: Option<uuid::Uuid>,
+    ctx: &RequestContext,
+) {
+    if created.is_none()
+        || state.store.default_bank_template().is_none_or(|template| {
+            template.mental_models.as_ref().is_none_or(Vec::is_empty)
+                && template.directives.as_ref().is_none_or(Vec::is_empty)
+        })
+    {
+        return;
+    }
+    let engine = state.engine.clone();
+    let bank = bank.to_owned();
+    let ctx = ctx.clone();
+    if let Err(error) = state
+        .local_executor
+        .execute(move || async move {
+            engine
+                .apply_default_bank_resources(&bank, created, &ctx)
+                .await;
+        })
+        .await
+    {
+        tracing::warn!(%error,"Could not dispatch default bank template resources");
+    }
 }
 
 pub(crate) fn profile_payload(profile: hs_core::config::BankProfile, background: bool) -> Value {
@@ -438,10 +471,11 @@ async fn patch_config(
     if !path.exists {
         hs_store::validate_new_bank_id(&path.bank)?;
     }
-    let config = state
+    let (config, created) = state
         .resolver
-        .update(&path.bank, input.updates, &path.ctx)
+        .update_with_creation(&path.bank, input.updates, &path.ctx)
         .await?;
+    apply_created_resources(&state, &path.bank, created, &path.ctx).await;
     Ok(config_response(&path.bank, &config))
 }
 async fn reset_config(

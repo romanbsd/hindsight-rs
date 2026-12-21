@@ -2,3 +2,5 @@
 .serena/
 /target/
 /.env
+
+__pycache__/

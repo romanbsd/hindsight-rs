@@ -51,6 +51,7 @@ struct RecallResultWire {
     #[serde(rename = "type")]
     fact_type: FactType,
     entities: Option<Vec<String>>,
+    #[serde(serialize_with = "recall_context")]
     context: Option<String>,
     #[serde(serialize_with = "hs_core::time::serialize_optional_timestamp")]
     occurred_start: Option<Timestamp>,
@@ -72,6 +73,11 @@ struct RecallResultWire {
 #[derive(Serialize)]
 #[serde(transparent)]
 struct RecallResultRef<'a>(#[serde(with = "RecallResultWire")] &'a RecallResult);
+
+#[allow(clippy::ref_option)] // Serde passes the field by reference.
+fn recall_context<S: Serializer>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value.as_deref().unwrap_or_default())
+}
 
 fn recall_results<S: Serializer>(
     results: &[RecallResult],
@@ -288,6 +294,7 @@ mod tests {
         let mut expected = engine.clone();
         for fact in expected["results"].as_array_mut().unwrap() {
             super::super::memory_dates(fact);
+            fact["context"] = json!("");
         }
         for fact in expected["source_facts"]
             .as_object_mut()
@@ -295,6 +302,7 @@ mod tests {
             .values_mut()
         {
             super::super::memory_dates(fact);
+            fact["context"] = json!("");
         }
         for state in expected["entities"].as_object_mut().unwrap().values_mut() {
             for observation in state["observations"].as_array_mut().unwrap() {

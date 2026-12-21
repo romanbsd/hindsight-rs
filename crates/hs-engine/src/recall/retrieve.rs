@@ -56,6 +56,19 @@ impl Search<'_> {
 
     async fn once(&self) -> Result<Vec<RecallCandidate>> {
         let dense_and_graph = async {
+            let min_semantic = self
+                .params
+                .floors
+                .semantic
+                .unwrap_or(self.config.semantic_min_similarity);
+            // Graph entry points have their own similarity floor. A caller's
+            // stricter semantic floor must not turn otherwise-seeded facts into
+            // graph neighbors (and thereby reintroduce those filtered facts).
+            let fetch_floor = if self.config.enable_graph_retrieval {
+                min_semantic.min(self.config.graph_seed_min_similarity)
+            } else {
+                min_semantic
+            };
             let mut rows = self
                 .store
                 .semantic_bm25_capped(
@@ -70,11 +83,7 @@ impl Search<'_> {
                         fact_types: &self.params.types,
                         filter: self.filter,
                         limit_per_type: self.params.budget,
-                        min_semantic: self
-                            .params
-                            .floors
-                            .semantic
-                            .unwrap_or(self.config.semantic_min_similarity),
+                        min_semantic: fetch_floor,
                         min_keyword: self
                             .params
                             .floors
@@ -92,45 +101,26 @@ impl Search<'_> {
             if !self.config.enable_graph_retrieval {
                 return Ok(rows);
             }
-            let timeout = Duration::try_from_secs_f64(self.config.link_expansion_timeout)
-                .map_err(|_| hs_core::Error::BadRequest("Invalid link expansion timeout".into()))?;
-            let graphs: Vec<Vec<_>> = stream::iter(self.params.types.iter().copied())
-                .map(|fact_type| {
-                    let seeds: Vec<_> = rows
-                        .iter()
-                        .filter(|row| {
-                            row.source == RecallSource::Semantic
-                                && row.fact_type == fact_type
-                                && row.score >= self.config.graph_seed_min_similarity
-                        })
-                        .take(GRAPH_SEED_LIMIT)
-                        .map(|row| row.id)
-                        .collect();
-                    async move {
-                        let mut graph = self
-                            .store
-                            .link_expansion_with_timeout(
-                                self.schema,
-                                self.bank,
-                                &LinkExpansion {
-                                    seeds: &seeds,
-                                    fact_type,
-                                    per_entity_limit: self.config.link_expansion_per_entity_limit,
-                                    limit: self.params.budget,
-                                    filter: self.filter,
-                                },
-                                timeout,
-                            )
-                            .await?;
-                        if self.params.source_cap > 0 {
-                            graph.truncate(self.params.source_cap);
-                        }
-                        Ok::<_, hs_core::Error>(graph)
+            let graphs = self.expand_graph(&rows).await?;
+            if fetch_floor < min_semantic {
+                rows.retain(|row| {
+                    row.source != RecallSource::Semantic || row.score >= min_semantic
+                });
+            }
+            if usize::try_from(self.params.budget).unwrap_or_default() < GRAPH_SEED_LIMIT {
+                let mut semantic_counts = HashMap::new();
+                rows.retain(|row| {
+                    if row.source != RecallSource::Semantic {
+                        return true;
                     }
-                })
-                .buffered(3)
-                .try_collect()
-                .await?;
+                    let count = semantic_counts.entry(row.fact_type).or_insert(0);
+                    if *count >= self.params.budget {
+                        return false;
+                    }
+                    *count += 1;
+                    true
+                });
+            }
             rows.extend(graphs.into_iter().flatten());
             Ok::<_, hs_core::Error>(rows)
         };
@@ -143,6 +133,48 @@ impl Search<'_> {
         let (mut rows, dates) = tokio::try_join!(dense_and_graph, temporal)?;
         rows.extend(dates);
         Ok(rows)
+    }
+
+    async fn expand_graph(&self, rows: &[RecallCandidate]) -> Result<Vec<Vec<RecallCandidate>>> {
+        let timeout = Duration::try_from_secs_f64(self.config.link_expansion_timeout)
+            .map_err(|_| hs_core::Error::BadRequest("Invalid link expansion timeout".into()))?;
+        stream::iter(self.params.types.iter().copied())
+            .map(|fact_type| {
+                let seeds: Vec<_> = rows
+                    .iter()
+                    .filter(|row| {
+                        row.source == RecallSource::Semantic
+                            && row.fact_type == fact_type
+                            && row.score >= self.config.graph_seed_min_similarity
+                    })
+                    .take(GRAPH_SEED_LIMIT)
+                    .map(|row| row.id)
+                    .collect();
+                async move {
+                    let mut graph = self
+                        .store
+                        .link_expansion_with_timeout(
+                            self.schema,
+                            self.bank,
+                            &LinkExpansion {
+                                seeds: &seeds,
+                                fact_type,
+                                per_entity_limit: self.config.link_expansion_per_entity_limit,
+                                limit: self.params.budget,
+                                filter: self.filter,
+                            },
+                            timeout,
+                        )
+                        .await?;
+                    if self.params.source_cap > 0 {
+                        graph.truncate(self.params.source_cap);
+                    }
+                    Ok::<_, hs_core::Error>(graph)
+                }
+            })
+            .buffered(3)
+            .try_collect()
+            .await
     }
 
     async fn temporal(&self, window: TemporalWindow) -> Result<Vec<RecallCandidate>> {

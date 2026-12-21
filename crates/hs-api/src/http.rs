@@ -47,6 +47,7 @@ pub struct AppState {
     timeout: Option<Duration>,
     body_limit: usize,
     pub(crate) mcp_shutdown: tokio_util::sync::CancellationToken,
+    http_shutdown: tokio_util::sync::CancellationToken,
 }
 
 struct Lane {
@@ -132,6 +133,7 @@ impl AppState {
             timeout,
             body_limit,
             mcp_shutdown: tokio_util::sync::CancellationToken::new(),
+            http_shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
     /// Include the embedded worker in readiness checks.
@@ -155,6 +157,11 @@ impl AppState {
     /// Close MCP streams before the HTTP server begins draining.
     pub fn stop_mcp(&self) {
         self.mcp_shutdown.cancel();
+    }
+
+    /// Cancel active HTTP requests after their shutdown grace period expires.
+    pub fn cancel_http(&self) {
+        self.http_shutdown.cancel();
     }
 
     pub(crate) fn body_limit(&self) -> usize {
@@ -476,6 +483,15 @@ async fn request_context(
     request: Request,
     next: Next,
 ) -> Response {
+    // Cancel the whole request, including authorization and admission waits,
+    // when the server's graceful drain budget expires.
+    tokio::select! {
+        ()=middleware.app.http_shutdown.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        response=run_request(&middleware, request, next)=>response,
+    }
+}
+
+async fn run_request(middleware: &MiddlewareState, request: Request, next: Next) -> Response {
     let state = &middleware.app;
     #[cfg(test)]
     let mut ctx = request

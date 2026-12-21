@@ -458,7 +458,7 @@ impl PgStore {
         bank: &str,
         ids: &[String],
     ) -> Result<(u64, Vec<MemoryId>)> {
-        self.delete_documents_scoped(s, bank, ids, None, false)
+        self.delete_documents_scoped(s, bank, ids, None, false, None)
             .await
             .map(|(deleted, affected, _)| (deleted, affected))
     }
@@ -474,7 +474,7 @@ impl PgStore {
         ctx: &hs_core::RequestContext,
     ) -> Result<Option<Vec<MemoryId>>> {
         let (deleted, affected, _) = self
-            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), false)
+            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), false, None)
             .await?;
         Ok((deleted > 0).then_some(affected))
     }
@@ -489,8 +489,30 @@ impl PgStore {
         id: &str,
         ctx: &hs_core::RequestContext,
     ) -> Result<(Option<Vec<MemoryId>>, Vec<String>)> {
+        self.delete_document_counted_with_files_configured(s, bank, id, ctx, None)
+            .await
+    }
+
+    /// Delete a visible document with the caller's resolved observations setting.
+    /// # Errors
+    /// Returns scope or storage errors.
+    pub async fn delete_document_counted_with_files_configured(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        ctx: &hs_core::RequestContext,
+        enable_observations: Option<bool>,
+    ) -> Result<(Option<Vec<MemoryId>>, Vec<String>)> {
         let (deleted, affected, keys) = self
-            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), true)
+            .delete_documents_scoped(
+                s,
+                bank,
+                &[id.to_owned()],
+                Some(ctx),
+                true,
+                enable_observations,
+            )
             .await?;
         Ok(((deleted > 0).then_some(affected), keys))
     }
@@ -502,6 +524,7 @@ impl PgStore {
         ids: &[String],
         ctx: Option<&hs_core::RequestContext>,
         collect_cloud_files: bool,
+        enable_observations: Option<bool>,
     ) -> Result<(u64, Vec<MemoryId>, Vec<String>)> {
         if ids.is_empty() {
             return Ok((0, Vec::new(), Vec::new()));
@@ -534,7 +557,9 @@ impl PgStore {
             })
             .await?;
         if !affected.is_empty()
-            && let Err(error) = self.queue_retracted_mental_models(s, bank).await
+            && let Err(error) = self
+                .queue_retracted_mental_models_configured(s, bank, enable_observations)
+                .await
         {
             tracing::warn!(%error, "Could not queue mental models after document deletion");
         }

@@ -7,6 +7,8 @@ import sys
 import types
 import unicodedata
 
+from common import write_outputs
+
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "hindsight/hindsight-api-slim/hindsight_api/extensions/memory_defense.py"
 CATALOG = ROOT / "crates/hs-core/src/defense_patterns.rs"
@@ -47,14 +49,7 @@ def main():
         ("prefixghp_" + "A" * 36 + "suffix", []),
     ]
     fixtures = [{"text": text, "exclude": exclude, "expected": dataclasses.asdict(module.apply_redaction(text, frozenset(exclude)))} for text, exclude in content]
-    for target, data in [(CATALOG, catalog), (GOLDEN, json.dumps(fixtures, ensure_ascii=False, indent=2) + "\n")]:
-        if args.check:
-            if target.read_text() != data:
-                parser.error(f"{target} differs from reference")
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(data)
-
+    write_outputs({CATALOG:catalog,GOLDEN:json.dumps(fixtures,ensure_ascii=False,indent=2)+"\n"},args.check)
 
 if __name__ == "__main__":
     main()

@@ -261,7 +261,9 @@ pub(super) fn field(key: &str, value: &Value) -> Result<()> {
                 .as_str()
                 .is_none_or(|value| value.chars().count() > 4000)
             {
-                return Err(bad(key, "must be at most 4000 characters"));
+                return Err(Error::BadRequest(format!(
+                    "{key} must be at most 4000 characters"
+                )));
             }
         }
         "reflect_kb_search_media_types" => {

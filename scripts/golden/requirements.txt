@@ -1,0 +1,8 @@
+# Pure fixture generators, from the pinned upstream package lock.
+pydantic==2.12.5
+toktok-rs==0.5.0
+fastmcp==3.4.11
+mcp==1.30.0
+text2date==0.1.3
+tzdata==2025.2
+numpy==2.3.4

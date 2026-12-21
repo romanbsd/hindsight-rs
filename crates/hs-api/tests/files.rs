@@ -78,6 +78,12 @@ async fn inline_attachments_roundtrip_and_document_isolation() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(document["attachments"][0]["id"], row.short_id);
+    let (status, chunks, _) = f
+        .request(Method::GET, &format!("{BANK}/documents/note/chunks"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(chunks["total"], 1);
+    assert_eq!(chunks["items"][0]["attachments"][0]["id"], row.short_id);
     let url = document["attachments"][0]["url"].as_str().unwrap();
     let (status, data, headers) = f.request(Method::GET, url, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -107,6 +113,7 @@ async fn inline_attachments_roundtrip_and_document_isolation() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(memory["attachments"][0]["id"], row.short_id);
+    assert_grounded_model_attachment(&f, units[0].id, &row.short_id).await;
 
     let (status, response) = retain(
         &f,
@@ -153,7 +160,51 @@ async fn inline_attachments_roundtrip_and_document_isolation() {
         f.request(Method::GET, url, None).await.0,
         StatusCode::NOT_FOUND
     );
+    let (_, model, _) = f
+        .request(Method::GET, &format!("{BANK}/mental-models/grounded"), None)
+        .await;
+    assert!(model["reflect_response"]["based_on"]["world"][0]["attachments"].is_null());
     f.cleanup().await;
+}
+
+async fn assert_grounded_model_attachment(f: &common::Fixture, fact: Uuid, attachment: &str) {
+    let (status, _, _) = f
+        .request(
+            Method::POST,
+            &format!("{BANK}/mental-models"),
+            Some(
+                json!({"id":"grounded","name":"Grounded model","source_query":"Which attachment?"}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let schema = Schema::new(&f.schema).unwrap();
+    let mut model = f
+        .store
+        .get_mental_model(&schema, "file-test", "grounded")
+        .await
+        .unwrap()
+        .unwrap();
+    model.reflect_response = Some(
+        json!({"based_on":{"world":[{"id":fact,"type":"world"},{"id":Uuid::new_v4(),"type":"world","attachment_ids":["stale"]}]}}),
+    );
+    let stored_response = model.reflect_response.clone().unwrap();
+    f.store.upsert_mental_model(&schema, &model).await.unwrap();
+    let (status, model, _) = f
+        .request(Method::GET, &format!("{BANK}/mental-models/grounded"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let based = &model["reflect_response"]["based_on"]["world"];
+    assert_eq!(based[0]["attachments"][0]["id"], attachment);
+    assert!(based[1]["attachments"].is_null());
+    assert!(based[1]["attachment_ids"].is_null());
+    let persisted = f
+        .store
+        .get_mental_model(&schema, "file-test", "grounded")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.reflect_response, Some(stored_response));
 }
 
 #[tokio::test]
@@ -1086,6 +1137,80 @@ async fn native_attachment_batch_repairs_original_key_and_rejects_collisions() {
             .await
             .unwrap()
             .is_none()
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn full_clear_retires_document_attachments_but_typed_clear_preserves_them() {
+    let f = common::fixture_with(|config| {
+        config.retain_extraction_mode = "chunks".into();
+        config.enable_observations = false;
+        config.vlm.provider = LlmProvider::OpenAi;
+        config.vlm.api_key = Some("fixture".into());
+        config.vlm.base_url = Some("http://127.0.0.1:9/v1".into());
+        config.vlm.vision = Some(true);
+    })
+    .await;
+    let (status,body)=retain(&f,json!([{
+        "document_id":"note",
+        "content":[{"type":"text","text":"An attachment."},{"type":"file","filename":"hello.txt",
+            "source":{"type":"base64","media_type":"text/plain","data":"aGVsbG8="}}]
+    }])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let schema = Schema::new(&f.schema).unwrap();
+    let attachment = f
+        .store
+        .document_attachments(&schema, "file-test", "note")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let url = format!("{BANK}/attachments/{}", attachment.short_id);
+    let archive = format!(
+        "{}exports/archive.zip",
+        hs_store::file_key_prefix(&schema, "file-test")
+    );
+    f.store
+        .put_file(&schema, "file-test", &archive, b"transfer archive")
+        .await
+        .unwrap();
+    let (status, _, _) = f
+        .request(Method::DELETE, &format!("{BANK}/memories?type=world"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.request(Method::GET, &url, None).await.0, StatusCode::OK);
+    let (status, _, _) = f
+        .request(Method::DELETE, &format!("{BANK}/memories"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        f.request(Method::GET, &url, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        f.request(Method::GET, &format!("{BANK}/documents/note"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        f.store
+            .get_file(&schema, &attachment.storage_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.store.get_file(&schema, &archive).await.unwrap().unwrap(),
+        b"transfer archive"
+    );
+    assert_eq!(
+        f.request(Method::GET, &format!("{BANK}/config"), None)
+            .await
+            .0,
+        StatusCode::OK
     );
     f.cleanup().await;
 }

@@ -483,7 +483,13 @@ fn decode_model_history(row: &PgRow) -> Result<MentalModelHistory> {
             .filter(|v| !v.is_null())
             .cloned(),
         changed_at: moment(row, "changed_at")?,
-        kind: text("kind"),
+        kind: text("kind").map(|kind| {
+            if kind == "failure" {
+                "refresh_failed".into()
+            } else {
+                kind
+            }
+        }),
         outcome: text("outcome"),
         failure_reason: text("failure_reason"),
         error_message: text("error_message"),
@@ -2331,7 +2337,7 @@ impl PgStore {
               updated_at=clock_timestamp() WHERE current.bank_id=EXCLUDED.bank_id RETURNING *",
         )).bind(&page.id).bind(&page.bank_id).bind(&page.parent_id).bind(page.kind.as_str())
         .bind(&page.name).bind(&page.mental_model_id).bind(page.sort_order).bind(page.managed)
-        .fetch_optional(&mut **tx).await.map_err(page_write_error)?
+        .fetch_optional(&mut **tx).await.map_err(|error| page_write_error(error, &page.name))?
         .ok_or_else(|| Error::Conflict("Page ID is already in use".into()))?;
         decode_page(&row)
     }
@@ -2404,6 +2410,29 @@ impl PgStore {
         ))
         .bind(bank)
         .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(decode_directive)
+        .transpose()
+    }
+
+    /// Read an existing same-name directive while the caller holds the bank commit lock.
+    /// # Errors
+    /// Propagates database and decoding failures.
+    pub async fn directive_by_name_in(
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        name: &str,
+    ) -> Result<Option<Directive>> {
+        sqlx::query(&format!(
+            "SELECT * FROM {} WHERE bank_id=$1 AND name=$2 ORDER BY created_at,id LIMIT 1",
+            s.qualify("directives")
+        ))
+        .bind(bank)
+        .bind(name)
         .fetch_optional(conn)
         .await
         .map_err(db)?
@@ -2607,13 +2636,15 @@ impl PgStore {
     }
 }
 
-fn page_write_error(error: sqlx::Error) -> Error {
+fn page_write_error(error: sqlx::Error, name: &str) -> Error {
     if error
         .as_database_error()
         .and_then(sqlx::error::DatabaseError::constraint)
         == Some("uq_kp_folder_pagename")
     {
-        Error::Conflict("A page with this name already exists in the folder".into())
+        Error::Conflict(format!(
+            "A page named '{name}' already exists in this folder"
+        ))
     } else {
         db(error)
     }

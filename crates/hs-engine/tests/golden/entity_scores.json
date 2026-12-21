@@ -1,0 +1,112 @@
+[
+  {
+    "left": "acme corporation",
+    "right": "acme corpration",
+    "trigram": 0.7368421052631579,
+    "ratio": 0.967741935483871,
+    "overlap": 0.9,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-01T12:00:00+00:00",
+    "final": 0.953871
+  },
+  {
+    "left": "alice",
+    "right": "alicia",
+    "trigram": 0.4444444444444444,
+    "ratio": 0.7272727272727273,
+    "overlap": 1.0,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-03T12:00:00+00:00",
+    "final": 0.806494
+  },
+  {
+    "left": "wren 🎵",
+    "right": "wren",
+    "trigram": 1.0,
+    "ratio": 0.8,
+    "overlap": 0.5,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-03T12:00:00+00:00",
+    "final": 1.0
+  },
+  {
+    "left": "gpt-4",
+    "right": "gpt 4",
+    "trigram": 1.0,
+    "ratio": 0.8,
+    "overlap": 0.0,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-09T12:00:00+00:00",
+    "final": 1.0
+  },
+  {
+    "left": "café",
+    "right": "cafe",
+    "trigram": 0.42857142857142855,
+    "ratio": 0.75,
+    "overlap": 0.20000000000000004,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-07T12:00:00+00:00",
+    "final": 0.463571
+  },
+  {
+    "left": "東京",
+    "right": "東京都",
+    "trigram": 0.4,
+    "ratio": 0.8,
+    "overlap": 0.6,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": null,
+    "final": 0.58
+  },
+  {
+    "left": "алёна",
+    "right": "алена",
+    "trigram": 0.3333333333333333,
+    "ratio": 0.8,
+    "overlap": 0.5,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-08T12:00:00+00:00",
+    "final": 0.55
+  },
+  {
+    "left": "professor ada lovelace",
+    "right": "prof ada lovelace",
+    "trigram": 0.7083333333333334,
+    "ratio": 0.8717948717948718,
+    "overlap": 0.8,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-01T12:00:00+00:00",
+    "final": 0.875897
+  },
+  {
+    "left": "alice",
+    "right": "alice",
+    "trigram": 1.0,
+    "ratio": 1.0,
+    "overlap": 0.0,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": null,
+    "final": 1.0
+  },
+  {
+    "left": "",
+    "right": "",
+    "trigram": 0.0,
+    "ratio": 1.0,
+    "overlap": 0.0,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": null,
+    "final": 0.5
+  },
+  {
+    "left": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxyz",
+    "right": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxy",
+    "trigram": 0.625,
+    "ratio": 0.9978494623655914,
+    "overlap": 0.2,
+    "last_seen": "2026-06-01T12:00:00+00:00",
+    "event_date": "2026-06-02T12:00:00+00:00",
+    "final": 0.730353
+  }
+]

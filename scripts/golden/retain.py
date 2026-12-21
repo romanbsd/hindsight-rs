@@ -16,6 +16,8 @@ from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from common import check_mode, write_outputs
+
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = ROOT / "hindsight/hindsight-api-slim/hindsight_api/engine"
 ENGINE = ROOT / "crates/hs-engine"
@@ -71,6 +73,7 @@ def corpus():
 
 
 def main():
+    check = check_mode(__doc__)
     namespace = load_definitions()
     schemas = {
         mode: namespace[name].model_json_schema()
@@ -81,7 +84,6 @@ def main():
             ("verbatim", "VerbatimFactExtractionResponse"),
         ]
     }
-    (ENGINE / "src/retain/schemas.json").write_text(json.dumps(schemas, ensure_ascii=False, indent=2) + "\n")
     data = [
         [text, limit, structured, images, namespace["chunk_text"](
             text, limit, structured, max_attachments_per_chunk=images
@@ -89,10 +91,12 @@ def main():
         for text, limit, structured, images in corpus()
     ]
     golden = ENGINE / "tests/golden"
-    golden.mkdir(parents=True, exist_ok=True)
-    (golden / "chunks.json").write_text("\n".join([
-        "[", ",\n".join(json.dumps(row, ensure_ascii=False) for row in data), "]", ""
-    ]))
+    write_outputs({
+        ENGINE / "src/retain/schemas.json": json.dumps(schemas, ensure_ascii=False, indent=2) + "\n",
+        golden / "chunks.json": "\n".join([
+            "[", ",\n".join(json.dumps(row, ensure_ascii=False) for row in data), "]", ""
+        ]),
+    },check)
 
 
 if __name__ == "__main__":

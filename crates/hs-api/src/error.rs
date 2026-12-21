@@ -40,13 +40,15 @@ impl ApiError {
     pub(crate) fn status(&self) -> StatusCode {
         match &self.0 {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Error::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::Validation(_) | Error::ProviderContentPolicy => StatusCode::UNPROCESSABLE_ENTITY,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Replan => StatusCode::CONFLICT,
             Error::Gone(_) => StatusCode::GONE,
             Error::Unauthorized(..) => StatusCode::UNAUTHORIZED,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
-            Error::Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Overloaded(_) | Error::ProviderDeferred { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Error::Cancelled => StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
             Error::Rejected { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)

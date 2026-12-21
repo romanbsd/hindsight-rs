@@ -29,7 +29,6 @@ use std::{
 
 struct Pool {
     observations: Vec<Unit>,
-    sources: HashMap<MemoryId, ConsolidationEvidence>,
     closest: Arc<HashMap<MemoryId, Vec<MemoryId>>>,
     index: Arc<BatchIndex>,
 }
@@ -140,7 +139,7 @@ impl Run<'_> {
         tags: &[String],
         settings: &ScopeSettings,
         final_pass: bool,
-    ) -> BatchResult<RoundDelta> {
+    ) -> BatchResult<(RoundDelta, Vec<MemoryId>)> {
         self.context.check_cancelled()?;
         // A deleted or edited fact must never be represented by an old answer.
         self.engine
@@ -154,62 +153,124 @@ impl Run<'_> {
                     BatchError::Fatal(error)
                 }
             })?;
-        let config = self.config;
-        let zone = &self.zone;
-        let pool = self.pool(facts, tags, config, settings).await?;
-        let cap = if tags.is_empty() || settings.max_observations_per_scope < 0 {
-            None
-        } else if settings.max_observations_per_scope == 0 {
-            Some(0)
-        } else {
-            Some(
-                (settings.max_observations_per_scope
-                    - self
-                        .engine
-                        .store
-                        .consolidation_scope_count(
-                            self.schema,
-                            self.bank,
-                            tags,
-                            settings.max_observations_per_scope,
-                        )
-                        .await?)
-                    .max(0),
-            )
-        };
-        let (
-            Pool {
-                mut observations,
-                closest,
-                index,
-                ..
-            },
-            prompt,
-        ) = self
-            .prepare_prompt(facts, pool, settings, zone, cap)
-            .await?;
         let calls = Calls {
             slot: &self.engine.models.consolidation,
-            config,
+            config: self.config,
             context: self.context,
             permits: &self.engine.llm_slots,
             cpu_slots: &self.engine.cpu_slots,
         };
-        let mut actions = calls
-            .answer(
-                &prompt,
-                &AnswerContext {
-                    facts,
-                    observations: &observations,
-                    closest: &closest,
-                    index: &index,
-                    zone,
-                    no_capacity: cap == Some(0),
-                },
+        let (
+            Pool {
+                mut observations,
+                index,
+                ..
+            },
+            mut actions,
+        ) = self.scope_actions(facts, tags, settings, &calls).await?;
+        let unaddressed = std::mem::take(&mut actions.unaddressed);
+        let mut prepared = self
+            .prepare(facts, tags, &mut observations, &index, actions, &calls)
+            .await?;
+        self.review_actions(&mut prepared).await?;
+        drop(index);
+        let accepted = if unaddressed.is_empty() {
+            std::borrow::Cow::Borrowed(facts)
+        } else {
+            let omitted: HashSet<_> = unaddressed.iter().copied().collect();
+            std::borrow::Cow::Owned(
+                facts
+                    .iter()
+                    .filter(|fact| !omitted.contains(&fact.id))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        if accepted.is_empty() && prepared.writes.is_empty() && prepared.deleted.is_empty() {
+            return Ok((RoundDelta::default(), unaddressed));
+        }
+        let delta = self
+            .apply(
+                &accepted,
+                tags,
+                &observations,
+                prepared,
+                final_pass,
+                settings,
             )
             .await?;
-        drop(prompt);
-        drop(closest);
+        Ok((delta, unaddressed))
+    }
+
+    async fn scope_actions(
+        &self,
+        facts: &[Unit],
+        tags: &[String],
+        settings: &ScopeSettings,
+        calls: &Calls<'_>,
+    ) -> BatchResult<(Pool, Actions)> {
+        let mut pool = self.pool(facts, tags, self.config).await?;
+        let cap = self
+            .scope_capacity(tags, settings.max_observations_per_scope)
+            .await?;
+        let triage = self
+            .triage(
+                facts,
+                &pool.observations,
+                &pool.closest,
+                &pool.index,
+                settings
+                    .observations_mission
+                    .as_ref()
+                    .is_some_and(|mission| !mission.is_empty()),
+            )
+            .await?;
+        let llm_facts = if triage.is_empty() {
+            std::borrow::Cow::Borrowed(facts)
+        } else {
+            std::borrow::Cow::Owned(
+                facts
+                    .iter()
+                    .filter(|fact| !triage.contains_key(&fact.id))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let mut actions = if llm_facts.is_empty() {
+            Actions::default()
+        } else {
+            // The prompt numbers only the facts sent to the writer. Restore
+            // the full index before gathering the triaged and written evidence.
+            let index = if triage.is_empty() {
+                None
+            } else {
+                let llm_index = Arc::new(BatchIndex::new(&llm_facts, &pool.observations));
+                Some(std::mem::replace(&mut pool.index, llm_index))
+            };
+            let (mut prompted, prompt) = self
+                .prepare_prompt(&llm_facts, pool, settings, &self.zone, cap)
+                .await?;
+            let actions = calls
+                .answer(
+                    &prompt,
+                    &AnswerContext {
+                        facts: &llm_facts,
+                        observations: &prompted.observations,
+                        closest: &prompted.closest,
+                        index: &prompted.index,
+                        zone: &self.zone,
+                        no_capacity: cap == Some(0),
+                        scope_tags: tags,
+                    },
+                )
+                .await?;
+            if let Some(index) = index {
+                prompted.index = index;
+            }
+            pool = prompted;
+            actions
+        };
+        super::triage::apply(triage, &mut actions, &pool.observations, &pool.index);
         if let Some(cap) = cap {
             let mut available = usize::try_from(cap).unwrap_or_default();
             actions.writes.retain(|write| {
@@ -223,14 +284,22 @@ impl Run<'_> {
                 }
             });
         }
-        let mut prepared = self
-            .prepare(facts, tags, &mut observations, &index, actions, &calls)
-            .await?;
-        self.review_actions(&mut prepared).await?;
-        drop(index);
-        self.apply(facts, tags, &observations, prepared, final_pass, settings)
-            .await
-            .map_err(BatchError::Fatal)
+        Ok((pool, actions))
+    }
+
+    async fn scope_capacity(&self, tags: &[String], maximum: i64) -> Result<Option<i64>> {
+        if tags.is_empty() || maximum < 0 {
+            Ok(None)
+        } else if maximum == 0 {
+            Ok(Some(0))
+        } else {
+            let count = self
+                .engine
+                .store
+                .consolidation_scope_count(self.schema, self.bank, tags, maximum)
+                .await?;
+            Ok(Some((maximum - count).max(0)))
+        }
     }
 
     async fn review_actions(&self, prepared: &mut Prepared) -> BatchResult<()> {
@@ -287,11 +356,19 @@ impl Run<'_> {
     async fn prepare_prompt(
         &self,
         facts: &[Unit],
-        mut pool: Pool,
+        pool: Pool,
         settings: &ScopeSettings,
         zone: &TimeZone,
         cap: Option<i64>,
     ) -> Result<(Pool, prompt::BatchPrompt)> {
+        let mut seen_sources = HashSet::new();
+        let source_ids: Vec<_> = pool
+            .observations
+            .iter()
+            .flat_map(|unit| unit.source_memory_ids.iter().flatten())
+            .filter_map(|id| seen_sources.insert(*id).then_some(*id))
+            .collect();
+        let sources = self.hydrate_evidence(&source_ids, settings).await?;
         let bytes = facts
             .iter()
             .chain(&pool.observations)
@@ -300,7 +377,7 @@ impl Run<'_> {
                 pool.observations
                     .iter()
                     .flat_map(|unit| unit.source_memory_ids.iter().flatten())
-                    .filter_map(|id| pool.sources.get(id))
+                    .filter_map(|id| sources.get(id))
                     .map(|unit| unit.text.len()),
             )
             .fold(0usize, usize::saturating_add);
@@ -313,13 +390,12 @@ impl Run<'_> {
                     facts,
                     observations: &pool.observations,
                     closest: &pool.closest,
-                    sources: &pool.sources,
+                    sources: &sources,
                     index: &pool.index,
                 },
                 zone,
                 cap,
             )?;
-            pool.sources = HashMap::new();
             return Ok((pool, prompt));
         }
         let facts = facts.to_vec();
@@ -336,13 +412,12 @@ impl Run<'_> {
                     facts: &facts,
                     observations: &pool.observations,
                     closest: &pool.closest,
-                    sources: &pool.sources,
+                    sources: &sources,
                     index: &pool.index,
                 },
                 &zone,
                 cap,
             )?;
-            pool.sources = HashMap::new();
             Ok((pool, prompt))
         })
         .await?
@@ -353,14 +428,12 @@ impl Run<'_> {
         facts: &[Unit],
         tags: &[String],
         config: &HindsightConfig,
-        settings: &ScopeSettings,
     ) -> Result<Pool> {
         let budget = usize::try_from(config.consolidation_max_tokens)
             .map_err(|_| Error::BadRequest("Invalid consolidation token budget".into()))?;
         if budget == 0 {
             return Ok(Pool {
                 observations: Vec::new(),
-                sources: HashMap::new(),
                 closest: Arc::default(),
                 index: Arc::new(BatchIndex::new(facts, &[])),
             });
@@ -428,17 +501,9 @@ impl Run<'_> {
                 select_pool(fact_ids, hits, by_id, encoding, budget)
             })
             .await?;
-        let mut seen_sources = HashSet::new();
-        let source_ids: Vec<_> = observations
-            .iter()
-            .flat_map(|unit| unit.source_memory_ids.iter().flatten())
-            .filter_map(|id| seen_sources.insert(*id).then_some(*id))
-            .collect();
-        let sources = self.hydrate_evidence(&source_ids, settings).await?;
         let index = Arc::new(BatchIndex::new(facts, &observations));
         Ok(Pool {
             observations,
-            sources,
             index,
             closest: Arc::new(closest),
         })
@@ -901,7 +966,12 @@ fn select_pool(
                 ordered.push(id);
             }
         }
-        closest.insert(fact, kept.into_iter().take(3).collect());
+        closest.insert(
+            fact,
+            kept.into_iter()
+                .take(super::triage::MAX_CANDIDATES)
+                .collect(),
+        );
     }
     let observations = ordered
         .into_iter()
@@ -1261,6 +1331,7 @@ mod tests {
                         is_merge: true,
                     },
                 ],
+                ..Default::default()
             },
             &rows,
             &BatchIndex::new(&[], &rows).observations,

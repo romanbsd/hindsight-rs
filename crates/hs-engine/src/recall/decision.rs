@@ -63,6 +63,11 @@ impl MemoryEngine {
                             );
                             RankingOutput::Model(self.cross_encoder(items, params).await?)
                         }
+                        Err(Error::Rejected { status, reason }) => {
+                            return Err(Error::Upstream(format!(
+                                "Decision provider returned HTTP {status}: {reason}"
+                            )));
+                        }
                         Err(error) => return Err(error),
                     }
                 } else {
@@ -239,14 +244,14 @@ struct RankedVector<'a> {
     date: Option<jiff::civil::Date>,
     vector: &'a [f32],
     norm_sq: OnceCell<f64>,
-    score: f32,
+    score: f64,
 }
 
 type DecisionIdentity = (MemoryId, FactType, Option<jiff::civil::Date>);
 
 /// A vector is useful only if another eligible candidate has the same type
 /// and compatible date. An absent date matches every date of that type.
-fn eligible_vector_ids(identities: &[DecisionIdentity], scores: Option<&[f32]>) -> Vec<MemoryId> {
+fn eligible_vector_ids(identities: &[DecisionIdentity], scores: Option<&[f64]>) -> Vec<MemoryId> {
     let active =
         |index| scores.is_none_or(|scores| scores.get(index).is_some_and(|&score| score > 0.0));
     let mut types = HashMap::<FactType, (usize, bool)>::new();
@@ -282,7 +287,7 @@ fn eligible_vector_ids(identities: &[DecisionIdentity], scores: Option<&[f32]>) 
 
 fn ranked_vectors<'a>(
     identities: &[DecisionIdentity],
-    scores: &[f32],
+    scores: &[f64],
     vectors: &'a HashMap<MemoryId, Vec<f32>>,
 ) -> Vec<RankedVector<'a>> {
     let mut ranked: Vec<_> = identities
@@ -311,7 +316,7 @@ fn ranked_vectors<'a>(
 /// Pick similar pairs in score order, using one squared norm per candidate.
 fn repeat_pairs(
     identities: &[DecisionIdentity],
-    scores: &[f32],
+    scores: &[f64],
     vectors: &HashMap<MemoryId, Vec<f32>>,
 ) -> Vec<(usize, usize)> {
     let ranked = ranked_vectors(identities, scores, vectors);
@@ -420,7 +425,7 @@ mod tests {
         vectors.remove(&identities[0].0);
         vectors.insert(identities[1].0, vec![1.0]);
         let mut scores = vec![1.0; identities.len()];
-        scores[2] = f32::NAN;
+        scores[2] = f64::NAN;
         scores[3] = 0.0;
         let pairs = repeat_pairs(&identities, &scores, &vectors);
         let expected: Vec<_> = (4..20)
@@ -432,7 +437,7 @@ mod tests {
 
     struct DedupFixture {
         identities: Vec<(MemoryId, FactType, Option<jiff::civil::Date>)>,
-        scores: Vec<f32>,
+        scores: Vec<f64>,
         vectors: HashMap<MemoryId, Vec<f32>>,
     }
 

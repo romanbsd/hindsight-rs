@@ -23,6 +23,17 @@ use wiremock::{
     matchers::{method, path},
 };
 
+fn reflect_mock_reply(request: &wiremock::Request, finished: &Value) -> ResponseTemplate {
+    let body: Value = request.body_json().unwrap();
+    let mut reply = finished.clone();
+    if body["response_format"]["json_schema"]["name"] == "recall" {
+        reply["choices"][0]["message"] =
+            json!({"role":"assistant","content":json!({"query":"compiler"}).to_string()});
+        reply["choices"][0]["finish_reason"] = json!("stop");
+    }
+    ResponseTemplate::new(200).set_body_json(reply)
+}
+
 async fn server(
     fixture: &common::Fixture,
 ) -> (
@@ -262,8 +273,8 @@ async fn tool_catalog_and_engine_lifecycle() {
     let reply = json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":json!({"call":{"name":"done","arguments":{"answer":"Stored fact.","answer_found":true}}}).to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
-        .expect(1)
+        .respond_with(move |request: &wiremock::Request| reflect_mock_reply(request, &reply))
+        .expect(2)
         .mount(&provider)
         .await;
     let fixture = common::fixture_with(|config| {
@@ -730,7 +741,7 @@ async fn trace_only_preserves_directives_and_provider_inputs() {
     });
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .respond_with(move |request: &wiremock::Request| reflect_mock_reply(request, &reply))
         .mount(&provider)
         .await;
     let fixture = common::fixture_with(|config| {
@@ -781,11 +792,13 @@ async fn trace_only_preserves_directives_and_provider_inputs() {
     normalize_trace(&mut trace);
     assert_eq!(full, trace);
     let requests = provider.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
-    let full_input: Value = requests[0].body_json().unwrap();
-    let trace_input: Value = requests[1].body_json().unwrap();
-    assert_eq!(full_input["messages"], trace_input["messages"]);
-    assert_eq!(full_input["tools"], trace_input["tools"]);
+    assert_eq!(requests.len(), 4);
+    for turn in 0..2 {
+        let full_input: Value = requests[turn].body_json().unwrap();
+        let trace_input: Value = requests[turn + 2].body_json().unwrap();
+        assert_eq!(full_input["messages"], trace_input["messages"]);
+        assert_eq!(full_input["tools"], trace_input["tools"]);
+    }
 
     let mut full_times = Vec::new();
     let mut trace_times = Vec::new();

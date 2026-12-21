@@ -19,6 +19,8 @@ from fastmcp import Client, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, field_validator, model_validator
 
+from common import write_outputs
+
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "hindsight/hindsight-api-slim/hindsight_api"
 
@@ -156,11 +158,7 @@ def main():
     files[ROOT / "crates/hs-api/src/mcp/descriptions.rs"] = descriptions
     for tool in result["multi"]:
         files[ROOT / "prompts" / f"mcp__{tool['name']}.txt"] = tool["description"] + "\n"
-    for path, content in files.items():
-        if args.check:
-            assert path.read_text() == content, f"Reference changed: {path.relative_to(ROOT)}"
-        else:
-            path.write_text(content)
+    write_outputs(files,args.check)
     print("Captured " + ", ".join(f"{mode}: {len(tools)}" for mode, tools in result.items()))
 
 

@@ -454,7 +454,7 @@ impl PgStore {
         bank: &str,
         request: &ConsolidationTask,
     ) -> Result<OperationId> {
-        Self::enqueue_consolidation_result_in(tx, s, bank, request)
+        Self::enqueue_consolidation_result_in(tx, s, bank, request, false)
             .await
             .map(|result| result.0)
     }
@@ -468,11 +468,34 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
         request: &ConsolidationTask,
+        join_running: bool,
     ) -> Result<(OperationId, bool)> {
+        #[derive(sqlx::FromRow)]
+        struct ExistingConsolidation {
+            operation_id: OperationId,
+            task_payload: Option<Json<Value>>,
+            serialization_key: Option<String>,
+            processing: bool,
+        }
         let table = s.qualify("async_operations");
-        let existing: Option<(OperationId, Option<Json<Value>>, Option<String>)> = sqlx::query_as(&format!("SELECT operation_id,task_payload,serialization_key FROM {table} WHERE bank_id=$1 AND operation_type='consolidation' AND status='pending' AND NOT coalesce(task_payload ? 'round_outcome',false) ORDER BY created_at,operation_id LIMIT 1 FOR UPDATE"))
-            .bind(bank).fetch_optional(&mut **tx).await.map_err(db)?;
-        if let Some((id, payload, key)) = existing {
+        // Only external full-bank manual requests may join another manual sweep.
+        // In-flight continuation tasks must still create or merge a pending successor.
+        let join_running = join_running
+            && request.caller_requested
+            && request.observation_scopes.is_none()
+            && request.pending_refresh_tags.is_empty();
+        let existing: Option<ExistingConsolidation> = sqlx::query_as(&format!("SELECT operation_id,task_payload,serialization_key,status='processing' AS processing FROM {table} WHERE bank_id=$1 AND operation_type='consolidation' AND task_payload IS NOT NULL AND NOT coalesce(task_payload ? 'round_outcome',false) AND (status='pending' OR ($2 AND status='processing' AND coalesce(task_payload->>'caller_requested','false')='true' AND coalesce(task_payload->'observation_scopes','null'::jsonb)='null'::jsonb)) ORDER BY (status='pending') DESC,created_at,operation_id LIMIT 1 FOR UPDATE"))
+            .bind(bank).bind(join_running).fetch_optional(&mut **tx).await.map_err(db)?;
+        if let Some(ExistingConsolidation {
+            operation_id: id,
+            task_payload: payload,
+            serialization_key: key,
+            processing,
+        }) = existing
+        {
+            if processing {
+                return Ok((id, true));
+            }
             let mut task: ConsolidationTask = payload
                 .as_ref()
                 .map_or_else(

@@ -442,7 +442,7 @@ pub(super) fn apply_scores(
         let score = if passthrough {
             1.0 - 0.9 * index as f64 / denominator
         } else {
-            f64::from(scores[index])
+            scores[index]
         };
         index += 1;
         if (decision && score <= 0.0)
@@ -938,3 +938,7 @@ mod tests {
         assert_eq!(items[0].fused.scores.r#final, 1.0);
     }
 }
+
+#[cfg(test)]
+#[path = "rank_golden.rs"]
+mod golden;

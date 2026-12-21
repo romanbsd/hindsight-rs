@@ -8,6 +8,7 @@ pub mod ext;
 pub mod files;
 pub mod knowledge;
 mod llm_health;
+mod provider_health;
 pub mod reembed;
 pub mod sessions;
 mod telemetry;

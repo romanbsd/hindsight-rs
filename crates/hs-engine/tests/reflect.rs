@@ -143,6 +143,12 @@ fn call(name: &str, arguments: Value) -> Value {
 fn done(text: &str) -> Value {
     call("done", json!({"answer":text,"answer_found":true}))
 }
+fn recall_search() -> Value {
+    call("recall", json!({"query":"compiler"}))
+}
+fn observation_search() -> Value {
+    call("search_observations", json!({"query":"compiler"}))
+}
 fn request(query: &str) -> ReflectRequest {
     serde_json::from_value(json!({"query":query,"include":{"facts":{},"tool_calls":{}}})).unwrap()
 }
@@ -339,13 +345,13 @@ async fn forced_page_search_and_read_exclusion() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
-async fn invalid_done_closing_fallback_length_and_structured_error() {
+async fn malformed_closing_fallback_length_and_structured_error() {
     let provider = MockServer::start().await;
     script(
         &provider,
         vec![
-            done(""),
-            json!({"answer":""}),
+            recall_search(),
+            json!("not a tool call"),
             json!("This is a very long answer that goes beyond the visible budget."),
             json!("Short answer."),
             json!({"wrong":true}),
@@ -390,9 +396,17 @@ async fn invalid_done_closing_fallback_length_and_structured_error() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
-async fn immediate_done_include_options_and_validation() {
+async fn forced_empty_searches_include_options_and_validation() {
     let provider = MockServer::start().await;
-    script(&provider, vec![done("Nothing further.")]).await;
+    script(
+        &provider,
+        vec![
+            observation_search(),
+            recall_search(),
+            done("Nothing further."),
+        ],
+    )
+    .await;
     let (engine, store, ctx) = fixture(&provider, json!({})).await;
     let s = Schema::from_context(&ctx).unwrap();
     directive(&store, &s, "Tagged", Some(vec!["tag".into()]), true).await;
@@ -414,6 +428,106 @@ async fn immediate_done_include_options_and_validation() {
         engine.reflect("bank", req, &ctx).await,
         Err(Error::BadRequest(_))
     ));
+    clean(&store, &ctx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn fresh_pages_release_the_lower_ladder_only_within_low_and_mid_budgets() {
+    let provider = MockServer::start().await;
+    let search_page = call("search_mental_models", json!({"query":"compiler"}));
+    script(
+        &provider,
+        vec![
+            search_page.clone(),
+            done("Compiler evidence."),
+            search_page.clone(),
+            done("Compiler evidence."),
+            search_page,
+            observation_search(),
+            recall_search(),
+            done("Compiler evidence."),
+        ],
+    )
+    .await;
+    let (engine, store, ctx) = fixture(&provider, json!({})).await;
+    let s = Schema::from_context(&ctx).unwrap();
+    store
+        .upsert_mental_model(&s, &page("compiler", &[], "Compiler evidence."))
+        .await
+        .unwrap();
+    for (budget, expected) in [
+        (hs_core::types::Budget::Low, vec!["search_mental_models"]),
+        (hs_core::types::Budget::Mid, vec!["search_mental_models"]),
+        (
+            hs_core::types::Budget::High,
+            vec!["search_mental_models", "search_observations", "recall"],
+        ),
+    ] {
+        let mut req = request("Compiler");
+        req.budget = budget;
+        let answer = engine.reflect("bank", req, &ctx).await.unwrap();
+        assert_eq!(answer.text, "Compiler evidence.");
+        assert_eq!(answer.based_on.unwrap().mental_models[0].id, "compiler");
+        let trace = answer.trace.unwrap();
+        assert_eq!(
+            trace
+                .tool_calls
+                .iter()
+                .map(|call| call.tool.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    clean(&store, &ctx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn missing_done_is_reasked_once_and_text_only_initial_turn_fails() {
+    let provider = MockServer::start().await;
+    script(
+        &provider,
+        vec![
+            json!("I think the compiler works."),
+            observation_search(),
+            recall_search(),
+            call("done", json!({"answer_found":true})),
+            done("The compiler works."),
+            observation_search(),
+            recall_search(),
+            done(""),
+            done(""),
+        ],
+    )
+    .await;
+    let (engine, store, ctx) = fixture(&provider, json!({})).await;
+    let error = engine
+        .reflect("bank", request("Compiler"), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    for expected in [
+        "produced no usable call during initial tool selection",
+        "tool_choice=",
+        "finish_reason=",
+        "I think the compiler works.",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let answer = engine
+        .reflect("bank", request("Compiler"), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(answer.text, "The compiler works.");
+    let requests = provider.received_requests().await.unwrap();
+    assert!(String::from_utf8_lossy(&requests[4].body).contains("Result of `done`"));
+    let error = engine
+        .reflect("bank", request("Compiler"), &ctx)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("returned no answer"));
+    assert_eq!(provider.received_requests().await.unwrap().len(), 9);
     clean(&store, &ctx).await;
 }
 
@@ -451,16 +565,24 @@ async fn mixed_terminal_batch_retains_recall_trace_and_new_citations() {
         let provider = MockServer::start().await;
         let done = json!({"answer":"The compiler is Rust [f1].", "answer_found":false,"memory_ids":["f1"]}).to_string();
         let recall = json!({"query":"compiler","max_tokens":1000}).to_string();
+        let calls = AtomicUsize::new(0);
         Mock::given(method("POST")).and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            .respond_with(move |_: &Request| if calls.fetch_add(1, Ordering::Relaxed)==0 {
+                completion(&call("search_mental_models", json!({"query":"compiler"})).to_string())
+            } else { ResponseTemplate::new(200).set_body_json(json!({
                 "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
                 "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
                     {"id":"done","type":"function","function":{"name":"done","arguments":done}},
                     {"id":"recall","type":"function","function":{"name":"recall","arguments":recall}}
                 ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
-            }))).expect(1).mount(&provider).await;
+            })) }).expect(2).mount(&provider).await;
         let (engine, store, ctx) = fixture(&provider, json!({"enable_observations":false})).await;
         let id = retain(&engine, &ctx, "compiler", "The compiler is Rust.", &[]).await;
+        let schema = Schema::from_context(&ctx).unwrap();
+        store
+            .upsert_mental_model(&schema, &page("overview", &[], "Compiler overview."))
+            .await
+            .unwrap();
         let mut req = request("Compiler");
         req.include.tool_calls.as_mut().unwrap().output = raw_output;
         if !citations {
@@ -477,15 +599,16 @@ async fn mixed_terminal_batch_retains_recall_trace_and_new_citations() {
         }
         assert_eq!(result.trace.is_some(), traced);
         if let Some(trace) = result.trace {
-            assert_eq!(trace.llm_calls.len(), 1);
-            assert_eq!(trace.tool_calls.len(), 1);
-            assert_eq!(trace.tool_calls[0].tool, "recall");
-            assert_eq!(trace.tool_calls[0].output.is_some(), raw_output);
-            if let Some(output) = &trace.tool_calls[0].output {
+            assert_eq!(trace.llm_calls.len(), 2);
+            assert_eq!(trace.tool_calls.len(), 2);
+            assert_eq!(trace.tool_calls[1].tool, "recall");
+            assert_eq!(trace.tool_calls[1].output.is_some(), raw_output);
+            if let Some(output) = &trace.tool_calls[1].output {
                 assert_eq!(output["memories"][0]["id"], id.to_string());
+                assert_eq!(trace.tool_calls[0].tool, "search_mental_models");
             }
         }
-        assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+        assert_eq!(provider.received_requests().await.unwrap().len(), 2);
         clean(&store, &ctx).await;
     }
 }
@@ -501,23 +624,30 @@ async fn terminal_expansion_preserves_source_uuid_visibility_with_and_without_ra
         let source_id = Uuid::new_v4();
         let content = format!("Source evidence {source_id}.");
         replace_source_fixture_text(&store, &schema, "compiler", &content).await;
+        store
+            .upsert_mental_model(&schema, &page("overview", &[], "Compiler overview."))
+            .await
+            .unwrap();
         let expand = json!({"memory_ids":[id.to_string()],"depth":"document"}).to_string();
         let answer = format!("Source evidence {source_id} [f1].");
         let done = json!({"answer":answer,"memory_ids":["f1"],"answer_found":true}).to_string();
+        let calls = AtomicUsize::new(0);
         Mock::given(method("POST")).and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            .respond_with(move |_: &Request| if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                completion(&call("search_mental_models", json!({"query":"compiler"})).to_string())
+            } else { ResponseTemplate::new(200).set_body_json(json!({
                 "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
                 "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
                     {"id":"expand","type":"function","function":{"name":"expand","arguments":expand}},
                     {"id":"done","type":"function","function":{"name":"done","arguments":done}}
                 ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
-            }))).expect(1).mount(&provider).await;
+            })) }).expect(2).mount(&provider).await;
         let mut req = request("Compiler");
         req.include.tool_calls.as_mut().unwrap().output = raw_output;
         let result = engine.reflect("bank", req, &ctx).await.unwrap();
         assert_eq!(result.text, format!("Source evidence {source_id} [{id}]."));
         assert_eq!(result.based_on.unwrap().memories[0].id, id);
-        let tool = &result.trace.unwrap().tool_calls[0];
+        let tool = &result.trace.unwrap().tool_calls[1];
         assert_eq!(tool.output.is_some(), raw_output);
         if let Some(output) = &tool.output {
             assert_eq!(output["results"][0]["document"]["full_text"], content);
@@ -534,7 +664,10 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
     let provider = MockServer::start().await;
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(move |_: &Request| {
-        if attempts.fetch_add(1,std::sync::atomic::Ordering::Relaxed) == 0 {
+        match attempts.fetch_add(1,std::sync::atomic::Ordering::Relaxed) {
+        0 => completion(&observation_search().to_string()),
+        1 => completion(&recall_search().to_string()),
+        2 => {
             ResponseTemplate::new(200).set_body_json(json!({
                 "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
                 "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
@@ -543,8 +676,10 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
                     {"id":"duplicate","type":"function","function":{"name":"recall","arguments":"{\"query\":\"compiler\",\"reason\":\"Verify a different reasoning note\"}"}}
                 ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
             }))
-        } else { completion(&call("done",json!({"answer":"The compiler is Rust.","memory_ids":["f1"],"observation_ids":["o1"],"answer_found":true})).to_string()) }
-    }).expect(2).mount(&provider).await;
+        }
+        _ => completion(&call("done",json!({"answer":"The compiler is Rust.","memory_ids":["f1"],"observation_ids":["o1"],"answer_found":true})).to_string())
+        }
+    }).expect(4).mount(&provider).await;
     let embedder = Arc::new(Embeddings {
         calls: AtomicUsize::new(0),
         delay: Duration::from_millis(10),
@@ -579,24 +714,25 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
     req.tags = Some(vec!["team".into()]);
     let answer = engine.reflect("bank", req, &ctx).await.unwrap();
     let trace = answer.trace.unwrap();
-    assert_eq!(trace.tool_calls.len(), 3);
+    assert_eq!(trace.tool_calls.len(), 5);
     assert_eq!(
-        trace.tool_calls[2].input["reason"],
+        trace.tool_calls[4].input["reason"],
         "Verify a different reasoning note"
     );
     assert_eq!(
-        trace.tool_calls[0].started_at_ms,
-        trace.tool_calls[2].started_at_ms
+        trace.tool_calls[2].started_at_ms,
+        trace.tool_calls[4].started_at_ms
     );
     assert_eq!(
-        trace.tool_calls[0].duration_ms,
-        trace.tool_calls[2].duration_ms
+        trace.tool_calls[2].duration_ms,
+        trace.tool_calls[4].duration_ms
     );
     assert!(
         trace
             .tool_calls
             .iter()
-            .all(|call| call.iteration == 1 && call.output.is_none())
+            .skip(2)
+            .all(|call| call.iteration == 3 && call.output.is_none())
     );
     let mut cited = answer
         .based_on
@@ -610,7 +746,7 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
     expected.sort_unstable();
     assert_eq!(cited, expected);
     let turns = provider.received_requests().await.unwrap();
-    let history = String::from_utf8_lossy(&turns[1].body);
+    let history = String::from_utf8_lossy(&turns[3].body);
     assert!(
         history.contains("source_facts")
             && history.contains("slightly_stale")
@@ -660,7 +796,7 @@ async fn closing_and_fallback_synthesis_keep_recovered_evidence() {
             call("done", json!({"answer":"No answer.","answer_found":false})),
             json!({"answer":"Compiler works.","answer_found":true,"memory_ids":["f1"]}),
             json!({"not_a_call":true}),
-            json!({"answer":"No answer.","answer_found":false}),
+            json!("not a tool call"),
             json!("Compiler works."),
         ],
     )
@@ -749,6 +885,7 @@ async fn large_expansion_projection_preserves_packed_source_trace_and_citation()
     script(
         &provider,
         vec![
+            recall_search(),
             call(
                 "expand",
                 json!({"memory_ids":[fact.to_string()],"depth":"document"}),
@@ -767,7 +904,7 @@ async fn large_expansion_projection_preserves_packed_source_trace_and_citation()
     assert_eq!(result.text, "The compiler works.");
     assert_eq!(result.based_on.unwrap().memories[0].id, fact);
     let trace = result.trace.unwrap();
-    let expansion = &trace.tool_calls[0].output.as_ref().unwrap()["results"][0];
+    let expansion = &trace.tool_calls[1].output.as_ref().unwrap()["results"][0];
     assert_eq!(expansion["document"]["full_text"], content);
     assert_eq!(expansion["chunk"]["text"], content);
     assert_eq!(expansion["memory"]["id"], fact.to_string());
@@ -972,10 +1109,15 @@ async fn document_mode_uses_refresh_slot_and_validates_requests() {
     let provider = MockServer::start().await;
     script(
         &provider,
-        vec![call(
-            "done",
-            json!({"markdown":"## Compiler\n\nRust builds packages.","answer_found":true}),
-        )],
+        vec![
+            observation_search(),
+            call(
+                "done",
+                json!({"markdown":"## Compiler\n\nRust builds packages.","answer":"Unused alternate answer.","answer_found":true}),
+            ),
+            observation_search(),
+            done("A provider used the ordinary answer field."),
+        ],
     )
     .await;
     let (engine, store, ctx) = fixture(
@@ -1007,8 +1149,10 @@ async fn document_mode_uses_refresh_slot_and_validates_requests() {
     req.answer_as_document = true;
     req.exclude_mental_models = true;
     req.budget = hs_core::types::Budget::High;
-    let answer = engine.reflect("new-bank", req, &ctx).await.unwrap();
+    let answer = engine.reflect("new-bank", req.clone(), &ctx).await.unwrap();
     assert_eq!(answer.text, "## Compiler\n\nRust builds packages.");
+    let answer = engine.reflect("new-bank", req, &ctx).await.unwrap();
+    assert_eq!(answer.text, "A provider used the ordinary answer field.");
     let requests = provider.received_requests().await.unwrap();
     let body = String::from_utf8_lossy(&requests[0].body);
     assert!(body.contains("Europe/Paris") && body.contains("Markdown Document"));
@@ -1061,6 +1205,7 @@ async fn exhausted_page_reads_still_include_empty_content_and_report_omissions()
     let provider = MockServer::start().await;
     script(&provider, vec![
         json!({"query":"compiler","max_results":1}),
+        observation_search(), recall_search(),
         call("read_mental_models", json!({"mental_model_ids":["first","second","third","missing","fourth","fifth","empty"],"max_tokens":1000})),
         call("done", json!({"answer":"Read the compiler page.","mental_model_ids":["first","empty"],"answer_found":true})),
     ]).await;
@@ -1082,7 +1227,7 @@ async fn exhausted_page_reads_still_include_empty_content_and_report_omissions()
         .await
         .unwrap();
     let trace = result.trace.unwrap();
-    let output = trace.tool_calls[1].output.as_ref().unwrap();
+    let output = trace.tool_calls[3].output.as_ref().unwrap();
     assert_eq!(
         output["not_read"],
         json!(["second", "third", "missing", "fourth", "fifth"])
@@ -1095,10 +1240,10 @@ async fn exhausted_page_reads_still_include_empty_content_and_report_omissions()
             .iter()
             .map(|page| page.id.as_str())
             .collect::<Vec<_>>(),
-        ["first", "empty"]
+        ["empty", "first"]
     );
-    assert_eq!(pages[0].text, content);
-    assert_eq!(pages[1].text, "");
+    assert_eq!(pages[0].text, "");
+    assert_eq!(pages[1].text, content);
     clean(&store, &ctx).await;
 }
 
@@ -1177,6 +1322,8 @@ async fn uncited_pages_and_unusable_schema_preserve_reasoning_and_raw_traces() {
             &provider,
             vec![
                 json!({"query":"compiler","max_results":3}),
+                observation_search(),
+                recall_search(),
                 call(
                     "read_mental_models",
                     json!({"mental_model_ids":["first","second","empty"],"max_tokens":1000}),
@@ -1211,10 +1358,10 @@ async fn uncited_pages_and_unusable_schema_preserve_reasoning_and_raw_traces() {
                 .contains("declares no properties")
         );
         let trace = result.trace.unwrap();
-        assert_eq!(trace.llm_calls.len(), 3);
-        assert_eq!(trace.tool_calls.len(), 2);
-        assert_eq!(trace.tool_calls[1].output.is_some(), raw_output);
-        if let Some(output) = &trace.tool_calls[1].output {
+        assert_eq!(trace.llm_calls.len(), 5);
+        assert_eq!(trace.tool_calls.len(), 4);
+        assert_eq!(trace.tool_calls[3].output.is_some(), raw_output);
+        if let Some(output) = &trace.tool_calls[3].output {
             assert_eq!(output["not_read"], json!(["second"]));
             assert_eq!(
                 output["mental_models"][0]["content"],
@@ -1223,8 +1370,8 @@ async fn uncited_pages_and_unusable_schema_preserve_reasoning_and_raw_traces() {
             assert_eq!(output["mental_models"][1]["content"], "");
         }
         let requests = provider.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 3);
-        let final_turn = String::from_utf8_lossy(&requests[2].body);
+        assert_eq!(requests.len(), 5);
+        let final_turn = String::from_utf8_lossy(&requests[4].body);
         assert!(final_turn.contains("not_read") && final_turn.contains("second"));
         clean(&store, &ctx).await;
     }
@@ -1237,6 +1384,8 @@ async fn visible_length_is_enforced_when_rewrite_ignores_limit() {
     script(
         &provider,
         vec![
+            observation_search(),
+            recall_search(),
             done("The compiler builds the entire package."),
             json!("The compiler builds packages."),
             json!("The compiler builds."),
@@ -1249,7 +1398,7 @@ async fn visible_length_is_enforced_when_rewrite_ignores_limit() {
     let answer = engine.reflect("bank", req, &ctx).await.unwrap();
     assert_ne!(answer.text, "");
     assert!(hs_core::tokens::Encoding::default().count(&answer.text) <= 2);
-    assert_eq!(answer.trace.unwrap().llm_calls.len(), 3);
+    assert_eq!(answer.trace.unwrap().llm_calls.len(), 5);
     let requests = provider.received_requests().await.unwrap();
     assert!(String::from_utf8_lossy(&requests[0].body).contains("Keep the answer under 2 tokens"));
     clean(&store, &ctx).await;
@@ -1260,7 +1409,17 @@ async fn visible_length_is_enforced_when_rewrite_ignores_limit() {
 async fn large_initial_prompt_and_terminal_answer_keep_provenance_and_length() {
     let provider = MockServer::start().await;
     let text = "Compiler evidence and provenance. ".repeat(10_000);
-    script(&provider, vec![done(&text), json!(text), json!(text)]).await;
+    script(
+        &provider,
+        vec![
+            observation_search(),
+            recall_search(),
+            done(&text),
+            json!(text),
+            json!(text),
+        ],
+    )
+    .await;
     let (engine, store, ctx) =
         fixture(&provider, json!({"reflect_max_context_tokens":1_000_000})).await;
     let s = Schema::from_context(&ctx).unwrap();
@@ -1294,7 +1453,7 @@ async fn large_initial_prompt_and_terminal_answer_keep_provenance_and_length() {
     let based_on = response.based_on.unwrap();
     assert_eq!(based_on.directives[0].id, directive_id.to_string());
     assert_eq!(based_on.directives[0].content, text);
-    assert_eq!(response.trace.unwrap().llm_calls.len(), 3);
+    assert_eq!(response.trace.unwrap().llm_calls.len(), 5);
     let calls = provider.received_requests().await.unwrap();
     let initial = String::from_utf8_lossy(&calls[0].body);
     assert!(initial.contains(&text));
@@ -1309,10 +1468,11 @@ async fn repeated_queries_reuse_embeddings_in_one_reflect() {
     script(
         &provider,
         vec![
-            call("recall", json!({"query":"compiler"})),
             call("search_observations", json!({"query":"compiler"})),
             call("recall", json!({"query":"compiler"})),
+            call("recall", json!({"query":"compiler"})),
             done("The compiler works."),
+            observation_search(),
             call("recall", json!({"query":"compiler"})),
             done("The compiler works."),
         ],

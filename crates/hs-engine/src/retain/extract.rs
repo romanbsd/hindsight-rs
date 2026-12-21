@@ -464,11 +464,12 @@ impl Extractor<'_> {
                 () = self.ctx.cancel.cancelled() => return Err(Error::Cancelled),
                 result = async {
                     let _permit = self.permits.acquire().await.map_err(|_| Error::Cancelled)?;
-                    hs_models::llm::model_call(model, "retain_extract_facts", request).await.map_err(|err| Error::Other(anyhow::Error::new(err).context("Retain completion failed")))
+                    hs_models::llm::model_call(model, "retain_extract_facts", request).await.map_err(hs_models::llm::classify_provider_error)
                 } => result?,
             };
             drop(wire_charge);
             merge_usage(usage, token_usage(&response.usage));
+            hs_models::llm::completion_policy(&response)?;
             if response.finish_reason() == Some(FinishReason::Length) {
                 return Ok(None);
             }

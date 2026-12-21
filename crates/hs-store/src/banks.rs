@@ -13,7 +13,7 @@ use sqlx::{PgConnection, Row, postgres::PgRow, types::Json};
 use uuid::Uuid;
 
 use crate::{
-    Page, Paged, PgFactType, PgStore, Schema, db,
+    Page, Paged, PgFactType, PgStore, PgTx, Schema, db,
     types::{json, moment, optional_moment},
     vectors,
 };
@@ -137,12 +137,25 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
     ) -> Result<Option<hs_core::config::BankProfile>> {
+        self.get_bank_profile_with_identity(s, bank, None).await
+    }
+
+    /// Read the prompt profile, optionally fencing it to an existing bank incarnation.
+    /// # Errors
+    /// Propagates database or row decoding errors.
+    pub async fn get_bank_profile_with_identity(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        identity: Option<Uuid>,
+    ) -> Result<Option<hs_core::config::BankProfile>> {
         let mut conn = self.acquire().await?;
         sqlx::query(&format!(
-            "SELECT bank_id,name,disposition,mission FROM {} WHERE bank_id=$1",
+            "SELECT bank_id,name,disposition,mission FROM {} WHERE bank_id=$1 AND ($2::uuid IS NULL OR internal_id=$2)",
             s.qualify("banks")
         ))
         .bind(bank)
+        .bind(identity)
         .fetch_optional(&mut *conn)
         .await
         .map_err(db)?
@@ -185,6 +198,31 @@ impl PgStore {
         bank: &str,
         defaults: &BankDefaults,
     ) -> Result<(Bank, bool)> {
+        self.ensure_bank_in_with_template(conn, s, bank, defaults, true)
+            .await
+    }
+
+    // A bank restore replays the source's settings and definitions, so it must
+    // start with an empty override map even if the operator configured defaults.
+    pub(crate) async fn ensure_restore_bank_in(
+        &self,
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        defaults: &BankDefaults,
+    ) -> Result<(Bank, bool)> {
+        self.ensure_bank_in_with_template(conn, s, bank, defaults, false)
+            .await
+    }
+
+    async fn ensure_bank_in_with_template(
+        &self,
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        defaults: &BankDefaults,
+        template: bool,
+    ) -> Result<(Bank, bool)> {
         // Existing rows may predate the ID rules. PostgreSQL cannot store a NUL,
         // so reject that case before looking for an existing row.
         if bank.contains('\0') {
@@ -200,8 +238,8 @@ impl PgStore {
         let banks = s.qualify("banks");
         let aliases = s.qualify("bank_aliases");
         let row = sqlx::query(&format!(
-            "INSERT INTO {banks} (bank_id, name, disposition, mission)
-             SELECT $1, $2, $3, $4
+            "INSERT INTO {banks} (bank_id, name, disposition, mission, config)
+             SELECT $1, $2, $3, $4, $5
              WHERE NOT EXISTS (SELECT 1 FROM {aliases} WHERE alias = $1)
              ON CONFLICT (bank_id) DO NOTHING RETURNING *",
         ))
@@ -209,6 +247,11 @@ impl PgStore {
         .bind(defaults.name.as_deref().unwrap_or(bank))
         .bind(Json(defaults.disposition))
         .bind(&defaults.mission)
+        .bind(Json(if template {
+            self.initial_bank_overrides().cloned().unwrap_or_default()
+        } else {
+            JsonObject::new()
+        }))
         .fetch_optional(&mut *conn)
         .await
         .map_err(db)?;
@@ -225,6 +268,43 @@ impl PgStore {
             .await?
             .ok_or_else(|| Error::Conflict(format!("'{bank}' is an alias of another bank")))?;
         Ok((existing, false))
+    }
+
+    /// Ensure a bank during a normal write, or fence a default-template write to its creation receipt.
+    /// # Errors
+    /// Rejects a stale template receipt and propagates storage errors.
+    pub async fn ensure_bank_for_context_in(
+        &self,
+        conn: &mut PgConnection,
+        s: &Schema<'_>,
+        bank: &str,
+        defaults: &BankDefaults,
+        ctx: &RequestContext,
+    ) -> Result<(Bank, bool)> {
+        if let Some((template_bank, identity)) = &ctx.template_bank_identity {
+            if template_bank != bank {
+                return Err(Error::Forbidden(
+                    "Template receipt belongs to another bank".into(),
+                ));
+            }
+            let row = sqlx::query(&format!(
+                "SELECT * FROM {} WHERE bank_id=$1 AND internal_id=$2 FOR KEY SHARE",
+                s.qualify("banks")
+            ))
+            .bind(bank)
+            .bind(identity)
+            .fetch_optional(conn)
+            .await
+            .map_err(db)?
+            .as_ref()
+            .map(decode_bank)
+            .transpose()?
+            .ok_or_else(|| {
+                Error::NotFound("Bank was deleted or recreated during template application".into())
+            })?;
+            return Ok((row, false));
+        }
+        self.ensure_bank_in(conn, s, bank, defaults).await
     }
 
     /// List banks ordered by canonical ID.
@@ -266,7 +346,7 @@ impl PgStore {
         name: Option<String>,
         prepared: PreparedBankProfile,
         ctx: &RequestContext,
-    ) -> Result<BankProfile> {
+    ) -> Result<(BankProfile, Option<Uuid>)> {
         if name.as_deref().is_some_and(|name| name.contains('\0')) {
             return Err(Error::BadRequest(
                 "Bank name must not contain NUL bytes".into(),
@@ -282,12 +362,11 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        let mut bank_row = match row.as_ref() {
-            Some(row) => decode_bank(row)?,
+        let (mut bank_row, created) = match row.as_ref() {
+            Some(row) => (decode_bank(row)?, false),
             None if create => {
                 self.ensure_bank_in(&mut tx, s, bank, &BankDefaults::default())
                     .await?
-                    .0
             }
             None => return Err(Error::NotFound(format!("Bank '{bank}' not found"))),
         };
@@ -304,9 +383,10 @@ impl PgStore {
                 WHERE bank_id=$1"))
                 .bind(bank).bind(name).bind(config.map(Json)).execute(&mut *tx).await.map_err(db)?;
         }
+        let created = created.then_some(bank_row.internal_id);
         ctx.check_cancelled()?;
         tx.commit().await.map_err(db)?;
-        Ok(profile)
+        Ok((profile, created))
     }
 
     /// Update bank metadata in a serialized bank transaction.
@@ -432,6 +512,21 @@ impl PgStore {
         bank: &str,
         fact: Option<FactType>,
     ) -> Result<u64> {
+        self.clear_bank_memories_with_files(s, bank, fact)
+            .await
+            .map(|(count, _)| count)
+    }
+
+    /// Delete the selected memories and, for an unfiltered clear, all document content.
+    /// The bank profile, operation archives and other bank-wide definitions remain.
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn clear_bank_memories_with_files(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        fact: Option<FactType>,
+    ) -> Result<(u64, Vec<String>)> {
         self.with_bank_commit(s, bank, async |tx| {
             let table = s.qualify("memory_units");
             if let Some(kind) = fact.filter(|kind| *kind != FactType::Observation) {
@@ -454,7 +549,7 @@ impl PgStore {
                 .await
                 .map_err(db)?;
             }
-            Ok(sqlx::query(&format!(
+            let deleted = sqlx::query(&format!(
                 "DELETE FROM {table} WHERE bank_id = $1 AND ($2::text IS NULL OR fact_type = $2)"
             ))
             .bind(bank)
@@ -462,9 +557,73 @@ impl PgStore {
             .execute(&mut **tx)
             .await
             .map_err(db)?
-            .rows_affected())
+            .rows_affected();
+            let archived = s.qualify("invalidated_memory_units");
+            sqlx::query(&format!(
+                "DELETE FROM {archived} WHERE bank_id=$1 AND ($2::text IS NULL OR fact_type=$2)"
+            ))
+            .bind(bank)
+            .bind(fact.map(PgFactType))
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+            let files = if fact.is_none() {
+                self.purge_cleared_bank_content_in(tx, s, bank).await?
+            } else {
+                Vec::new()
+            };
+            Ok((deleted, files))
         })
         .await
+    }
+
+    async fn purge_cleared_bank_content_in(
+        &self,
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Vec<String>> {
+        let attachments = s.qualify("attachments");
+        let documents = s.qualify("documents");
+        let document_keys=format!("SELECT storage_key FROM {attachments} WHERE bank_id=$1
+            UNION SELECT file_storage_key FROM {documents} WHERE bank_id=$1 AND file_storage_key IS NOT NULL");
+        let keys = if self.native_file_storage {
+            let files = s.qualify("file_storage");
+            let operations = s.qualify("async_operations");
+            // Only document/attachment keys are candidates. Preserve shared legacy
+            // blobs still referenced by another bank and unfinished operations.
+            sqlx::query(&format!("DELETE FROM {files} f WHERE storage_key IN ({document_keys})
+                AND NOT EXISTS(SELECT 1 FROM {attachments} a WHERE a.bank_id<>$1 AND a.storage_key=f.storage_key)
+                AND NOT EXISTS(SELECT 1 FROM {documents} d WHERE d.bank_id<>$1 AND d.file_storage_key=f.storage_key)
+                AND NOT EXISTS(SELECT 1 FROM {operations} o WHERE o.status IN ('pending','processing','failed','cancelled')
+                    AND o.task_payload->>'storage_key'=f.storage_key)"))
+                .bind(bank).execute(&mut **tx).await.map_err(db)?;
+            Vec::new()
+        } else {
+            sqlx::query_scalar(&document_keys)
+                .bind(bank)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?
+        };
+        for table in [
+            "attachments",
+            "documents",
+            "entities",
+            "graph_maintenance_queue",
+            "entity_maintenance_queue",
+            "bank_stats_cache",
+        ] {
+            sqlx::query(&format!(
+                "DELETE FROM {} WHERE bank_id=$1",
+                s.qualify(table)
+            ))
+            .bind(bank)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        }
+        Ok(keys)
     }
 
     /// Read a bank's raw overrides, or an empty object for an unknown bank.
@@ -816,6 +975,11 @@ async fn set_primary_alias(
 
 #[async_trait]
 impl BankConfigStore for PgStore {
+    fn initial_bank_overrides(&self) -> Option<&JsonObject> {
+        self.default_bank_template()
+            .and_then(|manifest| manifest.bank.as_ref())
+    }
+
     async fn load(&self, bank: &str, ctx: &RequestContext) -> Result<Option<JsonObject>> {
         let schema = Schema::from_context(ctx)?;
         let mut conn = self.acquire().await?;
@@ -829,23 +993,41 @@ impl BankConfigStore for PgStore {
         create_if_missing: bool,
         mutation: Box<BankConfigMutation<'_>>,
     ) -> Result<()> {
+        self.mutate_with_creation(bank, ctx, create_if_missing, mutation)
+            .await
+            .map(|_| ())
+    }
+
+    async fn mutate_with_creation(
+        &self,
+        bank: &str,
+        ctx: &RequestContext,
+        create_if_missing: bool,
+        mutation: Box<BankConfigMutation<'_>>,
+    ) -> Result<Option<Uuid>> {
         let schema = Schema::from_context(ctx)?;
         let mut tx = self.begin_bank_commit(&schema, bank).await?;
         ctx.check_cancelled()?;
-        let current = match config_row(&mut tx, &schema, bank, true).await? {
-            Some(current) => current,
+        let (current, created) = match config_row(&mut tx, &schema, bank, true).await? {
+            Some(current) => (current, None),
             None if create_if_missing => {
-                self.ensure_bank_in(&mut tx, &schema, bank, &BankDefaults::default())
+                let (row, created) = self
+                    .ensure_bank_for_context_in(
+                        &mut tx,
+                        &schema,
+                        bank,
+                        &BankDefaults::default(),
+                        ctx,
+                    )
                     .await?;
-                config_row(&mut tx, &schema, bank, true)
-                    .await?
-                    .ok_or_else(bank_missing)?
+                (row.config, created.then_some(row.internal_id))
             }
-            None => return Ok(()),
+            None => return Ok(None),
         };
         let projected = mutation(current)?;
         set_overrides(&mut tx, &schema, bank, &projected).await?;
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        Ok(created)
     }
 }
 
@@ -863,7 +1045,7 @@ async fn get_bank_in(conn: &mut PgConnection, s: &Schema<'_>, bank: &str) -> Res
     .transpose()
 }
 
-async fn config_row(
+pub(crate) async fn config_row(
     conn: &mut PgConnection,
     s: &Schema<'_>,
     bank: &str,

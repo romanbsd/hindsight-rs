@@ -61,11 +61,14 @@ own credentials and headers (D-048).
 Rig owns the completion response, including usage, finish reasons, refusal
 information, provider request IDs and errors. Engine call sites can use these
 details for chunk splitting, cancellation, and tracing. The model layer follows
-Rig's provider defaults and option mappings (D-043). Authentication failures
-come from the provider on a model call. For additional provider-specific headers,
-use `DEFAULT_HEADERS`. Retries, concurrency limits, corrective turns,
-connectivity probes, and the LLM request log belong to the caller. The memory
-engine and worker will wire those entry points as their own slices land.
+Rig's provider defaults and option mappings (D-043). The engine uses Rig's
+normalized finish reason and error report to reject content-policy and invalid
+credential failures permanently. A provider-reported quota reset defers the
+queued operation without spending its retry allowance. Retain probes the document
+embedding backend before extraction only after a transient embedding failure.
+For additional provider-specific headers, use `DEFAULT_HEADERS`. The engine
+owns workload retries, concurrency limits, corrective turns, connectivity probes
+and the model-call log.
 
 ## 3. Providers
 
@@ -91,6 +94,18 @@ configuration. HTTP endpoints must be HTTP(S) origins with optional paths.
 Credential and option inputs belong in the provider settings (D-048).
 The specialized decision-model protocols are outside this completion registry
 (D-049).
+
+Anthropic Messages also supports workload identity federation with an empty API
+key and the standard `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+and `ANTHROPIC_IDENTITY_TOKEN_FILE` (or `ANTHROPIC_IDENTITY_TOKEN`) variables.
+Optional `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` scope the
+exchange. Rig's native HTTP middleware attaches a short-lived bearer token,
+coalesces refreshes across matching operation slots, and rereads the projected
+identity token at exchange time. Explicit API keys take precedence. Workload
+identity is scoped to the configured origin and rejects conflicting custom
+`Authorization` or `x-api-key` headers. The exchange follows the
+[Anthropic WIF reference](https://platform.claude.com/docs/en/manage-claude/wif-reference).
+
 
 ## 4. Structured outputs, tools, and caching
 

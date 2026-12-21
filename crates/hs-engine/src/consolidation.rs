@@ -8,6 +8,7 @@ mod normalize;
 mod prompt;
 mod scope;
 mod tree;
+mod triage;
 
 use crate::{
     MemoryEngine,
@@ -26,6 +27,7 @@ use llm::BatchError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::Duration,
 };
@@ -151,7 +153,7 @@ impl MemoryEngine {
         self.store
             .with_bank_commit(&schema, bank, async |tx| {
                 PgStore::require_consolidation_job(tx, &schema, bank, identity, None).await?;
-                PgStore::enqueue_consolidation_result_in(tx, &schema, bank, &task).await
+                PgStore::enqueue_consolidation_result_in(tx, &schema, bank, &task, true).await
             })
             .await
     }
@@ -441,11 +443,13 @@ impl Run<'_> {
                 (ids, rows)
             })
             .collect();
-        self.event(
-            "consolidation.consolidating",
-            &json!({"bank_id":self.bank,"memories":considered}),
-        )
-        .await?;
+        if considered > 0 || !task.pending_refresh_tags.is_empty() {
+            self.event(
+                "consolidation.consolidating",
+                &json!({"bank_id":self.bank,"memories":considered}),
+            )
+            .await?;
+        }
         let source_ids: Vec<_> = groups
             .iter()
             .flat_map(|(_, rows)| rows.iter().map(|row| row.id))
@@ -594,7 +598,11 @@ impl Run<'_> {
                 PgStore::has_consolidation_backlog_in(tx, self.schema, self.bank, filter).await?;
             if outcome.more {
                 PgStore::enqueue_consolidation_in(tx, self.schema, self.bank, task).await?;
-            } else {
+            } else if outcome.considered > 0 || !task.pending_refresh_tags.is_empty() {
+                // An empty sweep with no persisted refresh carry never read new
+                // facts. Do not refresh imported or otherwise stale pages merely
+                // because an empty operation ran. A real final round still
+                // checks all retracted model grounding, including other tags.
                 PgStore::record_consolidation_round(tx, self.schema, self.bank, Timestamp::now())
                     .await?;
                 let data = json!({
@@ -704,17 +712,20 @@ impl Run<'_> {
                     .get_index(scope)
                     .ok_or_else(|| anyhow::anyhow!("Missing resolved scope settings"))?;
                 let mut excluded = HashSet::new();
-                let mut pending = vec![facts.as_slice()];
+                let mut pending = vec![(Cow::Borrowed(facts.as_slice()), false)];
                 let final_pass = index + 1 == scopes.len();
-                while let Some(batch) = pending.pop() {
+                while let Some((batch, reasked)) = pending.pop() {
                     self.context.check_cancelled()?;
-                    let mut result = self.scope_pass(batch, tags, settings, final_pass).await;
+                    let mut result = self.scope_pass(&batch, tags, settings, final_pass).await;
                     if matches!(&result, Err(BatchError::Fatal(Error::Replan))) {
                         // The next scope pass checks source versions before rebuilding its pool.
-                        result = self.scope_pass(batch, tags, settings, final_pass).await;
+                        result = self.scope_pass(&batch, tags, settings, final_pass).await;
                     }
                     match result {
-                        Ok(part) => delta.merge(part),
+                        Ok((part, unaddressed)) => {
+                            delta.merge(part);
+                            retry_omitted(&mut pending, &batch, unaddressed, reasked);
+                        }
                         Err(BatchError::StaleSources | BatchError::Fatal(Error::Replan)) => {
                             excluded.extend(batch.iter().map(|unit| unit.id));
                         }
@@ -722,13 +733,23 @@ impl Run<'_> {
                             if batch.len() > 1 =>
                         {
                             tracing::debug!(%error,facts=batch.len(),"Bisecting consolidation batch");
-                            let (left, right) = batch.split_at(batch.len() / 2);
-                            pending.push(right);
-                            pending.push(left);
+                            let midpoint = batch.len() / 2;
+                            let (left, right) = match batch {
+                                Cow::Borrowed(batch) => {
+                                    let (left, right) = batch.split_at(midpoint);
+                                    (Cow::Borrowed(left), Cow::Borrowed(right))
+                                }
+                                Cow::Owned(mut batch) => {
+                                    let right = batch.split_off(midpoint);
+                                    (Cow::Owned(batch), Cow::Owned(right))
+                                }
+                            };
+                            pending.push((right, reasked));
+                            pending.push((left, reasked));
                         }
                         Err(BatchError::Input(error)) => {
                             tracing::warn!(%error,"Consolidation fact failed after correction");
-                            match self.fail(batch, None).await {
+                            match self.fail(&batch, None).await {
                                 Ok(count) => delta.failed += count,
                                 Err(Error::Replan) => {}
                                 Err(error) => return Err(error),
@@ -741,7 +762,7 @@ impl Run<'_> {
                                 "CONSOLIDATION_MAX_OUTAGE_RETRIES",
                             )?)
                             .map_err(anyhow::Error::from)?;
-                            let count = match self.fail(batch, Some(maximum)).await {
+                            let count = match self.fail(&batch, Some(maximum)).await {
                                 Ok(count) => count,
                                 Err(Error::Replan) => {
                                     excluded.extend(batch.iter().map(|unit| unit.id));
@@ -773,6 +794,35 @@ impl Run<'_> {
             PgStore::fail_consolidation_in(tx, self.schema, self.bank, &ids, outage).await
         })
         .await
+    }
+}
+
+// Keep the first omitted subset together; a second omission gets a final
+// singleton call. The non-omission path keeps its borrowed batch.
+fn retry_omitted(
+    pending: &mut Vec<(Cow<'_, [Unit]>, bool)>,
+    batch: &[Unit],
+    unaddressed: Vec<hs_core::types::MemoryId>,
+    reasked: bool,
+) {
+    if unaddressed.is_empty() {
+        return;
+    }
+    let omitted: HashSet<_> = unaddressed.into_iter().collect();
+    let retry = batch
+        .iter()
+        .filter(|fact| omitted.contains(&fact.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if reasked {
+        pending.extend(
+            retry
+                .into_iter()
+                .rev()
+                .map(|fact| (Cow::Owned(vec![fact]), true)),
+        );
+    } else {
+        pending.push((Cow::Owned(retry), true));
     }
 }
 

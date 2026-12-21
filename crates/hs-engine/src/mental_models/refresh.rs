@@ -562,7 +562,7 @@ impl MemoryEngine {
         let mut run = match run {
             Ok(run) => run,
             Err(error) => {
-                if !transient(&error) {
+                if records_failure(&error) {
                     self.persist_failure(
                         s,
                         &baseline,
@@ -570,9 +570,9 @@ impl MemoryEngine {
                         config,
                         ctx,
                         started,
-                        "unexpected_error",
+                        refresh_failure_reason(&error),
                         RefreshOutcome::RefreshFailedError,
-                        &error.to_string(),
+                        &error,
                     )
                     .await?;
                 }
@@ -585,6 +585,7 @@ impl MemoryEngine {
                 .mode_fallback_reason
                 .as_deref()
                 .unwrap_or("empty_candidate");
+            let error = Error::Upstream(format!("Mental model refresh failed: {reason}"));
             self.persist_failure(
                 s,
                 &baseline,
@@ -594,21 +595,21 @@ impl MemoryEngine {
                 started,
                 reason,
                 run.report.outcome,
-                "Refresh could not safely update the document",
+                &error,
             )
             .await?;
-            return Err(Error::Upstream(format!(
-                "Mental model refresh failed: {reason}"
-            )));
+            return Err(error);
         }
         let mut mutation = ModelMutation::default();
         let mut structured_output = None;
+        let mut clear_structured_output = false;
         if run.report.outcome.writes() {
             let content = if options.detailed {
                 run.report.preview_content.clone()
             } else {
                 std::mem::take(&mut run.report.preview_content)
             };
+            clear_structured_output = content.trim().is_empty();
             if let Some(validator) = self.validator() {
                 let access = crate::ext::BankAccess {
                     bank: &baseline.bank_id,
@@ -637,14 +638,14 @@ impl MemoryEngine {
                 mutation.embedding =
                     Some(Some(self.model_embedding(&baseline.name, &content).await?));
             }
-            if let Some(schema) = options.response_schema {
+            if let Some(schema) = options.response_schema && !content.trim().is_empty() {
                 match self
                     .extract_refresh_output(&content, schema, config, ctx, &mut run.report)
                     .await
                 {
                     Ok(output) => structured_output = Some(output),
                     Err(error) => {
-                        if !transient(&error) {
+                        if records_failure(&error) {
                             self.persist_failure(
                                 s,
                                 &baseline,
@@ -654,7 +655,7 @@ impl MemoryEngine {
                                 started,
                                 "structured_output_failed",
                                 RefreshOutcome::RefreshFailedStructuredOutput,
-                                &error.to_string(),
+                                &error,
                             )
                             .await?;
                         }
@@ -707,7 +708,7 @@ impl MemoryEngine {
             response["delta_operations_skipped"] = Value::Null;
         }
 
-        if let Some(output) = structured_output.or_else(|| baseline.structured_output.clone()) {
+        if !clear_structured_output && let Some(output) = structured_output.or_else(|| baseline.structured_output.clone()) {
             response["structured_output"] = output;
         }
         if options.keep_trace {
@@ -781,16 +782,21 @@ impl MemoryEngine {
         started: Timestamp,
         reason: &str,
         outcome: RefreshOutcome,
-        detail: &str,
+        error: &Error,
     ) -> Result<()> {
+        let terminal = match operation {
+            Some(op) => !crate::worker::will_retry(&self.config, op, error)?,
+            None => true,
+        };
+        let pause = terminal && !transient(error);
         let mutation = ModelMutation {
-            last_refresh_failed_at: Some(Some(utc_now())),
+            last_refresh_failed_at: pause.then(|| Some(utc_now())),
             reflect_response: Some(ModelResponseMutation::MergeObject(
                 json!({"refresh_skipped":reason,"outcome":outcome}),
             )),
             ..Default::default()
         };
-        let outcome = json!({"mental_model_id":baseline.id,"outcome":outcome,"failure_reason":reason,"error_message":detail});
+        let outcome = json!({"mental_model_id":baseline.id,"outcome":outcome,"failure_reason":reason,"error_message":format!("{error:#}")});
         let audit = (config.audit_log_enabled
             && crate::audit::allowed(config, "mental_model_refresh"))
         .then(|| audit_record(baseline, &outcome, ctx, started));
@@ -806,6 +812,7 @@ impl MemoryEngine {
                     outcome: RefreshCommitOutcome::Failure {
                         reason,
                         result: &outcome,
+                        terminal,
                     },
                     audit: audit.as_ref(),
                 },
@@ -955,11 +962,22 @@ impl MemoryEngine {
                 ..Default::default()
             };
             let mut response = self
-                .reflect_resolved(&model.bank_id, request, ctx, config, &scope)
+                .reflect_resolved(
+                    &model.bank_id,
+                    request,
+                    ctx,
+                    config,
+                    &scope,
+                    model.bank_identity,
+                )
                 .await?;
             new = grounding(response.based_on.take());
             if options.detailed {
-                report.facts.used = new.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+                report.facts.used = new
+                    .iter()
+                    .filter(|(_, facts)| !facts.is_empty())
+                    .map(|(k, v)| (k.clone(), v.len()))
+                    .collect();
                 report.facts.retrieved = retrieved(&response);
             }
             if options.detailed || mode == RefreshMode::Full {
@@ -1114,7 +1132,15 @@ impl MemoryEngine {
                 aggregate.skipped.extend(result.skipped);
                 Ok(applied)
             }
-            Err(error) if transient(&error) => Err(error),
+            Err(error)
+                if transient(&error)
+                    || matches!(
+                        error,
+                        Error::ProviderAuth { .. } | Error::ProviderContentPolicy
+                    ) =>
+            {
+                Err(error)
+            }
             Err(error) => {
                 report.outcome = RefreshOutcome::RefreshFailedDeltaNotApplied;
                 report.mode_fallback_reason = Some("delta_ops_failed".into());
@@ -1212,7 +1238,17 @@ impl MemoryEngine {
         )
         .await?
         .ok_or_else(|| anyhow::anyhow!("Missing structured output schema"))??;
-        let raw=self.refresh_call("Extract structured information from the completed document using the supplied JSON schema.",content.to_owned(),Some(plan.raw_schema.clone()),config,ctx,report,"mental_model_structured_output").await?;
+        let raw = self
+            .refresh_call(
+                crate::reflect::STRUCTURED_SYSTEM,
+                plan.prompt(content),
+                Some(plan.schema.clone()),
+                config,
+                ctx,
+                report,
+                "mental_model_structured_output",
+            )
+            .await?;
         hs_core::cpu::bounded_cpu(&self.cpu_slots, move || {
             let output: Value = serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
             plan.validator.validate(&output).map_err(|error| {
@@ -1250,13 +1286,14 @@ impl MemoryEngine {
         let timeout = Duration::from_secs(
             u64::try_from(config.reflect_wall_timeout).map_err(anyhow::Error::from)?,
         );
-        let result = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled), result=tokio::time::timeout(timeout,async{let _permit=self.llm_slots.acquire().await.map_err(|_|Error::Cancelled)?;hs_models::llm::model_call(model, scope, request).await.map_err(|error|Error::Other(anyhow::Error::new(error)))})=>result.map_err(|_|Error::Overloaded("Mental model completion timed out".into()))??};
+        let result = tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled), result=tokio::time::timeout(timeout,async{let _permit=self.llm_slots.acquire().await.map_err(|_|Error::Cancelled)?;hs_models::llm::model_call(model, scope, request).await.map_err(hs_models::llm::classify_provider_error)})=>result.map_err(|_|Error::Overloaded("Mental model completion timed out".into()))??};
         report.trace.llm_calls.push(ReflectLlmCall {
             scope: scope.into(),
             duration_ms: elapsed_ms(started),
             started_at_ms,
         });
         report.usage.accumulate_completion(&result);
+        hs_models::llm::completion_policy(&result)?;
         if let Some(error) = &result.error {
             return Err(Error::Upstream(error.clone()));
         }
@@ -1310,10 +1347,52 @@ fn written(current: &str, preview: &str) -> RefreshOutcome {
     }
 }
 fn transient(error: &Error) -> bool {
-    matches!(
+    match error {
+        Error::Cancelled
+        | Error::Replan
+        | Error::Db(_)
+        | Error::Overloaded(_)
+        | Error::ProviderDeferred { .. } => true,
+        Error::Rejected { status, .. } => transient_status(*status),
+        Error::Other(error) => {
+            error.downcast_ref::<Error>().is_some_and(transient)
+                || error.downcast_ref::<ProviderError>().is_some_and(|error| {
+                    error.provider_response_status().map_or_else(
+                        || error.is_retryable(),
+                        |status| transient_status(status.as_u16()),
+                    )
+                })
+                || error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|error| error.is_timeout() || error.is_connect())
+        }
+        _ => false,
+    }
+}
+
+fn transient_status(status: u16) -> bool {
+    status >= 500 || matches!(status, 408 | 409 | 425 | 429)
+}
+
+fn records_failure(error: &Error) -> bool {
+    !matches!(
         error,
-        Error::Cancelled | Error::Replan | Error::Db(_) | Error::Overloaded(_)
-    ) || matches!(error,Error::Other(err) if err.downcast_ref::<ProviderError>().is_some_and(ProviderError::is_retryable))
+        Error::Cancelled | Error::Replan | Error::ProviderDeferred { .. } | Error::Overloaded(_)
+    )
+}
+
+fn refresh_failure_reason(error: &Error) -> &'static str {
+    match error {
+        Error::Other(source)
+            if source
+                .downcast_ref::<crate::reflect::ReflectRetrievalFailure>()
+                .is_some() =>
+        {
+            "retrieval_failed"
+        }
+        Error::Upstream(message) if message.contains("ReflectNoAnswerError") => "no_answer",
+        _ => "unexpected_error",
+    }
 }
 fn audit_record(
     model: &ModelPlan,
@@ -1396,6 +1475,19 @@ fn grounding(based: Option<BasedOn>) -> Grounding<'static> {
         directives,
     }) = based
     {
+        // Reflect serializes all six grounding categories, including empty
+        // arrays; a refresh that skips Reflect still has an empty map.
+        groups.extend(
+            [
+                "world",
+                "experience",
+                "opinion",
+                "observation",
+                "mental-models",
+                "directives",
+            ]
+            .map(|kind| (kind.to_owned(), Vec::new())),
+        );
         for fact in memories {
             let mut raw = json!({"id":fact.id,"type":fact.fact_type,"occurred_start":fact.occurred_start,"occurred_end":fact.occurred_end,"mentioned_at":fact.mentioned_at});
             raw["text"] = Value::String(fact.text);
@@ -1812,6 +1904,42 @@ fn unified_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_retry_history_distinguishes_temporary_remote_failures_from_deferrals() {
+        for (status, retryable) in [
+            (400, false),
+            (401, false),
+            (408, true),
+            (409, true),
+            (425, true),
+            (429, true),
+            (503, true),
+        ] {
+            let error = Error::Rejected {
+                status,
+                reason: "fixture".into(),
+            };
+            assert_eq!(transient(&error), retryable);
+            let wrapped = Error::Other(anyhow::Error::new(error).context("retrieval"));
+            assert_eq!(transient(&wrapped), retryable);
+            assert!(records_failure(&wrapped));
+        }
+        for error in [
+            Error::Cancelled,
+            Error::Replan,
+            Error::ProviderDeferred {
+                retry_after: Duration::from_secs(1),
+                reason: "deferred".into(),
+                source: anyhow::anyhow!("quota"),
+            },
+        ] {
+            assert!(transient(&error));
+            assert!(!records_failure(&error));
+        }
+        assert!(!transient(&Error::ProviderContentPolicy));
+        assert!(records_failure(&Error::ProviderContentPolicy));
+    }
     fn legacy_merge(
         mut old: Vec<Value>,
         new: Vec<Value>,
@@ -1843,6 +1971,17 @@ mod tests {
             "world".into(),
             values.into_iter().map(GroundedFact::new).collect(),
         )])
+    }
+    #[test]
+    fn reflect_grounding_includes_empty_categories_but_skipped_reflect_does_not() {
+        let based_on = raw_grounding(grounding(Some(BasedOn::default())));
+        assert_eq!(
+            serde_json::to_value(based_on).unwrap(),
+            json!({
+                "world":[], "experience":[], "opinion":[], "observation":[], "mental-models":[], "directives":[]
+            })
+        );
+        assert!(grounding(None).is_empty());
     }
     #[test]
     fn indexed_grounding_preserves_first_match_and_legacy_ids() {

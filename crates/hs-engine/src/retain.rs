@@ -254,6 +254,7 @@ impl MemoryEngine {
                     if date.is_null() { json!("unset") } else { date },
                 );
             }
+            fields.remove("tags");
             fields.insert("content".into(), json!(body));
             fields.insert("document_id".into(), json!(id));
             fields.insert("update_mode".into(), json!("replace"));
@@ -337,11 +338,17 @@ impl MemoryEngine {
                     let bank_identity = if let Some(identity) = existing_bank {
                         identity
                     } else {
-                        self.store
+                        let (row, created) = self
+                            .store
                             .ensure_bank(&schema, bank, &BankDefaults::default())
-                            .await?
-                            .0
-                            .internal_id
+                            .await?;
+                        self.apply_default_bank_resources(
+                            bank,
+                            created.then_some(row.internal_id),
+                            &scoped,
+                        )
+                        .await;
+                        row.internal_id
                     };
                     let mut position = 0;
                     let embedding = self.embedder.describe();
@@ -573,76 +580,106 @@ impl MemoryEngine {
     }
 
     async fn retain_document(&self, scope: &CommitScope<'_>, position: usize) -> Result<Committed> {
-        for attempt in 0..=3 {
-            let checkpoint = if let Some(operation) = scope.operation {
-                self.store
-                    .retain_part_checkpoint(
-                        scope.schema,
-                        scope.input.bank,
-                        operation,
-                        scope.input.id,
-                    )
-                    .await?
-            } else {
-                None
-            };
-            let plan = Plan::read(
-                &self.store,
-                scope.schema,
-                scope.input,
-                checkpoint,
-                scope.bank_identity,
-                &self.cpu_slots,
-            )
-            .await?;
-            Self::validate_prior_tags(&plan, scope.ctx)?;
-            let version = plan.prior.as_ref().map(DocumentVersion::from);
-            if let Some(expected) = scope.input.reprocess
-                && plan.prior.as_ref().map(|doc| doc.updated_at) != Some(expected)
-            {
-                return Err(Error::Replan);
-            }
-            let streaming = plan.windows.len() > 1
-                && !plan.text_policy_changed
-                && scope.input.reprocess.is_none()
-                && scope.input.items[0].input.update_mode != Some(UpdateMode::Append)
-                && plan.prior.as_ref().is_none_or(|prior| {
-                    prior.retain_params == plan.document.retain_params
-                        && prior.tags == plan.document.tags
-                });
-            let attachments = self.attachment_reader(scope, &plan).await?;
-            let result = if streaming {
-                self.stream_document(scope, &plan, attachments.as_ref(), position)
-                    .await
-            } else {
-                let prepared = self
-                    .prepare(
-                        scope,
-                        &plan,
-                        attachments.as_ref(),
-                        &plan.windows,
-                        position + plan.recovered,
-                    )
-                    .await?;
-                let mut outcome = Committed::new(scope.input.items.len(), &plan);
-                let window = CommitWindow {
-                    chunks: &plan.chunks,
-                    expected: version.as_ref(),
-                    write_document: plan.document_changed,
-                    remove: &plan.remove,
-                    part_end: None,
-                    final_part: true,
-                };
-                self.write_part(scope, &plan, window, prepared, &mut outcome)
-                    .await
-                    .map(|_| outcome)
-            };
-            match result {
-                Err(Error::Replan) if attempt < 3 => {}
+        let mut best_kept = 0;
+        let mut stalled = 0;
+        loop {
+            let mut kept = 0;
+            match self.retain_document_once(scope, position, &mut kept).await {
+                Err(Error::Replan) if scope.input.reprocess.is_none() => {
+                    // A concurrent identical retain can have more windows than
+                    // our ordinary retry budget. Each newly durable chunk is
+                    // progress; cap only retries that cannot advance that same
+                    // document plan. The high-water mark is bounded by the
+                    // requested chunk count even if competing edits oscillate.
+                    if kept > best_kept {
+                        best_kept = kept;
+                        stalled = 0;
+                    } else if stalled == 3 {
+                        return Err(Error::Replan);
+                    } else {
+                        stalled += 1;
+                    }
+                    scope.ctx.check_cancelled()?;
+                }
                 result => return result,
             }
         }
-        Err(Error::Replan)
+    }
+
+    async fn retain_document_once(
+        &self,
+        scope: &CommitScope<'_>,
+        position: usize,
+        kept: &mut usize,
+    ) -> Result<Committed> {
+        let checkpoint = if let Some(operation) = scope.operation {
+            self.store
+                .retain_part_checkpoint(scope.schema, scope.input.bank, operation, scope.input.id)
+                .await?
+        } else {
+            None
+        };
+        let plan = Plan::read(
+            &self.store,
+            scope.schema,
+            scope.input,
+            checkpoint,
+            scope.bank_identity,
+            &self.cpu_slots,
+        )
+        .await?;
+        Self::validate_prior_tags(&plan, scope.input.items, scope.ctx)?;
+        if scope.input.items.len() == 1
+            && scope.input.items[0].input.update_mode != Some(UpdateMode::Append)
+            && plan.prior.as_ref().is_some_and(|prior| {
+                prior.content_hash == plan.document.content_hash
+                    && prior.retain_params == plan.document.retain_params
+                    && prior.tags == plan.document.tags
+            })
+        {
+            *kept = plan.chunks.iter().filter(|chunk| chunk.kept()).count();
+        }
+        let version = plan.prior.as_ref().map(DocumentVersion::from);
+        if let Some(expected) = scope.input.reprocess
+            && plan.prior.as_ref().map(|doc| doc.updated_at) != Some(expected)
+        {
+            return Err(Error::Replan);
+        }
+        let streaming = plan.windows.len() > 1
+            && !plan.text_policy_changed
+            && scope.input.reprocess.is_none()
+            && scope.input.items[0].input.update_mode != Some(UpdateMode::Append)
+            && plan.prior.as_ref().is_none_or(|prior| {
+                prior.retain_params == plan.document.retain_params
+                    && prior.tags == plan.document.tags
+            });
+        let attachments = self.attachment_reader(scope, &plan).await?;
+        if streaming {
+            self.stream_document(scope, &plan, attachments.as_ref(), position)
+                .await
+        } else {
+            let prepared = self
+                .prepare(
+                    scope,
+                    &plan,
+                    attachments.as_ref(),
+                    &plan.windows,
+                    position + plan.recovered,
+                )
+                .await?;
+            let mut outcome = Committed::new(scope.input.items.len(), &plan);
+            let window = CommitWindow {
+                chunks: &plan.chunks,
+                expected: version.as_ref(),
+                write_document: plan.document_changed,
+                remove: &plan.remove,
+                part_end: None,
+                final_part: true,
+            };
+            self.write_part(scope, &plan, window, prepared, &mut outcome)
+                .await
+                .map(|_| outcome)
+        }
     }
 
     async fn stream_document(
@@ -759,6 +796,12 @@ impl MemoryEngine {
             "RETAIN_LLM_MAX_CONCURRENT",
         )?);
         let mut charged_items = HashSet::new();
+        if windows
+            .iter()
+            .any(|range| plan.chunks[range.clone()].iter().any(|chunk| !chunk.kept()))
+        {
+            self.ensure_embeddings_reachable().await?;
+        }
         for mini in windows {
             let facts = extract_window(scope, plan, mini.clone(), &extractor, concurrency).await?;
             let start = prepared.facts.len();
@@ -782,7 +825,8 @@ impl MemoryEngine {
                     reservation.release(fact.owned_bytes());
                     fact.with_caller_entities(item);
                 }
-                self.review_facts(&mut facts, item, scope).await?;
+                self.review_facts(&mut facts, item, plan.tags_for(item), scope)
+                    .await?;
                 let offset = prepared.facts.len();
                 for mut fact in facts {
                     if charged_items.insert(chunk.item) {
@@ -803,7 +847,7 @@ impl MemoryEngine {
                     budget.charge(prepared_fact_bytes(
                         &fact,
                         &text,
-                        item,
+                        plan.tag_bytes_for(item),
                         width,
                         chunk.id.len(),
                     ))?;
@@ -821,7 +865,7 @@ impl MemoryEngine {
                 let embed_started = std::time::Instant::now();
                 let vectors = tokio::select! {
                     () = scope.ctx.cancel.cancelled() => return Err(Error::Cancelled),
-                    result = self.embedder.embed_documents_owned(embed_texts) => result?,
+                    result = self.retain_embeddings(embed_texts) => result?,
                 };
                 hs_core::telemetry::OperationTrace::phase(
                     "embed",
@@ -1146,18 +1190,24 @@ impl MemoryEngine {
         }
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
-        self.store
+        let (ids, created) = self
+            .store
             .with_bank_commit(&schema, bank, async |tx| {
                 scoped.check_cancelled()?;
-                self.store
+                let (row, new) = self
+                    .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
                 for data in attachments.values() {
                     self.commit_attachments_in(tx, &schema, data).await?;
                 }
-                PgStore::insert_operations_in(tx, &schema, bank, &work).await
+                let ids = PgStore::insert_operations_in(tx, &schema, bank, &work).await?;
+                Ok((ids, new.then_some(row.internal_id)))
             })
-            .await
+            .await?;
+        self.apply_default_bank_resources(bank, created, &scoped)
+            .await;
+        Ok(ids)
     }
 
     /// Prepare one text-only session save for insertion inside its checkpoint transaction.
@@ -1234,11 +1284,12 @@ impl MemoryEngine {
         }
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
-        let count = self
+        let (count, created) = self
             .store
             .with_bank_commit(&schema, bank, async |tx| {
                 scoped.check_cancelled()?;
-                self.store
+                let (row, new) = self
+                    .store
                     .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
                     .await?;
                 let count =
@@ -1250,9 +1301,11 @@ impl MemoryEngine {
                         self.commit_attachments_in(tx, &schema, data).await?;
                     }
                 }
-                Ok(count)
+                Ok((count, new.then_some(row.internal_id)))
             })
             .await?;
+        self.apply_default_bank_resources(bank, created, &scoped)
+            .await;
         Ok((parent, count))
     }
 
@@ -1501,7 +1554,7 @@ impl Drop for BudgetReservation {
 fn prepared_fact_bytes(
     fact: &Fact,
     augmented: &str,
-    item: &Item,
+    tag_bytes: usize,
     width: usize,
     chunk_id_bytes: usize,
 ) -> usize {
@@ -1531,7 +1584,7 @@ fn prepared_fact_bytes(
         .saturating_add(attachment_bytes)
         .saturating_add(fact.causal.len().saturating_mul(2 * size_of::<NewLink>()))
         .saturating_add(pairs.saturating_mul(size_of::<(MemoryId, MemoryId, i32)>()))
-        .saturating_add(item.tag_bytes)
+        .saturating_add(tag_bytes)
         .saturating_add(chunk_id_bytes)
         .saturating_add(vector_bytes.saturating_mul(2))
         .saturating_add(32 * size_of::<f32>())
@@ -1549,7 +1602,7 @@ struct PreparedFact {
 impl PreparedFact {
     fn row<'a>(&'a self, input: &'a DocumentInput<'_>, plan: &'a Plan) -> FactWrite<'a> {
         let item = &input.items[self.item];
-        let tags = validation::fact_tags(item, &self.fact);
+        let tags = validation::fact_tags(item, &self.fact, plan.tags_for(item));
         let fact = &self.fact;
         let text_signals = fact.text_signals().map(Cow::Owned);
         FactWrite {

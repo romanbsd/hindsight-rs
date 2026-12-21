@@ -25,6 +25,24 @@ pub enum Error {
     Overloaded(String),
     #[error("upstream: {0}")]
     Upstream(String),
+    /// A deterministic content rejection from the provider.
+    #[error("ProviderContentPolicyError: provider refused the requested content")]
+    ProviderContentPolicy,
+    /// Replaying the same credentials cannot recover an authentication failure.
+    #[error("ProviderAuthError: provider returned HTTP {status}")]
+    ProviderAuth {
+        status: u16,
+        #[source]
+        source: anyhow::Error,
+    },
+    /// Provider-directed retry or a confirmed embedding outage before paid work.
+    #[error("{reason}")]
+    ProviderDeferred {
+        retry_after: std::time::Duration,
+        reason: String,
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("cancelled")]
     Cancelled,
     /// The state used to plan a write changed before its transaction (D-030).

@@ -406,7 +406,7 @@ pub(crate) async fn get_model(
         .engine
         .validate_model_get(&path.bank, id, &path.ctx)
         .await?;
-    let model = state
+    let mut model = state
         .store
         .read_model_details(
             &state.schema(&path.ctx)?,
@@ -419,11 +419,71 @@ pub(crate) async fn get_model(
         .await?
         .pop()
         .ok_or_else(|| missing(&format!("Mental model '{id}' not found")))?;
+    hydrate_model_attachments(&state, &path, &mut model).await?;
     state
         .engine
         .complete_model_get(&path.bank, id, &path.ctx)
         .await;
     Ok(Json(model_response(model)))
+}
+
+// The stored refresh grounding records evidence IDs. Resolve its current
+// attachments on a full model read, under the same scope as memory detail.
+async fn hydrate_model_attachments(
+    state: &AppState,
+    path: &BankPath,
+    model: &mut ModelRead,
+) -> ApiResult<()> {
+    let Some(groups) = model
+        .reflect_response
+        .as_mut()
+        .and_then(|response| response.get_mut("based_on"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let facts: Vec<_> = groups
+        .iter_mut()
+        .filter(|(kind, _)| matches!(kind.as_str(), "world" | "experience" | "observation"))
+        .filter_map(|(_, facts)| facts.as_array_mut())
+        .flatten()
+        .filter_map(Value::as_object_mut)
+        .filter_map(|fact| {
+            // Like the reference projection, never expose internal storage IDs.
+            fact.remove("attachment_ids");
+            let id = uuid::Uuid::parse_str(fact.get("id")?.as_str()?).ok()?;
+            Some((id, fact))
+        })
+        .collect();
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<_> = facts.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let attachments: HashMap<_, _> = state
+        .store
+        .attachments_for_memories(
+            &state.schema(&path.ctx)?,
+            &path.bank,
+            &ids,
+            &path.ctx.tag_scope,
+        )
+        .await?
+        .into_iter()
+        .map(|(id, rows)| {
+            (
+                id,
+                Value::Array(crate::files::attachment_payloads(&path.bank, rows)),
+            )
+        })
+        .collect();
+    for (id, fact) in facts {
+        if let Some(payload) = attachments.get(&id.to_string()) {
+            fact.insert("attachments".into(), payload.clone());
+        }
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 pub(crate) struct CreateModelBody {

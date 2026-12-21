@@ -140,6 +140,18 @@ async fn reflect(
     path: BankPath,
     ApiJson(body): ApiJson<ReflectRequest>,
 ) -> ApiResult<Json<HttpReflect>> {
+    if body.query.trim().is_empty()
+        && body
+            .context
+            .as_deref()
+            .is_none_or(|context| context.trim().is_empty())
+    {
+        return Err(validation(
+            json!(["body"]),
+            "'query' must not be empty or whitespace-only.",
+            "value_error",
+        ));
+    }
     Ok(Json(HttpReflect(
         s.engine.reflect(&path.bank, body, &path.ctx).await?,
     )))
@@ -173,10 +185,13 @@ pub(crate) async fn clear(
     ApiQuery(q): ApiQuery<TypeQuery>,
 ) -> Payload {
     let fact = fact_type(q.fact_type.as_deref())?;
-    let deleted = s
+    let (deleted, files) = s
         .store
-        .clear_bank_memories(&s.schema(&path.ctx)?, &path.bank, fact)
+        .clear_bank_memories_with_files(&s.schema(&path.ctx)?, &path.bank, fact)
         .await?;
+    s.engine
+        .cleanup_unreferenced_files(&path.bank, &files, &path.ctx)
+        .await;
     let scope = q
         .fact_type
         .as_ref()

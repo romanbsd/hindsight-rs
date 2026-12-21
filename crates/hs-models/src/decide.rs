@@ -282,6 +282,36 @@ impl DecisionModel {
         questions: &[DecisionQuestion],
         assets: &[Asset],
     ) -> Result<DecisionResponse> {
+        self.ask_state(
+            DecisionState::Text(state),
+            questions,
+            assets,
+            "decision_questions",
+        )
+        .await
+    }
+
+    /// Ask a related set of questions about structured JSON state in one request.
+    /// # Errors
+    /// Propagates invalid questions or unavailable endpoints.
+    pub async fn ask_object(
+        &self,
+        state: &serde_json::Value,
+        questions: &[DecisionQuestion],
+        scope: &str,
+    ) -> Result<DecisionResponse> {
+        let raw = to_raw_value(state).map_err(anyhow::Error::from)?;
+        self.ask_state(DecisionState::Object(&raw), questions, &[], scope)
+            .await
+    }
+
+    async fn ask_state(
+        &self,
+        state: DecisionState<'_>,
+        questions: &[DecisionQuestion],
+        assets: &[Asset],
+        scope: &str,
+    ) -> Result<DecisionResponse> {
         let questions = prepare_questions(questions)?;
         validate_ids(assets.iter().map(|asset| asset.id.as_str()), "asset")?;
         if questions.is_empty() {
@@ -292,7 +322,7 @@ impl DecisionModel {
                 "Decision request has too many questions".into(),
             ));
         }
-        self.ask_batch(state, &questions, assets).await
+        self.ask_batch(state, &questions, assets, scope).await
     }
 
     /// Fit a question set to the configured request budget and merge replies by ID.
@@ -359,7 +389,10 @@ impl DecisionModel {
     ) -> Result<()> {
         let mut pending = vec![batch];
         while let Some(batch) = pending.pop() {
-            let reply = match self.ask_batch(state, batch, &[]).await {
+            let reply = match self
+                .ask_batch(DecisionState::Text(state), batch, &[], "decision_questions")
+                .await
+            {
                 Err(Error::Rejected { status: 413, .. }) if batch.len() > 1 => {
                     let (left, right) = batch.split_at(batch.len() / 2);
                     pending.extend([right, left]);
@@ -382,9 +415,10 @@ impl DecisionModel {
 
     async fn ask_batch(
         &self,
-        state: &str,
+        state: DecisionState<'_>,
         questions: &[PreparedQuestion<'_>],
         assets: &[Asset],
+        scope: &str,
     ) -> Result<DecisionResponse> {
         if self.elapsed_ms() < self.down_until_ms.load(Ordering::Relaxed) {
             return Err(Error::Upstream(
@@ -392,7 +426,7 @@ impl DecisionModel {
             ));
         }
         let mut trace = hs_core::telemetry::ModelCall::start(
-            "decision_questions",
+            scope,
             self.http.provider(),
             &self.model,
             Some(questions.len()),
@@ -407,7 +441,10 @@ impl DecisionModel {
                 remaining = remaining.saturating_sub(text[..end].chars().count());
                 text[..end].to_owned()
             };
-            let state = prefix(state);
+            let state = prefix(match state {
+                DecisionState::Text(text) => text,
+                DecisionState::Object(raw) => raw.get(),
+            });
             let questions = questions
                 .iter()
                 .map(|question| json!({"id":question.id,"question":prefix(question.body.get())}))
@@ -527,10 +564,17 @@ fn prepare_questions(questions: &[DecisionQuestion]) -> Result<Vec<PreparedQuest
         .collect()
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
+enum DecisionState<'a> {
+    Text(&'a str),
+    Object(&'a RawValue),
+}
+
 #[derive(Serialize)]
 struct SystemOneBody<'a> {
     model: &'a str,
-    state: &'a str,
+    state: DecisionState<'a>,
     questions: Questions<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assets: Option<JsonObject>,

@@ -1,0 +1,52 @@
+# node	category	deviations	reason
+tests/test_02_retrieval_strategies.py::test_each_retrieval_arm_runs_and_fusion_records_what_it_found	deviation	D-080	Requires Python's full per-arm retrieval and rerank trace; native recall exposes compact timings/counts.
+tests/test_02b_a_date_in_the_query.py::test_a_date_in_the_query_becomes_the_recall_window	deviation	D-080	Requires the full temporal trace: query anchor/window, per-arm hits and per-result temporal scores; native date behavior has independent model/engine parity tests.
+tests/test_04_recall_budget.py::test_a_tight_token_cap_does_not_shrink_the_search	deviation	D-080	Examines trace.query.budget, absent from the compact native trace.
+tests/test_04_recall_budget.py::test_each_budget_level_configures_a_deeper_search	deviation	D-080	Examines trace.query.budget, absent from the compact native trace.
+tests/test_07_temporal.py::test_query_timestamp_moves_the_now_that_decay_is_measured_from	deviation	D-080	Reads per-result trace.reranked score components, absent from native compact trace.
+tests/test_07_temporal.py::test_recency_decays_from_the_event_date	deviation	D-080	Reads per-result trace.reranked score components, absent from native compact trace.
+tests/test_07_temporal.py::test_the_trace_reports_the_anchor_the_query_actually_used	deviation	D-080	Requires trace.query.timestamp rather than the compact native query string.
+tests/test_08_extreme_dates.py::test_a_distant_past_date_ranks_rather_than_crashes	deviation	D-080	Reads per-result rerank score components in the full Python trace.
+tests/test_123_an_unusable_page_edit_fails_over.py::test_an_edit_that_misses_the_page_is_answered_by_the_next_member	deviation	D-044	Requires numbered fallback model chain for page edits.
+tests/test_12b_append_after_failure.py::test_a_failed_append_keeps_its_saved_paragraphs_and_the_retry_finishes_it	deviation	D-066	Requires a failed append to keep its earlier extracted paragraphs and retry only its tail; native appends are atomic.
+tests/test_19_reranker_failover.py::test_a_failed_over_recall_names_its_reranker_and_joins_its_logs	deviation	D-064	Uses the numbered environment reranker chain; native config has one provider.
+tests/test_34b_refresh_publication_rules.py::test_a_redraft_is_told_why_the_first_draft_was_refused	deviation	D-006, D-103	Starts a dynamic Python publication_rules_validator module.
+tests/test_34b_refresh_publication_rules.py::test_a_refused_page_keeps_the_last_accepted_one	deviation	D-006, D-103	Starts a dynamic Python publication_rules_validator module.
+tests/test_47_decision_orchestrated_reflect.py::test_a_page_refresh_follows_its_own_switch	deviation	D-083	Requires decision orchestration on page refresh.
+tests/test_47_decision_orchestrated_reflect.py::test_enough_evidence_answers_after_one_parallel_retrieval	deviation	D-083	Requires public decision-orchestrated Reflect.
+tests/test_47_decision_orchestrated_reflect.py::test_source_text_reaches_reflect_with_the_day_it_was_said	deviation	D-083	Requires decision-orchestrated evidence retrieval and ranking, not merely the native dated source text.
+tests/test_47_decision_orchestrated_reflect.py::test_the_query_rewrite_never_answers_empty	deviation	D-083	Requires public decision-orchestrator query rewrite.
+tests/test_47_reflect_abstain.py::test_nothing_to_say_costs_no_answer_call	deviation	D-083	Requires public abstain mode.
+tests/test_47_reflect_abstain.py::test_something_to_say_is_written_from_what_was_picked	deviation	D-083	Requires public abstain mode.
+tests/test_47_reflect_abstain.py::test_the_llm_finding_nothing_applies_is_silence_not_text	deviation	D-083	Requires public abstain mode.
+tests/test_47_reflect_abstain.py::test_without_abstain_the_same_request_answers	deviation	D-083	Runs the decision-orchestrated TypeSafe fixture and scripts only the closing answer. Ordinary agent opt-out remains enabled.
+tests/test_48_delta_gate.py::test_a_bank_that_opts_out_refreshes_with_reflect	deviation	D-083,D-087	The opted-out delta gate falls back to decision-orchestrated Reflect on the TypeSafe fixture and requires its query-rewrite turn.
+tests/test_48_delta_gate.py::test_nothing_that_changes_the_page_means_no_llm_call	deviation	D-087	Requires the deferred decision gate before page edit calls.
+tests/test_48_delta_gate.py::test_only_the_memory_that_changes_the_page_reaches_the_edit	deviation	D-087	Requires the deferred decision gate that filters memories for page edits.
+tests/test_63_file_upload_failures.py::test_a_failed_extraction_is_traceable_to_its_upload	deviation	D-105	Requires a completed conversion operation and separate failed retain child; native conversion and retain are one durable operation.
+tests/test_65c_logged_out_llm_failover.py::test_a_logged_out_primary_fails_over_to_the_next_member	deviation	D-002, D-044	Uses logged-out Python ChatGPT OAuth provider and a numbered model chain.
+tests/test_65d_unusable_reply_failover.py::test_a_schema_echo_is_answered_by_the_next_member	deviation	D-044	Requires numbered model chain fallback when the primary emits an unusable reply.
+tests/test_70_entities_and_graph.py::test_the_graph_reaches_a_fact_that_shares_no_words_with_the_query	deviation	D-080	Requires per-result graph-arm trace details absent from compact trace.
+tests/test_70_typesafe_reranker.py::test_a_deeper_cut_keeps_the_top_of_the_same_ranking	deviation	D-062	Controls listwise cut_level, while native legacy TypeSafe reranking uses pointwise questions.
+tests/test_70_typesafe_reranker.py::test_the_cut_shrinks_what_recall_returns	deviation	D-062	Controls listwise cut_level, while native legacy TypeSafe reranking uses pointwise questions.
+tests/test_74_entity_links.py::test_traversal_follows_the_replacement	deviation	D-080	Requires detailed graph trace to inspect changed traversal.
+tests/test_76_onnx_embeddings.py::test_real_onnx_memory_lifecycle[cpu]	optional-model	D-061, D-038	Upstream skip marker requires an actual E5 ONNX model. Separate local-model gate; no synthetic success.
+tests/test_77_onnx_reranker.py::test_recall_is_ranked_by_the_onnx_cross_encoder	optional-model	D-061, D-038	Upstream skip marker requires actual ONNX cross-encoder assets. Separate local-model gate.
+tests/test_82_tag_scoped_access.py::test_dan_can_read_the_rule_but_cannot_change_it	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_82_tag_scoped_access.py::test_dan_cannot_open_kates_private_memory_by_id	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_82_tag_scoped_access.py::test_dan_cannot_reach_kates_document_by_any_door	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_82_tag_scoped_access.py::test_dan_recalls_his_memories_and_the_rule_but_not_kates_note	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_82_tag_scoped_access.py::test_dan_sees_only_the_entities_of_what_he_can_read	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_82_tag_scoped_access.py::test_the_label_puts_only_the_rule_in_the_shared_scope	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to assign caller scopes.
+tests/test_83_bank_scoped_import.py::test_a_bank_scoped_key_imports_only_into_its_own_bank	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator for scoped bank import.
+tests/test_84_import_gate.py::test_the_import_gate_refuses_an_archive_by_its_documents	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator to refuse archive contents.
+tests/test_85_refused_write_keeps_no_attachment.py::test_a_write_scope_refusal_keeps_no_attachment[async]	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator for write refusal.
+tests/test_85_refused_write_keeps_no_attachment.py::test_a_write_scope_refusal_keeps_no_attachment[sync]	deviation	D-006, D-103	Uses dynamic Python tag_scope_validator for write refusal.
+tests/test_95b_model_call_extension.py::test_every_model_call_reaches_the_extension	deviation	D-007, D-006	Starts dynamic Python jsonl_model_calls extension.
+tests/test_95d_memory_review_extension.py::test_appending_to_a_document_keeps_the_tags_the_review_gave_its_earlier_memories	deviation	D-006, D-103	Starts dynamic Python memory_review_validator.
+tests/test_95d_memory_review_extension.py::test_the_extension_drops_and_tags_memories_and_observations	deviation	D-006, D-103	Starts dynamic Python memory_review_validator.
+tests/test_98_bank_llm_routing.py::test_a_bank_can_run_on_an_llm_of_its_own	deviation	D-007, D-044	Starts dynamic Python bank LLM routing extension with metadata routing.
+tests/test_98_bank_llm_routing.py::test_a_bank_with_no_key_is_refused_not_billed_to_the_server	deviation	D-007, D-044	Starts dynamic Python bank LLM routing extension with metadata routing.
+tests/test_98_bank_llm_routing.py::test_every_operation_bills_the_bank_key	deviation	D-007, D-044	Starts dynamic Python bank LLM routing extension with metadata routing.
+tests/test_98_bank_llm_routing.py::test_two_banks_are_billed_to_two_keys	deviation	D-007, D-044	Starts dynamic Python bank LLM routing extension with metadata routing.
+tests/test_99b_custom_llm_provider.py::test_every_model_call_goes_through_the_custom_provider	deviation	D-002	Starts a custom dynamic Python module provider.

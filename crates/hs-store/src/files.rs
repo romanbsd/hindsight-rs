@@ -820,6 +820,8 @@ pub(crate) fn push_fact_attachment_matches<'a>(
 
 /// Resolve marker IDs from the current chunk alias `c` using the document-scoped
 /// index. The fallback handles legacy short IDs containing an embedded marker.
+/// Measure the closing marker using PostgreSQL's encoding: it occupies one
+/// character in UTF-8 databases and three bytes in `SQL_ASCII` databases.
 pub(crate) fn chunk_attachment_matches(s: &Schema<'_>) -> String {
     let attachments = s.qualify("attachments");
     format!(
@@ -827,7 +829,7 @@ pub(crate) fn chunk_attachment_matches(s: &Schema<'_>) -> String {
             SELECT DISTINCT left(part,closing-1) AS short_id
             FROM unnest(string_to_array(c.chunk_text,'⟦hs-att:')) WITH ORDINALITY parts(part,ord)
             CROSS JOIN LATERAL generate_series(1,least(13,length(part))) ends(closing)
-            WHERE ord>1 AND substring(part,closing,1)='⟧'
+            WHERE ord>1 AND substring(part,closing,length('⟧'))='⟧'
         ) refs JOIN {attachments} a ON a.bank_id=c.bank_id AND a.document_id=c.document_id
             AND a.short_id=refs.short_id
         UNION

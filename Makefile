@@ -7,15 +7,20 @@
 #   make PROFILE=dev agent
 #   make test       # Rust tests (default + all features) and the UI's vitest suite
 #   make coverage   # Rust coverage (cargo-llvm-cov): summary + target/llvm-cov/html/index.html
+#   make test-live / coverage-live  # disposable PostgreSQL 18 and text2date weights
+#   make systest    # release binaries and pinned Python acceptance stories
 
 CARGO   ?= cargo
 NPM     ?= npm
 PROFILE ?= release
 
+# Read reviewed skip names from ignored-test reasons; fail on inventory drift.
+LIVE_TEST_ARGS = --ignored --test-threads=1
+
 REF := hindsight
 UI  := $(REF)/hindsight-control-plane
 
-.PHONY: all agent ui test test-agent test-ui coverage clean
+.PHONY: all agent ui test test-agent test-ui test-live systest coverage coverage-live coverage-report clean
 
 all: agent ui
 
@@ -42,9 +47,27 @@ test-agent:
 test-ui: $(REF)/node_modules/.package-lock.json
 	cd $(REF) && $(NPM) test -w @vectorize-io/hindsight-control-plane
 
-# ponytail: Rust only. The UI is unmodified reference code; its coverage isn't ours to track.
+test-live:
+	@skips=$$(python3 scripts/live_test_args.py) && \
+	  $(CARGO) test --locked --workspace --all-features -- $(LIVE_TEST_ARGS) $$skips
+
+systest:
+	$(CARGO) build --locked --release --package hindsight --bins
+	python3 scripts/systest.py
+
+# Rust only. The unmodified reference UI has its own coverage.
 coverage:
+	$(CARGO) llvm-cov --locked --workspace --all-features --html
+	$(CARGO) llvm-cov report --summary-only
+
+coverage-live:
+	$(CARGO) llvm-cov clean --workspace --locked
 	$(CARGO) llvm-cov --locked --workspace --all-features --no-report
+	@skips=$$(python3 scripts/live_test_args.py) && \
+	  $(CARGO) llvm-cov --locked --workspace --all-features --no-report -- $(LIVE_TEST_ARGS) $$skips
+	$(MAKE) coverage-report
+
+coverage-report:
 	$(CARGO) llvm-cov report --html
 	$(CARGO) llvm-cov report --summary-only
 

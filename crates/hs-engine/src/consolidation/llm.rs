@@ -84,6 +84,7 @@ impl Calls<'_> {
             }=>result?};
             match reply {
                 Ok(reply) => {
+                    hs_models::llm::completion_policy(&reply)?;
                     if reply.finish_reason() == Some(FinishReason::Length) {
                         return Err(BatchError::Input(Error::Upstream(
                             "Consolidation exceeded the model's output limit".into(),
@@ -107,9 +108,15 @@ impl Calls<'_> {
                                 || error.provider_response_status().is_some_and(|status| {
                                     matches!(status.as_u16(), 400 | 413 | 422)
                                 });
-                        let error = Error::Other(
-                            anyhow::Error::new(error).context("Consolidation completion failed"),
-                        );
+                        let error = hs_models::llm::classify_provider_error(error);
+                        if matches!(
+                            error,
+                            Error::ProviderContentPolicy
+                                | Error::ProviderAuth { .. }
+                                | Error::ProviderDeferred { .. }
+                        ) {
+                            return Err(BatchError::Fatal(error));
+                        }
                         return Err(if outage {
                             BatchError::Outage(error)
                         } else if input {
@@ -177,6 +184,7 @@ impl Calls<'_> {
         let index = context.index.clone();
         let zone = context.zone.clone();
         let no_capacity = context.no_capacity;
+        let scope_tags = context.scope_tags.to_vec();
         hs_core::cpu::bounded_cpu(self.cpu_slots, move || {
             normalize::normalize(
                 &body,
@@ -187,6 +195,7 @@ impl Calls<'_> {
                     index: &index,
                     zone: &zone,
                     no_capacity,
+                    scope_tags: &scope_tags,
                 },
             )
         })

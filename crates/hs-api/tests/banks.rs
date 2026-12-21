@@ -468,3 +468,124 @@ async fn session_and_knowledge_feature_flags_match_routes() {
     assert_eq!(status, StatusCode::OK, "{body}");
     enabled.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with pgvector"]
+#[allow(clippy::too_many_lines)] // The first-write and recreated-bank assertions share one scenario.
+async fn default_bank_template_is_applied_on_first_write_and_keeps_explicit_overrides() {
+    let app = common::fixture_with(|config| {
+        config.default_bank_template=Some(json!({
+            "version":"1",
+            "bank":{"retain_chunk_size":1024,"reflect_mission":"Track the repository"},
+            "mental_models":[{"id":"welcome","name":"Welcome","source_query":"What was learned?"}],
+            "directives":[{"name":"House rules","content":"Use the terminology of the repository"}]
+        }).as_object().unwrap().clone());
+    })
+    .await;
+    let base = "/v1/default/banks/folder-first";
+    request(
+        &app,
+        "POST",
+        &format!("{base}/pages/folders"),
+        json!({"name":"Initiatives"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let config = request(
+        &app,
+        "GET",
+        &format!("{base}/config"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        config["overrides"],
+        json!({"retain_chunk_size":1024,"reflect_mission":"Track the repository"})
+    );
+    let template = request(
+        &app,
+        "GET",
+        &format!("{base}/export"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(template["mental_models"][0]["id"], "welcome");
+    assert_eq!(template["directives"][0]["name"], "House rules");
+    request(
+        &app,
+        "POST",
+        &format!("{base}/pages/folders"),
+        json!({"name":"Another"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let template = request(
+        &app,
+        "GET",
+        &format!("{base}/export"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(template["mental_models"].as_array().unwrap().len(), 1);
+    assert_eq!(template["directives"].as_array().unwrap().len(), 1);
+
+    let config_first = "/v1/default/banks/config-first";
+    let config = request(
+        &app,
+        "PATCH",
+        &format!("{config_first}/config"),
+        json!({"updates":{"retain_chunk_size":2048}}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        config["overrides"],
+        json!({"retain_chunk_size":2048,"reflect_mission":"Track the repository"})
+    );
+    let template = request(
+        &app,
+        "GET",
+        &format!("{config_first}/export"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(template["directives"][0]["name"], "House rules");
+
+    let schema = hs_store::Schema::new(&app.schema).unwrap();
+    let old = app
+        .store
+        .get_bank_identity(&schema, "folder-first")
+        .await
+        .unwrap()
+        .unwrap();
+    app.store
+        .delete_bank(&schema, "folder-first")
+        .await
+        .unwrap();
+    app.store
+        .ensure_bank(&schema, "folder-first", &hs_store::BankDefaults::default())
+        .await
+        .unwrap();
+    let ctx = hs_core::RequestContext {
+        schema: Some(app.schema.clone()),
+        ..Default::default()
+    };
+    app.engine
+        .apply_default_bank_resources("folder-first", Some(old), &ctx)
+        .await;
+    let template = request(
+        &app,
+        "GET",
+        &format!("{base}/export"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(template["mental_models"].is_null());
+    assert!(template["directives"].is_null());
+    app.cleanup().await;
+}

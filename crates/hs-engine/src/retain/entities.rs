@@ -930,3 +930,7 @@ mod transfer_benchmark {
         store.pool().close().await;
     }
 }
+
+#[cfg(test)]
+#[path = "entities_golden.rs"]
+mod golden;

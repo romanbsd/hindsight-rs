@@ -1,0 +1,2246 @@
+{
+  "models": {
+    "consolidation_facts": {
+      "name": "_FactBatchResponse",
+      "schema": {
+        "$defs": {
+          "_DeleteAction": {
+            "description": "One DELETE from an LLM response.\n\n``observation_id`` stays required — a delete naming no target has no defensible\nfallback, and guessing one would remove the wrong observation. But rejecting the\nentry rejects the ENTIRE ``_FactBatchResponse``, taking the batch's\nperfectly good creates and updates with it (#4152), so a near-miss is worth\nabsorbing rather than paying a bisected re-run for: models that copy the\nobservation's own field name emit ``id``, which is unambiguous here because a\ndelete entry has exactly one identifier. ``populate_by_name`` keeps the\ncanonical name working for in-process construction, and the generated JSON\nschema still advertises ``observation_id`` alone (pydantic emits the first\nof the ``AliasChoices``), so what a grammar-constrained provider is told to\nemit does not change — this only widens what a free-form one gets away with.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "merged_into": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Merged Into"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id"
+            ],
+            "title": "_DeleteAction",
+            "type": "object"
+          },
+          "_FactDecision": {
+            "description": "One answer entry: everything one new fact does.",
+            "properties": {
+              "fact_id": {
+                "default": "",
+                "title": "Fact Id",
+                "type": "string"
+              },
+              "about": {
+                "default": "",
+                "title": "About",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "existing": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/_ObservationChange"
+                },
+                "title": "Existing",
+                "type": "array"
+              },
+              "adds": {
+                "default": "",
+                "title": "Adds",
+                "type": "string"
+              },
+              "new": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "New",
+                "type": "array"
+              },
+              "same_as_fact": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Same As Fact"
+              }
+            },
+            "required": [
+              "fact_id",
+              "about",
+              "kind",
+              "existing",
+              "adds",
+              "new"
+            ],
+            "title": "_FactDecision",
+            "type": "object"
+          },
+          "_ObservationChange": {
+            "description": "One existing observation a fact's answer entry judges.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "observation_about": {
+                "default": "",
+                "title": "Observation About",
+                "type": "string"
+              },
+              "effect": {
+                "default": "",
+                "title": "Effect",
+                "type": "string"
+              },
+              "observation_text": {
+                "default": "",
+                "title": "Observation Text",
+                "type": "string"
+              },
+              "text": {
+                "default": "",
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id",
+              "observation_about",
+              "effect"
+            ],
+            "title": "_ObservationChange",
+            "type": "object"
+          }
+        },
+        "description": "The consolidation answer: one entry per new fact, turned into actions by :meth:`to_actions`.",
+        "properties": {
+          "facts": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_FactDecision"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "deletes": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_DeleteAction"
+            },
+            "title": "Deletes",
+            "type": "array"
+          }
+        },
+        "title": "_FactBatchResponse",
+        "type": "object"
+      }
+    },
+    "consolidation_facts_constrained": {
+      "name": "_Constrained",
+      "schema": {
+        "$defs": {
+          "_Change": {
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "observation_about": {
+                "default": "",
+                "title": "Observation About",
+                "type": "string"
+              },
+              "effect": {
+                "default": "",
+                "enum": [
+                  "unrelated",
+                  "repeats",
+                  "changes",
+                  "ends"
+                ],
+                "title": "Effect",
+                "type": "string"
+              },
+              "observation_text": {
+                "default": "",
+                "title": "Observation Text",
+                "type": "string"
+              },
+              "text": {
+                "default": "",
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id",
+              "observation_about",
+              "effect"
+            ],
+            "title": "_Change",
+            "type": "object"
+          },
+          "_DeleteAction": {
+            "description": "One DELETE from an LLM response.\n\n``observation_id`` stays required — a delete naming no target has no defensible\nfallback, and guessing one would remove the wrong observation. But rejecting the\nentry rejects the ENTIRE ``_FactBatchResponse``, taking the batch's\nperfectly good creates and updates with it (#4152), so a near-miss is worth\nabsorbing rather than paying a bisected re-run for: models that copy the\nobservation's own field name emit ``id``, which is unambiguous here because a\ndelete entry has exactly one identifier. ``populate_by_name`` keeps the\ncanonical name working for in-process construction, and the generated JSON\nschema still advertises ``observation_id`` alone (pydantic emits the first\nof the ``AliasChoices``), so what a grammar-constrained provider is told to\nemit does not change — this only widens what a free-form one gets away with.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "merged_into": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Merged Into"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id"
+            ],
+            "title": "_DeleteAction",
+            "type": "object"
+          },
+          "_Fact": {
+            "properties": {
+              "fact_id": {
+                "default": "",
+                "enum": [
+                  "F1",
+                  "F2"
+                ],
+                "title": "Fact Id",
+                "type": "string"
+              },
+              "about": {
+                "default": "",
+                "title": "About",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "enum": [
+                  "lasting",
+                  "momentary"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "existing": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/_Change"
+                },
+                "title": "Existing",
+                "type": "array"
+              },
+              "adds": {
+                "default": "",
+                "enum": [
+                  "yes",
+                  "no"
+                ],
+                "title": "Adds",
+                "type": "string"
+              },
+              "new": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "New",
+                "type": "array"
+              },
+              "same_as_fact": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Same As Fact"
+              }
+            },
+            "required": [
+              "fact_id",
+              "about",
+              "kind",
+              "existing",
+              "adds",
+              "new"
+            ],
+            "title": "_Fact",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "facts": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_Fact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "deletes": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_DeleteAction"
+            },
+            "title": "Deletes",
+            "type": "array"
+          }
+        },
+        "title": "_Constrained",
+        "type": "object"
+      }
+    },
+    "consolidation_facts_strict": {
+      "name": "_Constrained",
+      "schema": {
+        "$defs": {
+          "_DeleteAction": {
+            "description": "One DELETE from an LLM response.\n\n``observation_id`` stays required — a delete naming no target has no defensible\nfallback, and guessing one would remove the wrong observation. But rejecting the\nentry rejects the ENTIRE ``_FactBatchResponse``, taking the batch's\nperfectly good creates and updates with it (#4152), so a near-miss is worth\nabsorbing rather than paying a bisected re-run for: models that copy the\nobservation's own field name emit ``id``, which is unambiguous here because a\ndelete entry has exactly one identifier. ``populate_by_name`` keeps the\ncanonical name working for in-process construction, and the generated JSON\nschema still advertises ``observation_id`` alone (pydantic emits the first\nof the ``AliasChoices``), so what a grammar-constrained provider is told to\nemit does not change — this only widens what a free-form one gets away with.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "merged_into": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Merged Into"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id"
+            ],
+            "title": "_DeleteAction",
+            "type": "object"
+          },
+          "_Fact": {
+            "properties": {
+              "fact_id": {
+                "default": "",
+                "enum": [
+                  "F1",
+                  "F2"
+                ],
+                "title": "Fact Id",
+                "type": "string"
+              },
+              "about": {
+                "default": "",
+                "title": "About",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "enum": [
+                  "lasting",
+                  "momentary"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "existing": {
+                "default": [],
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "changes": "#/$defs/_RewriteChange",
+                      "ends": "#/$defs/_RewriteChange",
+                      "repeats": "#/$defs/_RepeatChange",
+                      "unrelated": "#/$defs/_UnrelatedChange"
+                    },
+                    "propertyName": "effect"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/_UnrelatedChange"
+                    },
+                    {
+                      "$ref": "#/$defs/_RepeatChange"
+                    },
+                    {
+                      "$ref": "#/$defs/_RewriteChange"
+                    }
+                  ]
+                },
+                "title": "Existing",
+                "type": "array"
+              },
+              "adds": {
+                "default": "",
+                "enum": [
+                  "yes",
+                  "no"
+                ],
+                "title": "Adds",
+                "type": "string"
+              },
+              "new": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "New",
+                "type": "array"
+              },
+              "same_as_fact": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Same As Fact"
+              }
+            },
+            "required": [
+              "fact_id",
+              "about",
+              "kind",
+              "existing",
+              "adds",
+              "new"
+            ],
+            "title": "_Fact",
+            "type": "object"
+          },
+          "_RepeatChange": {
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "observation_about": {
+                "default": "",
+                "title": "Observation About",
+                "type": "string"
+              },
+              "effect": {
+                "const": "repeats",
+                "title": "Effect",
+                "type": "string"
+              },
+              "observation_text": {
+                "default": "",
+                "title": "Observation Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id",
+              "effect",
+              "observation_about",
+              "observation_text"
+            ],
+            "title": "_RepeatChange",
+            "type": "object"
+          },
+          "_RewriteChange": {
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "observation_about": {
+                "default": "",
+                "title": "Observation About",
+                "type": "string"
+              },
+              "effect": {
+                "enum": [
+                  "changes",
+                  "ends"
+                ],
+                "title": "Effect",
+                "type": "string"
+              },
+              "observation_text": {
+                "default": "",
+                "title": "Observation Text",
+                "type": "string"
+              },
+              "text": {
+                "default": "",
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id",
+              "effect",
+              "observation_about",
+              "observation_text",
+              "text"
+            ],
+            "title": "_RewriteChange",
+            "type": "object"
+          },
+          "_UnrelatedChange": {
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "observation_about": {
+                "default": "",
+                "title": "Observation About",
+                "type": "string"
+              },
+              "effect": {
+                "const": "unrelated",
+                "title": "Effect",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id",
+              "effect",
+              "observation_about"
+            ],
+            "title": "_UnrelatedChange",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "facts": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_Fact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "deletes": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_DeleteAction"
+            },
+            "title": "Deletes",
+            "type": "array"
+          }
+        },
+        "title": "_Constrained",
+        "type": "object"
+      }
+    },
+    "consolidation_dedup": {
+      "name": "_DedupDecision",
+      "schema": {
+        "description": "Focused 1-by-1 verdict for whether a new observation duplicates an existing one.",
+        "properties": {
+          "action": {
+            "default": "keep",
+            "enum": [
+              "merge",
+              "keep"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "title": "_DedupDecision",
+        "type": "object"
+      }
+    },
+    "consolidation_actions": {
+      "name": "_ConsolidationBatchResponse",
+      "schema": {
+        "$defs": {
+          "_CreateAction": {
+            "description": "A new observation, built from an answer entry by :meth:`_FactBatchResponse.to_actions`.",
+            "properties": {
+              "text": {
+                "title": "Text",
+                "type": "string"
+              },
+              "source_fact_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Source Fact Ids",
+                "type": "array"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "source_fact_ids"
+            ],
+            "title": "_CreateAction",
+            "type": "object"
+          },
+          "_DeleteAction": {
+            "description": "One DELETE from an LLM response.\n\n``observation_id`` stays required — a delete naming no target has no defensible\nfallback, and guessing one would remove the wrong observation. But rejecting the\nentry rejects the ENTIRE ``_FactBatchResponse``, taking the batch's\nperfectly good creates and updates with it (#4152), so a near-miss is worth\nabsorbing rather than paying a bisected re-run for: models that copy the\nobservation's own field name emit ``id``, which is unambiguous here because a\ndelete entry has exactly one identifier. ``populate_by_name`` keeps the\ncanonical name working for in-process construction, and the generated JSON\nschema still advertises ``observation_id`` alone (pydantic emits the first\nof the ``AliasChoices``), so what a grammar-constrained provider is told to\nemit does not change — this only widens what a free-form one gets away with.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "merged_into": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Merged Into"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observation_id"
+            ],
+            "title": "_DeleteAction",
+            "type": "object"
+          },
+          "_SkipAction": {
+            "description": "A new fact the model judged chatter (``kind: \"momentary\"``).\n\nNaming it tells a judgement apart from an oversight: a fact the response neither cites nor\nskips was forgotten and is asked again, a skipped one is settled. Without it every\nunaddressed fact looked forgotten, and asking chatter again alone got it stored.",
+            "properties": {
+              "fact_id": {
+                "title": "Fact Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "fact_id"
+            ],
+            "title": "_SkipAction",
+            "type": "object"
+          },
+          "_UpdateAction": {
+            "description": "A rewrite of an existing observation, built by :meth:`_FactBatchResponse.to_actions`.",
+            "properties": {
+              "observation_id": {
+                "title": "Observation Id",
+                "type": "string"
+              },
+              "reason": {
+                "default": "",
+                "title": "Reason",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              },
+              "source_fact_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Source Fact Ids",
+                "type": "array"
+              }
+            },
+            "required": [
+              "observation_id",
+              "text",
+              "source_fact_ids"
+            ],
+            "title": "_UpdateAction",
+            "type": "object"
+          }
+        },
+        "description": "The writes an answer turns into (:meth:`_FactBatchResponse.to_actions`).",
+        "properties": {
+          "creates": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_CreateAction"
+            },
+            "title": "Creates",
+            "type": "array"
+          },
+          "updates": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_UpdateAction"
+            },
+            "title": "Updates",
+            "type": "array"
+          },
+          "deletes": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_DeleteAction"
+            },
+            "title": "Deletes",
+            "type": "array"
+          },
+          "skips": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/_SkipAction"
+            },
+            "title": "Skips",
+            "type": "array"
+          }
+        },
+        "title": "_ConsolidationBatchResponse",
+        "type": "object"
+      }
+    },
+    "structured_document": {
+      "name": "StructuredDocument",
+      "schema": {
+        "$defs": {
+          "Block": {
+            "additionalProperties": false,
+            "description": "One markdown fragment — a paragraph, a list, a table, a code fence.\n\n``text`` is stored exactly as authored (interior indentation, hard line\nbreaks and table pipes included) and rendered exactly as stored.",
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "title": "Block",
+            "type": "object"
+          },
+          "Section": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "heading": {
+                "default": "",
+                "title": "Heading",
+                "type": "string"
+              },
+              "level": {
+                "default": 2,
+                "maximum": 6,
+                "minimum": 1,
+                "title": "Level",
+                "type": "integer"
+              },
+              "blocks": {
+                "items": {
+                  "$ref": "#/$defs/Block"
+                },
+                "title": "Blocks",
+                "type": "array"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "title": "Section",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Top-level structured representation of a mental model.",
+        "properties": {
+          "version": {
+            "default": 2,
+            "title": "Version",
+            "type": "integer"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/$defs/Section"
+            },
+            "title": "Sections",
+            "type": "array"
+          }
+        },
+        "title": "StructuredDocument",
+        "type": "object"
+      }
+    },
+    "canonical_document": {
+      "name": "CanonicalDocument",
+      "schema": {
+        "$defs": {
+          "Block": {
+            "additionalProperties": false,
+            "description": "One markdown fragment — a paragraph, a list, a table, a code fence.\n\n``text`` is stored exactly as authored (interior indentation, hard line\nbreaks and table pipes included) and rendered exactly as stored.",
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "title": "Block",
+            "type": "object"
+          },
+          "Section": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "heading": {
+                "default": "",
+                "title": "Heading",
+                "type": "string"
+              },
+              "level": {
+                "default": 2,
+                "maximum": 6,
+                "minimum": 1,
+                "title": "Level",
+                "type": "integer"
+              },
+              "blocks": {
+                "items": {
+                  "$ref": "#/$defs/Block"
+                },
+                "title": "Blocks",
+                "type": "array"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "title": "Section",
+            "type": "object"
+          },
+          "StructuredDocument": {
+            "additionalProperties": false,
+            "description": "Top-level structured representation of a mental model.",
+            "properties": {
+              "version": {
+                "default": 2,
+                "title": "Version",
+                "type": "integer"
+              },
+              "sections": {
+                "items": {
+                  "$ref": "#/$defs/Section"
+                },
+                "title": "Sections",
+                "type": "array"
+              }
+            },
+            "title": "StructuredDocument",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "A document and the structure it renders from — the pair that must be stored together.\n\n``markdown`` and ``structure`` are two views of one document, and every write\nof ``mental_models.content`` has to persist both. Storing markdown alone\nleaves the next delta refresh to reconstruct a structure nobody reviewed;\nstoring a structure that does not render to the stored markdown is the\ndivergence that let a degraded document reach users one refresh after it was\ncreated (#3361). Returning them as one value makes it hard to write one and\nforget the other.",
+        "properties": {
+          "markdown": {
+            "title": "Markdown",
+            "type": "string"
+          },
+          "structure": {
+            "$ref": "#/$defs/StructuredDocument"
+          }
+        },
+        "required": [
+          "markdown",
+          "structure"
+        ],
+        "title": "CanonicalDocument",
+        "type": "object"
+      }
+    },
+    "reflect_action_batch": {
+      "name": "ReflectActionBatch",
+      "schema": {
+        "$defs": {
+          "ObservationSection": {
+            "description": "A section within an observation with its supporting memories.",
+            "properties": {
+              "title": {
+                "description": "Section header (can be empty for intro)",
+                "title": "Title",
+                "type": "string"
+              },
+              "text": {
+                "description": "Section content - no headers, use lists/tables/bold",
+                "title": "Text",
+                "type": "string"
+              },
+              "memory_ids": {
+                "description": "Memory IDs supporting this section",
+                "items": {
+                  "type": "string"
+                },
+                "title": "Memory Ids",
+                "type": "array"
+              }
+            },
+            "required": [
+              "title",
+              "text"
+            ],
+            "title": "ObservationSection",
+            "type": "object"
+          },
+          "ReflectAction": {
+            "description": "Single action the reflect agent can take.",
+            "properties": {
+              "tool": {
+                "description": "Tool to invoke: list_observations, get_observation, recall, expand, or done",
+                "enum": [
+                  "list_observations",
+                  "get_observation",
+                  "recall",
+                  "expand",
+                  "done"
+                ],
+                "title": "Tool",
+                "type": "string"
+              },
+              "observation_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Observation ID for get_observation",
+                "title": "Observation Id"
+              },
+              "query": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Search query for recall",
+                "title": "Query"
+              },
+              "max_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Max tokens for recall results (default 2048)",
+                "title": "Max Tokens"
+              },
+              "memory_ids": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Memory IDs supporting the answer",
+                "title": "Memory Ids"
+              },
+              "depth": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "chunk",
+                      "document"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Expansion depth for expand",
+                "title": "Depth"
+              },
+              "observation_sections": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ObservationSection"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Observation sections for done action (when output_mode=observations)",
+                "title": "Observation Sections"
+              },
+              "answer": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Well-formatted markdown answer for done action",
+                "title": "Answer"
+              },
+              "model_ids": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Mental model IDs supporting the answer",
+                "title": "Model Ids"
+              },
+              "reasoning": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Brief reasoning for this action",
+                "title": "Reasoning"
+              }
+            },
+            "required": [
+              "tool"
+            ],
+            "title": "ReflectAction",
+            "type": "object"
+          }
+        },
+        "description": "Batch of actions for parallel execution.",
+        "properties": {
+          "actions": {
+            "description": "List of actions to execute in parallel",
+            "items": {
+              "$ref": "#/$defs/ReflectAction"
+            },
+            "title": "Actions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "title": "ReflectActionBatch",
+        "type": "object"
+      }
+    },
+    "reflect_length_rewrite": {
+      "name": "LengthRewrite",
+      "schema": {
+        "$defs": {
+          "Block": {
+            "additionalProperties": false,
+            "description": "One markdown fragment — a paragraph, a list, a table, a code fence.\n\n``text`` is stored exactly as authored (interior indentation, hard line\nbreaks and table pipes included) and rendered exactly as stored.",
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "title": "Block",
+            "type": "object"
+          },
+          "Section": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "heading": {
+                "default": "",
+                "title": "Heading",
+                "type": "string"
+              },
+              "level": {
+                "default": 2,
+                "maximum": 6,
+                "minimum": 1,
+                "title": "Level",
+                "type": "integer"
+              },
+              "blocks": {
+                "items": {
+                  "$ref": "#/$defs/Block"
+                },
+                "title": "Blocks",
+                "type": "array"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "title": "Section",
+            "type": "object"
+          },
+          "StructuredDocument": {
+            "additionalProperties": false,
+            "description": "Top-level structured representation of a mental model.",
+            "properties": {
+              "version": {
+                "default": 2,
+                "title": "Version",
+                "type": "integer"
+              },
+              "sections": {
+                "items": {
+                  "$ref": "#/$defs/Section"
+                },
+                "title": "Sections",
+                "type": "array"
+              }
+            },
+            "title": "StructuredDocument",
+            "type": "object"
+          }
+        },
+        "description": "Outcome of the post-hoc ``max_tokens`` rewrite of a final answer.\n\n``applied`` is False when the answer was already inside the budget (or there\nwas no budget), in which case ``markdown``/``structure`` are the inputs\nunchanged and every token count is zero.",
+        "properties": {
+          "applied": {
+            "description": "Whether a rewrite call was actually made",
+            "title": "Applied",
+            "type": "boolean"
+          },
+          "markdown": {
+            "description": "The answer text after the rewrite",
+            "title": "Markdown",
+            "type": "string"
+          },
+          "structure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StructuredDocument"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The document ``markdown`` renders from, when the answer is a document"
+          },
+          "duration_ms": {
+            "default": 0,
+            "description": "Rewrite call duration in milliseconds",
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "description": "Input tokens used by the rewrite call",
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "description": "Visible output tokens used by the rewrite call",
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "cached_tokens": {
+            "default": 0,
+            "description": "Cached prefix tokens. Subset of input_tokens.",
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "thoughts_tokens": {
+            "default": 0,
+            "description": "Reasoning/thinking tokens, when reported by the provider",
+            "title": "Thoughts Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "applied",
+          "markdown"
+        ],
+        "title": "LengthRewrite",
+        "type": "object"
+      }
+    },
+    "reflect_abstain": {
+      "name": "AbstainAnswer",
+      "schema": {
+        "description": "An abstain reflect's answer, written from the memories the decision model picked.\n\n``check`` comes first so the model compares before it decides: with ``applies`` as the first field\nit committed to \"nothing conflicts\" before reading the code against the rule, and missed a change\nthat broke a recorded rule (an exact-name check where the decision said \"ends with\").",
+        "properties": {
+          "check": {
+            "default": "",
+            "description": "One or two short sentences: what the memories state, held against the context. Never shown.",
+            "title": "Check",
+            "type": "string"
+          },
+          "applies": {
+            "description": "True only if the memories state what the question asks for; false when the true answer is no or nothing.",
+            "title": "Applies",
+            "type": "boolean"
+          },
+          "answer": {
+            "default": "",
+            "description": "The answer, when it applies; empty otherwise.",
+            "title": "Answer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "applies"
+        ],
+        "title": "AbstainAnswer",
+        "type": "object"
+      }
+    },
+    "reflect_settled_abstain": {
+      "name": "SettledAbstainAnswer",
+      "schema": {
+        "description": "The answer, for a pick the decision model was sure of (``settled``), then whether it applies.\n\nNo ``check``: writing it first delayed the watcher's heads-up. ``applies`` comes after the answer,\nso it labels what was written instead of deciding it: without it a settled writer could answer\n\"Nothing conflicts.\" and the watcher delivered that as a note.",
+        "properties": {
+          "answer": {
+            "description": "The answer.",
+            "title": "Answer",
+            "type": "string"
+          },
+          "applies": {
+            "default": true,
+            "description": "False when the answer you wrote says the memories do not apply: nothing conflicts, no decision applies, or the answer is no.",
+            "title": "Applies",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "title": "SettledAbstainAnswer",
+        "type": "object"
+      }
+    },
+    "delta_operations": {
+      "name": "DeltaOperationList",
+      "schema": {
+        "$defs": {
+          "AddSectionOp": {
+            "additionalProperties": false,
+            "description": "Add a new section with its blocks, after after_section_id or at the end when null.\n\nafter_section_id is a section's id, or the heading of a section added earlier in this\nreply. Sections sent with the same after_section_id keep the order they were sent in.",
+            "properties": {
+              "op": {
+                "const": "add_section",
+                "default": "add_section",
+                "title": "Op",
+                "type": "string"
+              },
+              "heading": {
+                "title": "Heading",
+                "type": "string"
+              },
+              "level": {
+                "default": 2,
+                "maximum": 6,
+                "minimum": 1,
+                "title": "Level",
+                "type": "integer"
+              },
+              "blocks": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Blocks",
+                "type": "array"
+              },
+              "after_section_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "After Section Id"
+              },
+              "new_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "New Id"
+              }
+            },
+            "required": [
+              "heading"
+            ],
+            "title": "AddSectionOp",
+            "type": "object"
+          },
+          "AppendBlockOp": {
+            "additionalProperties": false,
+            "description": "Add a new block as the LAST block of a section. Takes no position: there is no after_block_id here (that is insert_block).",
+            "properties": {
+              "op": {
+                "const": "append_block",
+                "default": "append_block",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id",
+              "text"
+            ],
+            "title": "AppendBlockOp",
+            "type": "object"
+          },
+          "InsertBlockOp": {
+            "additionalProperties": false,
+            "description": "Add a new block directly after after_block_id, a block of the same section (null puts it first).",
+            "properties": {
+              "op": {
+                "const": "insert_block",
+                "default": "insert_block",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "after_block_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The id of the BLOCK in section_id the new block follows, copied exactly (all 9 characters), or null for first.",
+                "title": "After Block Id"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id",
+              "text"
+            ],
+            "title": "InsertBlockOp",
+            "type": "object"
+          },
+          "RemoveBlockOp": {
+            "additionalProperties": false,
+            "description": "Remove one existing block.",
+            "properties": {
+              "op": {
+                "const": "remove_block",
+                "default": "remove_block",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "block_id": {
+                "description": "The id of a BLOCK inside section_id, copied exactly from CURRENT DOCUMENT: \"b\" followed by 8 hex characters (e.g. \"b3f9a1c27\"), all 9 characters.",
+                "title": "Block Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id",
+              "block_id"
+            ],
+            "title": "RemoveBlockOp",
+            "type": "object"
+          },
+          "RemoveSectionOp": {
+            "additionalProperties": false,
+            "description": "Remove a whole section.",
+            "properties": {
+              "op": {
+                "const": "remove_section",
+                "default": "remove_section",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id"
+            ],
+            "title": "RemoveSectionOp",
+            "type": "object"
+          },
+          "RenameSectionOp": {
+            "additionalProperties": false,
+            "description": "Change a section's heading; its id stays.",
+            "properties": {
+              "op": {
+                "const": "rename_section",
+                "default": "rename_section",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "new_heading": {
+                "title": "New Heading",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id",
+              "new_heading"
+            ],
+            "title": "RenameSectionOp",
+            "type": "object"
+          },
+          "ReplaceBlockOp": {
+            "additionalProperties": false,
+            "description": "Replace the text of one existing block; its position and id stay.",
+            "properties": {
+              "op": {
+                "const": "replace_block",
+                "default": "replace_block",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "block_id": {
+                "description": "The id of a BLOCK inside section_id, copied exactly from CURRENT DOCUMENT: \"b\" followed by 8 hex characters (e.g. \"b3f9a1c27\"), all 9 characters.",
+                "title": "Block Id",
+                "type": "string"
+              },
+              "text": {
+                "title": "Text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "section_id",
+              "block_id",
+              "text"
+            ],
+            "title": "ReplaceBlockOp",
+            "type": "object"
+          },
+          "ReplaceSectionBlocksOp": {
+            "additionalProperties": false,
+            "description": "Replace every block of one section.",
+            "properties": {
+              "op": {
+                "const": "replace_section_blocks",
+                "default": "replace_section_blocks",
+                "title": "Op",
+                "type": "string"
+              },
+              "section_id": {
+                "description": "The id of a SECTION, copied exactly from CURRENT DOCUMENT. A section id is a slug of its heading (e.g. \"release-history\"), never a block id.",
+                "title": "Section Id",
+                "type": "string"
+              },
+              "blocks": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Blocks",
+                "type": "array"
+              }
+            },
+            "required": [
+              "section_id"
+            ],
+            "title": "ReplaceSectionBlocksOp",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "The operations to apply, in order. Every item of operations is a JSON object whose \"op\" key names the operation, carrying exactly the keys of that operation.",
+        "properties": {
+          "operations": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "add_section": "#/$defs/AddSectionOp",
+                  "append_block": "#/$defs/AppendBlockOp",
+                  "insert_block": "#/$defs/InsertBlockOp",
+                  "remove_block": "#/$defs/RemoveBlockOp",
+                  "remove_section": "#/$defs/RemoveSectionOp",
+                  "rename_section": "#/$defs/RenameSectionOp",
+                  "replace_block": "#/$defs/ReplaceBlockOp",
+                  "replace_section_blocks": "#/$defs/ReplaceSectionBlocksOp"
+                },
+                "propertyName": "op"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/AppendBlockOp"
+                },
+                {
+                  "$ref": "#/$defs/InsertBlockOp"
+                },
+                {
+                  "$ref": "#/$defs/ReplaceBlockOp"
+                },
+                {
+                  "$ref": "#/$defs/RemoveBlockOp"
+                },
+                {
+                  "$ref": "#/$defs/AddSectionOp"
+                },
+                {
+                  "$ref": "#/$defs/RemoveSectionOp"
+                },
+                {
+                  "$ref": "#/$defs/ReplaceSectionBlocksOp"
+                },
+                {
+                  "$ref": "#/$defs/RenameSectionOp"
+                }
+              ]
+            },
+            "title": "Operations",
+            "type": "array"
+          }
+        },
+        "title": "DeltaOperationList",
+        "type": "object"
+      }
+    }
+  },
+  "reflect_tools": {
+    "free": {
+      "name": "next_call",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "search_mental_models"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "description": "Search query to find relevant mental models"
+                      },
+                      "max_results": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "description": "Maximum number of mental models to return (default 5)"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "Brief explanation of why you're making this search (for debugging)"
+                      }
+                    },
+                    "required": [
+                      "query",
+                      "max_results",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "read_mental_models"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "mental_model_ids": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Ids of the mental models to read, exactly as search_mental_models gave them"
+                      },
+                      "max_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "description": "Token budget for the pages returned (default 6000). A page that would cross it is not read and comes back under not_read; the first page is always read."
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "Brief explanation of why you're reading these (for debugging)"
+                      }
+                    },
+                    "required": [
+                      "mental_model_ids",
+                      "max_tokens",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "search_observations"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "description": "Search query to find relevant observations"
+                      },
+                      "max_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "description": "Maximum tokens for results (default 5000). Use higher values for broader searches."
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "Brief explanation of why you're making this search (for debugging)"
+                      }
+                    },
+                    "required": [
+                      "query",
+                      "max_tokens",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "recall"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "description": "Search query string"
+                      },
+                      "max_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "description": "Optional limit on result size (default 2048). Use higher values for broader searches."
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "max_chunk_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "description": "Maximum tokens for raw source chunk text included alongside each memory fact (default 1000, min 1000). Chunks provide the surrounding context the fact was extracted from. Increase for broader context."
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "Brief explanation of why you're making this search (for debugging)"
+                      }
+                    },
+                    "required": [
+                      "query",
+                      "max_tokens",
+                      "max_chunk_tokens",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "expand"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "memory_ids": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Array of memory IDs from recall results (batch multiple for efficiency)"
+                      },
+                      "depth": {
+                        "type": "string",
+                        "enum": [
+                          "chunk",
+                          "document"
+                        ],
+                        "description": "chunk: surrounding text chunk, document: full source document"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "Brief explanation of why you need more context (for debugging)"
+                      }
+                    },
+                    "required": [
+                      "memory_ids",
+                      "depth",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "enum": [
+                      "done"
+                    ]
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "properties": {
+                      "answer": {
+                        "type": "string",
+                        "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. LANGUAGE: Write in the SAME language as the user's question."
+                      },
+                      "memory_ids": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "mental_model_ids": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Array of mental model IDs that support your answer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "observation_ids": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Array of observation IDs that support your answer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "answer_found": {
+                        "type": "boolean",
+                        "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+                      }
+                    },
+                    "required": [
+                      "answer",
+                      "memory_ids",
+                      "mental_model_ids",
+                      "observation_ids",
+                      "answer_found"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "call"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "named": {
+      "search_mental_models": {
+        "name": "search_mental_models",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search query to find relevant mental models"
+            },
+            "max_results": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "Maximum number of mental models to return (default 5)"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "description": "Brief explanation of why you're making this search (for debugging)"
+            }
+          },
+          "required": [
+            "query",
+            "max_results",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "read_mental_models": {
+        "name": "read_mental_models",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "mental_model_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Ids of the mental models to read, exactly as search_mental_models gave them"
+            },
+            "max_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "Token budget for the pages returned (default 6000). A page that would cross it is not read and comes back under not_read; the first page is always read."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "description": "Brief explanation of why you're reading these (for debugging)"
+            }
+          },
+          "required": [
+            "mental_model_ids",
+            "max_tokens",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "search_observations": {
+        "name": "search_observations",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search query to find relevant observations"
+            },
+            "max_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "Maximum tokens for results (default 5000). Use higher values for broader searches."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "description": "Brief explanation of why you're making this search (for debugging)"
+            }
+          },
+          "required": [
+            "query",
+            "max_tokens",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "recall": {
+        "name": "recall",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search query string"
+            },
+            "max_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "Optional limit on result size (default 2048). Use higher values for broader searches."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_chunk_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "Maximum tokens for raw source chunk text included alongside each memory fact (default 1000, min 1000). Chunks provide the surrounding context the fact was extracted from. Increase for broader context."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "description": "Brief explanation of why you're making this search (for debugging)"
+            }
+          },
+          "required": [
+            "query",
+            "max_tokens",
+            "max_chunk_tokens",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "expand": {
+        "name": "expand",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "memory_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Array of memory IDs from recall results (batch multiple for efficiency)"
+            },
+            "depth": {
+              "type": "string",
+              "enum": [
+                "chunk",
+                "document"
+              ],
+              "description": "chunk: surrounding text chunk, document: full source document"
+            },
+            "reason": {
+              "type": "string",
+              "description": "Brief explanation of why you need more context (for debugging)"
+            }
+          },
+          "required": [
+            "memory_ids",
+            "depth",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "done": {
+        "name": "done",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string",
+              "description": "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. LANGUAGE: Write in the SAME language as the user's question."
+            },
+            "memory_ids": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Array of memory IDs that support your answer (put IDs here, NOT in answer text)"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mental_model_ids": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Array of mental model IDs that support your answer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observation_ids": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Array of observation IDs that support your answer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "answer_found": {
+              "type": "boolean",
+              "description": "true if what you retrieved states the answer to the question. false if you are reporting that nothing (or not enough) is known about it."
+            }
+          },
+          "required": [
+            "answer",
+            "memory_ids",
+            "mental_model_ids",
+            "observation_ids",
+            "answer_found"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}

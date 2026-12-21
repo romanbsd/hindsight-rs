@@ -156,13 +156,17 @@ pub enum ClaimedRefresh {
 /// persists the completion checkpoint; these states cannot disagree.
 pub enum RefreshCommitOutcome<'a> {
     Success(&'a Value),
-    Failure { reason: &'a str, result: &'a Value },
+    Failure {
+        reason: &'a str,
+        result: &'a Value,
+        terminal: bool,
+    },
 }
 impl<'a> RefreshCommitOutcome<'a> {
     fn parts(&self) -> (&'a Value, Option<&'a str>, &'static str) {
         match *self {
             Self::Success(result) => (result, None, "mental_model_refresh"),
-            Self::Failure { reason, result } => {
+            Self::Failure { reason, result, .. } => {
                 (result, Some(reason), "mental_model_refresh_failure")
             }
         }
@@ -368,7 +372,34 @@ impl PgStore {
     /// # Errors
     /// Propagates storage failures; callers may log and retry reconciliation.
     pub async fn queue_retracted_mental_models(&self, s: &Schema<'_>, bank: &str) -> Result<usize> {
+        self.queue_retracted_mental_models_configured(s, bank, None)
+            .await
+    }
+
+    /// Schedule retractions using the caller's resolved observations setting, if available.
+    /// # Errors
+    /// Propagates storage failures; the caller may retry after its committed curation.
+    pub async fn queue_retracted_mental_models_configured(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        enable_observations: Option<bool>,
+    ) -> Result<usize> {
         self.with_bank_commit(s, bank, async |tx| {
+            let enable_observations = if let Some(enabled) = enable_observations {
+                enabled
+            } else {
+                let config = crate::banks::config_row(tx, s, bank, false).await?.unwrap_or_default();
+                config.get("enable_observations")
+                    .or_else(|| config.iter().find(|(key, _)| hs_core::config::normalize_config_key(key) == "enable_observations").map(|(_, value)| value))
+                    .and_then(Value::as_bool).unwrap_or(self.enable_observations)
+            };
+            // Consolidation's completion checks retracted grounding even in tag
+            // scopes unrelated to the pending facts. A bank without observations
+            // never reaches that hook, so it must schedule the deletion itself.
+            if enable_observations && Self::has_consolidation_backlog_in(tx, s, bank, &TagFilter::default()).await? {
+                return Ok(0);
+            }
             let candidates:Vec<String>=sqlx::query_scalar(&format!("SELECT m.id FROM {} m WHERE m.bank_id=$1 AND (m.trigger->>'refresh_after_consolidation'='true' OR coalesce(m.trigger->>'refresh_cron','')<>'' OR coalesce(m.trigger->>'full_refresh_cron','')<>'') AND (m.last_refresh_failed_at IS NULL OR m.last_refresh_failed_at<=m.last_refreshed_at) AND {} ORDER BY m.id",s.qualify("mental_models"),no_refresh_in_flight(&s.qualify("async_operations"))))
                 .bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             let ids=candidates.iter().map(String::as_str).collect::<Vec<_>>();
@@ -594,6 +625,13 @@ impl PgStore {
         let bank = &commit.baseline.bank_id;
         let id = &commit.baseline.id;
         let (outcome, failure, key) = commit.outcome.parts();
+        let notify = !matches!(
+            commit.outcome,
+            RefreshCommitOutcome::Failure {
+                terminal: false,
+                ..
+            }
+        );
         self.with_bank_commit(s,bank,async |tx| {
             if !Self::validate_model_bank_in(tx,s,commit.baseline).await?{return Err(Error::Replan)}
             let operations=s.qualify("async_operations");
@@ -606,7 +644,7 @@ impl PgStore {
             let updated=Self::mutate_mental_model_in(tx,s,commit.baseline,commit.mutation,commit.history_enabled,commit.return_model).await?;
             if let Some(failure)=failure && commit.history_enabled{
                     sqlx::query(&format!("INSERT INTO {} (mental_model_id,bank_id,content) VALUES ($1,$2,$3)",s.qualify("mental_model_history")))
-                        .bind(id).bind(bank).bind(Json(json!({"kind":"failure","failure_reason":failure,"outcome":outcome.get("outcome"),"error_message":outcome.get("error_message")}))).execute(&mut **tx).await.map_err(db)?;
+                        .bind(id).bind(bank).bind(Json(json!({"kind":"refresh_failed","failure_reason":failure,"outcome":outcome.get("outcome"),"error_message":outcome.get("error_message")}))).execute(&mut **tx).await.map_err(db)?;
             }
             if let Some(operation)=commit.operation{
                 sqlx::query(&format!("UPDATE {operations} SET result_metadata=jsonb_set(result_metadata,ARRAY[$3::text],$4::jsonb),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2"))
@@ -614,12 +652,14 @@ impl PgStore {
             }
             // D-087: queuing the logical event and document write together makes
             // successful worker replay idempotent. The delivery task keeps its own ID.
-            let data=json!({"mental_model_id":id,"name":commit.baseline.name,"outcome":outcome.get("outcome"),"failure_reason":failure,"error_message":outcome.get("error_message")});
-            let mut tasks=self.webhook_delivery_tasks_in(tx,s,bank,&[WebhookEvent::new("mental_model.refreshed",&data)],commit.operation.map(|op|op.operation_id)).await?.pop().unwrap_or_default();
-            for task in &mut tasks {
-                task.payload["status"]=json!(if failure.is_some(){"failed"}else{"completed"});
+            if notify {
+                let data=json!({"mental_model_id":id,"name":commit.baseline.name,"outcome":outcome.get("outcome"),"failure_reason":failure,"error_message":outcome.get("error_message")});
+                let mut tasks=self.webhook_delivery_tasks_in(tx,s,bank,&[WebhookEvent::new("mental_model.refreshed",&data)],commit.operation.map(|op|op.operation_id)).await?.pop().unwrap_or_default();
+                for task in &mut tasks {
+                    task.payload["status"]=json!(if failure.is_some(){"failed"}else{"completed"});
+                }
+                Self::insert_operations_in(tx,s,bank,&tasks).await?;
             }
-            Self::insert_operations_in(tx,s,bank,&tasks).await?;
             if let Some(audit)=commit.audit{Self::insert_audit_in(tx,s,audit).await?;}
             Ok(updated)
         }).await

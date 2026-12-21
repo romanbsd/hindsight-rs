@@ -172,8 +172,22 @@ async fn cleanup_entities(
     if !candidates.is_empty() {
         batch.stale_cooccurrences_pruned = sqlx::query(&format!("DELETE FROM {pairs} p WHERE (p.entity_id_1=ANY($1) OR p.entity_id_2=ANY($1)) AND NOT EXISTS(SELECT 1 FROM {relation} a JOIN {relation} b USING(unit_id) WHERE a.entity_id=p.entity_id_1 AND b.entity_id=p.entity_id_2)"))
             .bind(&candidates).execute(&mut **tx).await.map_err(db)?.rows_affected();
-        batch.orphan_entities_pruned = sqlx::query(&format!("DELETE FROM {entity_table} e WHERE e.bank_id=$1 AND e.id=ANY($2) AND NOT EXISTS(SELECT 1 FROM {relation} r WHERE r.entity_id=e.id)"))
-            .bind(bank).bind(&candidates).execute(&mut **tx).await.map_err(db)?.rows_affected();
+        // Recount only the entities queued by removed links. One indexed
+        // posting count drives both disjoint writes; unchanged survivors stay
+        // untouched and bank commit serialization excludes concurrent retains.
+        let pruned: i64 = sqlx::query_scalar(&format!(
+            "WITH counts AS MATERIALIZED (
+                SELECT e.id,c.n FROM {entity_table} e
+                CROSS JOIN LATERAL (SELECT count(*)::integer AS n FROM {relation} r WHERE r.entity_id=e.id) c
+                WHERE e.bank_id=$1 AND e.id=ANY($2)
+             ), repaired AS (
+                UPDATE {entity_table} e SET mention_count=c.n FROM counts c
+                WHERE e.id=c.id AND c.n>0 AND e.mention_count<>c.n
+             ), removed AS (
+                DELETE FROM {entity_table} e USING counts c WHERE e.id=c.id AND c.n=0 RETURNING 1
+             ) SELECT count(*) FROM removed"))
+            .bind(bank).bind(&candidates).fetch_one(&mut **tx).await.map_err(db)?;
+        batch.orphan_entities_pruned = u64::try_from(pruned).map_err(anyhow::Error::from)?;
     }
     let more: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {graph} WHERE bank_id=$1) OR EXISTS(SELECT 1 FROM {entities} WHERE bank_id=$1)"))
         .bind(bank).fetch_one(&mut **tx).await.map_err(db)?;

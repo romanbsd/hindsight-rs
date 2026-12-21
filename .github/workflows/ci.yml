@@ -22,8 +22,16 @@ jobs:
         with:
           python-version-file: hindsight/.python-version
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-      - run: python3 scripts/golden/prompts.py --check
-      - run: python3 scripts/golden/timestamps.py --check
+      - uses: astral-sh/setup-uv@v6
+      - run: python3 -m unittest discover -s tests -p test_systest_harness.py
+      - name: Verify pinned Python golden fixtures
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 1
+        run: >-
+          uv run --no-project --python "$(cat hindsight/.python-version)"
+          --with-requirements scripts/golden/requirements.txt
+          python scripts/golden/check_all.py
       - run: cargo run --locked --bin hindsight-admin -- config-docs --check
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -69,16 +77,34 @@ jobs:
         with:
           python-version-file: hindsight/.python-version
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: cargo test --locked -p hs-store --test storage -- --ignored
-      - run: cargo test --locked -p hs-store --lib -- --ignored
-      - run: cargo test --locked -p hs-engine --test retain -- --ignored
-      - run: cargo test --locked -p hs-engine --test recall -- --ignored --skip native_temporal_recall
-      # Mental-model refresh uses a database-wide transaction-start watermark.
-      - run: cargo test --locked -p hs-engine --test reflect -- --ignored --test-threads=1
-      - run: cargo test --locked -p hs-engine --test consolidation -- --ignored
-      - run: cargo test --locked -p hs-engine --test mental_model_crud -- --ignored
-      - run: cargo test --locked -p hs-engine --test worker -- --ignored
-      - run: cargo test --locked -p hs-api -- --ignored --test-threads=1
+      - uses: astral-sh/setup-uv@v6
+      - name: Install pinned Python interoperability environment
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/hindsight-reference-venv
+        run: |
+          uv sync --project hindsight --frozen --package hindsight-api-slim \
+            --no-default-groups --no-dev --python "$(cat hindsight/.python-version)"
+          echo "HINDSIGHT_TRANSFER_REFERENCE_PYTHON=$UV_PROJECT_ENVIRONMENT/bin/python" >> "$GITHUB_ENV"
+          echo "$UV_PROJECT_ENVIRONMENT/bin" >> "$GITHUB_PATH"
+      - name: Install knowledge media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils ffmpeg
+          command -v pdfinfo pdftotext pdftoppm ffmpeg ffprobe printf sleep
+      - run: python3 scripts/live_test_args.py --report
+      - run: rustup component add llvm-tools-preview
+      - run: cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - name: Install verified text2date weights
+        run: |
+          weights="$(python3 scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")"
+          echo "TEXT2DATE_WEIGHTS=$weights" >> "$GITHUB_ENV"
+      - run: make coverage-live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-coverage
+          path: target/llvm-cov/html
+          retention-days: 7
       - name: Compare fresh and adopted reference schemas
         env:
           PG18_CONTAINER: ${{ job.services.postgres.id }}
@@ -99,7 +125,6 @@ jobs:
           PG18_CONTAINER: ${{ job.services.postgres.id }}
           HINDSIGHT_API_DATABASE_URL: postgresql://hindsight:test@127.0.0.1:5432/adoption
         run: |
-          python -m pip install ./hindsight/hindsight-api-slim
           docker exec "$PG18_CONTAINER" createdb -U hindsight adoption
           python - <<'PY'
           import os
@@ -128,11 +153,41 @@ jobs:
       - run: cargo run --locked --bin hindsight-admin -- openapi > "${RUNNER_TEMP}/openapi.json"
       - run: python3 scripts/check_openapi.py "${RUNNER_TEMP}/openapi.json"
 
-  system-tests:
-    name: Python blackbox stories against Rust
-    # The first system-test stories apply in W2.
-    if: vars.HINDSIGHT_SYSTEM_TESTS == 'true'
+  system-build:
+    name: Release binaries and date model parity
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: hindsight/.python-version
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo build --locked --release --package hindsight --bins
+      - name: Install verified text2date weights
+        run: |
+          weights="$(python3 scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")"
+          echo "TEXT2DATE_WEIGHTS=$weights" >> "$GITHUB_ENV"
+      - run: cargo test --locked --release -p hs-models --test dates pinned_python_query_analyzer_golden -- --ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hindsight-release-binaries
+          path: |
+            target/release/hindsight-api
+            target/release/hindsight-worker
+            target/release/hindsight-admin
+          retention-days: 1
+          if-no-files-found: error
+
+  system-tests:
+    name: Python blackbox stories against Rust (${{ matrix.shard }}/3)
+    needs: system-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -153,18 +208,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: hindsight/.python-version
       - uses: astral-sh/setup-uv@v6
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: cargo build --locked --release --package hindsight --bins
-      - run: git -C hindsight apply "${GITHUB_WORKSPACE}/tests/systest.patch"
-      - working-directory: hindsight/hindsight-system-tests
-        env:
-          HINDSIGHT_SYSTEST_SERVER_CMD: ${{ github.workspace }}/target/release
-        shell: bash
+      - uses: actions/download-artifact@v4
+        with:
+          name: hindsight-release-binaries
+          path: target/release
+      - run: chmod +x target/release/hindsight-{api,worker,admin}
+      - name: Install verified text2date weights
         run: |
-          mapfile -t stories < <(sed -e '/^#/d' -e '/^$/d' "${GITHUB_WORKSPACE}/tests/systest-enabled.txt")
-          if (( ${#stories[@]} == 0 )); then
-            echo "Enable at least one story in tests/systest-enabled.txt before enabling this job."
-            exit 1
-          fi
-          uv run --frozen pytest "${stories[@]}"
+          weights="$(python3 scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")"
+          echo "TEXT2DATE_WEIGHTS=$weights" >> "$GITHUB_ENV"
+      - run: python3 scripts/systest.py --shard "${{ matrix.shard }}/3" --report-dir "${RUNNER_TEMP}/systest-report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blackbox-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/systest-report
+          retention-days: 7

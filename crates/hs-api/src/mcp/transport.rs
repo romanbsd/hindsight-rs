@@ -77,6 +77,7 @@ fn service(
 fn service_config(state: &AppState, body_limit: usize) -> StreamableHttpServerConfig {
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!state.config.mcp_stateless)
+        .with_sse_retry(None)
         .with_allowed_hosts(state.config.mcp_allowed_hosts.clone());
     if !state
         .config

@@ -997,7 +997,18 @@ async fn dispatch(
 ) -> Result<Transition> {
     let bank = &op.bank_id;
     match kind {
-        TaskKind::Retain => Transition::completed(&engine.run_queued_retain(bank, op, ctx).await?),
+        TaskKind::Retain => {
+            let result = engine.run_queued_retain(bank, op, ctx).await?;
+            let mut transition = Transition::completed(&result)?;
+            transition.metadata.insert(
+                "unit_ids_count".into(),
+                json!(result.unit_ids.iter().map(Vec::len).sum::<usize>()),
+            );
+            transition
+                .metadata
+                .insert("extraction_errors_count".into(), json!(0));
+            Ok(transition)
+        }
         TaskKind::Consolidation => {
             Transition::completed(&engine.run_queued_consolidation(bank, op, ctx).await?)
         }
@@ -1075,10 +1086,15 @@ fn failure(config: &HindsightConfig, op: &AsyncOperation, error: &Error) -> Resu
                 .min(300);
             OperationOutcome::Retry {
                 at: after(jitter(delay))?,
-                message: Some(message),
+                message: None,
                 consume_retry: false,
             }
         }
+        Error::ProviderDeferred { retry_after, .. } => OperationOutcome::Retry {
+            at: after(*retry_after)?,
+            message: None,
+            consume_retry: false,
+        },
         Error::Overloaded(_) => {
             let count = op
                 .result_metadata
@@ -1099,12 +1115,25 @@ fn failure(config: &HindsightConfig, op: &AsyncOperation, error: &Error) -> Resu
                 OperationOutcome::Failed(message)
             }
         }
-        Error::BadRequest(_)
+        Error::ProviderContentPolicy
+        | Error::ProviderAuth { .. }
+        | Error::BadRequest(_)
         | Error::Validation(_)
         | Error::NotFound(_)
         | Error::Forbidden(_)
         | Error::Unauthorized(_, _)
         | Error::Gone(_) => OperationOutcome::Failed(message),
+        _ if op.operation_type == "consolidation" => OperationOutcome::Retry {
+            at: after(Duration::from_secs(
+                5_u64
+                    .saturating_mul(
+                        1_u64 << u32::try_from(op.retry_count).unwrap_or_default().min(9),
+                    )
+                    .min(1800),
+            ))?,
+            message: Some(message),
+            consume_retry: true,
+        },
         _ if i64::from(op.retry_count) < config.worker_max_retries => OperationOutcome::Retry {
             at: after(Duration::from_secs(
                 u64::try_from(config.worker_task_retry_backoff_seconds).unwrap_or(60),
@@ -1115,6 +1144,17 @@ fn failure(config: &HindsightConfig, op: &AsyncOperation, error: &Error) -> Resu
         _ => OperationOutcome::Failed(message),
     };
     Ok(Transition { outcome, metadata })
+}
+
+pub(crate) fn will_retry(
+    config: &HindsightConfig,
+    op: &AsyncOperation,
+    error: &Error,
+) -> Result<bool> {
+    Ok(matches!(
+        failure(config, op, error)?.outcome,
+        OperationOutcome::Retry { .. }
+    ))
 }
 
 #[cfg(test)]
@@ -1214,6 +1254,7 @@ mod tests {
             conflict.outcome,
             OperationOutcome::Retry {
                 consume_retry: false,
+                message: None,
                 ..
             }
         ));
@@ -1258,6 +1299,33 @@ mod tests {
         assert!(matches!(
             failure(&config, &op, &upstream).unwrap().outcome,
             OperationOutcome::Failed(_)
+        ));
+        op.operation_type = "consolidation".into();
+        assert!(will_retry(&config, &op, &upstream).unwrap());
+        assert!(!will_retry(&config, &op, &Error::ProviderContentPolicy).unwrap());
+        assert!(
+            !will_retry(
+                &config,
+                &op,
+                &Error::ProviderAuth {
+                    status: 401,
+                    source: anyhow::anyhow!("fixture")
+                }
+            )
+            .unwrap()
+        );
+        let deferred = Error::ProviderDeferred {
+            retry_after: Duration::from_secs(12),
+            reason: "fixture quota".into(),
+            source: anyhow::anyhow!("fixture"),
+        };
+        assert!(matches!(
+            failure(&config, &op, &deferred).unwrap().outcome,
+            OperationOutcome::Retry {
+                message: None,
+                consume_retry: false,
+                ..
+            }
         ));
     }
 }

@@ -203,6 +203,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_MCP_INSTRUCTIONS` | `mcp_instructions` | `Option<String>` | Unset | Additional instructions appended to retain/recall tool descriptions. |
 | `HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH` | `enable_bank_llm_health` | `bool` | `false` | Allow status-only per-bank LLM connectivity probes. |
 | `HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT` | `enable_dry_run_extract` | `bool` | `true` | Enable read-only HTTP fact extraction previews. |
+| `HINDSIGHT_API_DEFAULT_BANK_TEMPLATE` | `default_bank_template` | `Option<JsonObject>` | Unset | Portable server-owned bank template applied when a memory bank is first created. |
 | `HINDSIGHT_API_ENABLE_BANK_CONFIG_API` | `enable_bank_config_api` | `bool` | `true` | Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`). |
 | `HINDSIGHT_API_TOKENIZER_ENCODING` | `tokenizer_encoding` | `Encoding` | `"o200k_base"` | Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed. |
 | `HINDSIGHT_API_GRAPH_RETRIEVER` | `graph_retriever` | `String` | `"link_expansion"` | Graph retrieval algorithm. |

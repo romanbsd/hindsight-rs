@@ -122,14 +122,16 @@ async fn native_date_inference_smoke() {
 }
 
 #[test]
-#[ignore = "requires TEXT2DATE_WEIGHTS and HINDSIGHT_TEXT2DATE_GOLDEN; run in release mode"]
+#[ignore = "requires TEXT2DATE_WEIGHTS; run in release mode"]
 fn pinned_python_query_analyzer_golden() {
     let path = std::env::var_os("TEXT2DATE_WEIGHTS").expect("set TEXT2DATE_WEIGHTS");
     let parser = Text2Date::load(Path::new(&path), 0.5).unwrap();
-    let reference =
-        std::env::var_os("HINDSIGHT_TEXT2DATE_GOLDEN").expect("set HINDSIGHT_TEXT2DATE_GOLDEN");
+    let reference = std::env::var_os("HINDSIGHT_TEXT2DATE_GOLDEN").map_or_else(
+        || include_bytes!("golden/date_windows.json").to_vec(),
+        |path| std::fs::read(path).unwrap(),
+    );
     let pairs: BTreeMap<String, Option<[DateTime; 2]>> =
-        serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
+        serde_json::from_slice(&reference).unwrap();
     assert_eq!(pairs.len(), 2538);
     let mut mismatches = Vec::new();
     for (case, expected) in &pairs {

@@ -199,13 +199,14 @@ impl PgStore {
             return Ok(Vec::new());
         }
         let cap = |minimum: usize| {
-            if source_cap == 0 {
+            let retrieval = if source_cap == 0 {
                 query.limit_per_type
             } else {
                 query
                     .limit_per_type
-                    .min(i64::try_from(source_cap.max(minimum)).unwrap_or(i64::MAX))
-            }
+                    .min(i64::try_from(source_cap).unwrap_or(i64::MAX))
+            };
+            retrieval.max(i64::try_from(minimum).unwrap_or(i64::MAX))
         };
         let mut sql = combined_recall_sql(
             s,

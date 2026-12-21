@@ -197,6 +197,7 @@ config_fields! {
         mcp_instructions: Option<String> = None, "MCP_INSTRUCTIONS", "Additional instructions appended to retain/recall tool descriptions.";
         enable_bank_llm_health: bool = false, "ENABLE_BANK_LLM_HEALTH", "Allow status-only per-bank LLM connectivity probes.";
         enable_dry_run_extract: bool = true, "ENABLE_DRY_RUN_EXTRACT", "Enable read-only HTTP fact extraction previews.";
+        default_bank_template: Option<JsonObject> = None, "DEFAULT_BANK_TEMPLATE", "Portable server-owned bank template applied when a memory bank is first created.";
         enable_bank_config_api: bool = true, "ENABLE_BANK_CONFIG_API", "Allow clients to change per-bank configuration (`PATCH`/`DELETE .../config`).";
         tokenizer_encoding: Encoding = Encoding::O200kBase, "TOKENIZER_ENCODING", "Vocabulary used for every token count and chunk boundary (recall budgets, chunk sizes, prompt fitting, embedding truncation). `o200k_base` matches current `OpenAI` models and counts non-Latin text far closer to what they actually charge; `cl100k_base` reproduces the counts Hindsight produced before this default changed.";
         graph_retriever: String = "link_expansion".into(), "GRAPH_RETRIEVER", "Graph retrieval algorithm.";

@@ -135,10 +135,15 @@ pub(super) enum Retrieval<'a> {
 
 fn tool_error(name: ToolName, error: Error) -> Error {
     match error {
-        Error::Cancelled => error,
-        other => Error::Other(
-            anyhow::Error::new(other).context(format!("ReflectToolExecutionError: {name}")),
-        ),
+        Error::Cancelled
+        | Error::Replan
+        | Error::ProviderDeferred { .. }
+        | Error::ProviderAuth { .. }
+        | Error::ProviderContentPolicy
+        | Error::Overloaded(_) => error,
+        other => {
+            Error::Other(anyhow::Error::new(other).context(super::ReflectRetrievalFailure(name)))
+        }
     }
 }
 
@@ -879,7 +884,7 @@ impl PagePacking {
                 item["content"] = Value::String(page.content);
             }
         } else {
-            item["snippet"] = json!(self.encoding.truncate(&page.content, 200));
+            item["snippet"] = json!(crate::mental_models::page_snippet(&page.content));
             item["content_chars"] = json!(page.content.chars().count());
         }
         (

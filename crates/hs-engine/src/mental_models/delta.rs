@@ -628,3 +628,7 @@ mod tests {
         assert_eq!(doc.sections[1].heading, "Sub");
     }
 }
+
+#[cfg(test)]
+#[path = "delta_golden.rs"]
+mod golden;

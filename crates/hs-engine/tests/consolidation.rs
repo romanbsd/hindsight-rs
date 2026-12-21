@@ -1660,3 +1660,268 @@ async fn overlapping_scope_groups_serialize_and_reuse_document_embeddings() {
         assert_eq!(actual, expected);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn doc17_partial_reply_commits_accepted_writes_and_retries_only_omitted_facts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/chat/completions"))
+        .respond_with(|request: &Request| {
+            let body:Value = serde_json::from_slice(&request.body).unwrap();
+            let prompt=body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+            if prompt.contains("[F1] Accepted claim") {
+                assert!(prompt.contains("[F2] Forgotten claim"));
+                response(&answer(&[
+                    json!({"fact_id":"F1","kind":"lasting","adds":"yes","new":["Accepted observation"]}),
+                    json!({"fact_id":"F3","kind":"momentary"})
+                ]))
+            } else {
+                assert!(prompt.contains("[F1] Forgotten claim"));
+                assert!(!prompt.contains("[F3] Passing chatter"));
+                response(&answer(&[json!({"fact_id":"F1","kind":"lasting","adds":"yes","new":["Recovered observation"]})]))
+            }
+        }).expect(2).mount(&server).await;
+    let (engine, store, ctx) = fixture(&server, json!({"consolidation_llm_batch_size":3})).await;
+    let ids = retain(
+        &engine,
+        &ctx,
+        vec![
+            item("Accepted claim", "2025-01-01T00:00:00Z", &[], None),
+            item("Forgotten claim", "2025-01-02T00:00:00Z", &[], None),
+            item("Passing chatter", "2025-01-03T00:00:00Z", &[], None),
+        ],
+    )
+    .await;
+    let (result, _) = run(&engine, &store, &ctx).await;
+    assert_eq!(
+        (result.created, result.consolidated, result.failed),
+        (2, 3, 0)
+    );
+    let rows = observations(&store, &ctx, &[]).await;
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.text == "Accepted observation")
+            .unwrap()
+            .source_memory_ids
+            .as_deref(),
+        Some(&ids[..1])
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.text == "Recovered observation")
+            .unwrap()
+            .source_memory_ids
+            .as_deref(),
+        Some(&ids[1..2])
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn doc17_structured_triage_attaches_evidence_without_a_second_writer_call() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(response(&answer(&[
+            json!({"fact_id":"F1","kind":"lasting","adds":"yes","new":["Alice lives in Berlin"]}),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/v1/systemone"))
+        .respond_with(|request:&Request|{
+            let body:Value=serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["state"]["new_fact"]["text"],"Alice lives in Berlin");
+            assert_eq!(body["state"]["existing_observations"]["o0"]["text"],"Alice lives in Berlin");
+            assert_eq!(body["state"]["new_fact"]["stated_on"],"2025-01-02");
+            ResponseTemplate::new(200).set_body_json(json!({"answers":{
+                "relation":{"choice":"restates"},"covers_o0":{"choice":"yes"},"touches_o0":{"choice":"no"}
+            }}))
+        }).expect(1).mount(&server).await;
+    let (engine, store, ctx) = fixture(
+        &server,
+        json!({
+            "consolidation_use_decision_model":true,
+            "decision_model_provider":"typesafe",
+            "decision_model_base_url":server.uri(),
+            "decision_model_api_key":"fixture",
+        }),
+    )
+    .await;
+    let first = retain(
+        &engine,
+        &ctx,
+        vec![item(
+            "Alice moved to Berlin",
+            "2025-01-01T00:00:00Z",
+            &[],
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(run(&engine, &store, &ctx).await.0.created, 1);
+    let prior = observations(&store, &ctx, &[]).await.remove(0);
+    let second = retain(
+        &engine,
+        &ctx,
+        vec![item(
+            "Alice lives in Berlin",
+            "2025-01-02T00:00:00Z",
+            &[],
+            None,
+        )],
+    )
+    .await;
+    let (outcome, _) = run(&engine, &store, &ctx).await;
+    assert_eq!(
+        (outcome.created, outcome.updated, outcome.consolidated),
+        (0, 1, 1)
+    );
+    let row = observations(&store, &ctx, &[]).await.remove(0);
+    assert_eq!(row.id, prior.id);
+    assert_eq!(row.text, prior.text);
+    assert_eq!(
+        row.source_memory_ids
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        first.into_iter().chain(second).collect()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn doc17_manual_request_joins_processing_sweep_without_losing_continuation() {
+    let server = MockServer::start().await;
+    let (engine, store, ctx) = fixture(&server, json!({"enable_auto_consolidation":false})).await;
+    // No consolidation has been requested yet.
+    retain(
+        &engine,
+        &ctx,
+        vec![item("One source", "2025-01-01T00:00:00Z", &[], None)],
+    )
+    .await;
+    let task = ConsolidationTask {
+        caller_requested: true,
+        ..Default::default()
+    };
+    let (id, deduplicated) = engine
+        .submit_consolidation_result("bank", task.clone(), &ctx)
+        .await
+        .unwrap();
+    assert!(!deduplicated);
+    let schema = schema(&ctx);
+    let claimed = store
+        .claim_batch(&schema, "worker", &["consolidation".into()], 1)
+        .await
+        .unwrap();
+    assert_eq!(claimed[0].operation_id, id);
+    assert_eq!(
+        engine
+            .submit_consolidation_result("bank", task.clone(), &ctx)
+            .await
+            .unwrap(),
+        (id, true)
+    );
+    let successor = store
+        .with_bank_commit(&schema, "bank", async |tx| {
+            PgStore::enqueue_consolidation_in(tx, &schema, "bank", &task).await
+        })
+        .await
+        .unwrap();
+    assert_ne!(successor, id);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn doc17_empty_consolidation_skips_model_sweep_but_drains_persisted_refresh_tags() {
+    let server = MockServer::start().await;
+    let (engine, store, ctx) = fixture(&server, json!({"enable_auto_consolidation":false})).await;
+    retain(
+        &engine,
+        &ctx,
+        vec![item(
+            "Already consolidated imported fact",
+            "2025-01-01T00:00:00Z",
+            &["topic"],
+            None,
+        )],
+    )
+    .await;
+    let schema = schema(&ctx);
+    sqlx::query(&format!(
+        "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id='bank'",
+        schema.qualify("memory_units")
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(&format!("INSERT INTO {}(id,bank_id,name,source_query,content,tags,trigger,last_refreshed_at) VALUES('imported','bank','Imported','question','Imported answer',ARRAY['topic'],'{{\"refresh_after_consolidation\":true}}'::jsonb,'2000-01-01')",schema.qualify("mental_models")))
+        .execute(store.pool()).await.unwrap();
+    sqlx::query(&format!("INSERT INTO {}(id,bank_id,url,event_types) VALUES($1,'bank','https://example.invalid',ARRAY['consolidation.consolidating','consolidation.refreshing_mental_models','consolidation.completed'])",schema.qualify("webhooks")))
+        .bind(Uuid::new_v4()).execute(store.pool()).await.unwrap();
+    let manual = ConsolidationTask {
+        caller_requested: true,
+        ..Default::default()
+    };
+    engine
+        .submit_consolidation("bank", manual.clone(), &ctx)
+        .await
+        .unwrap();
+    let (outcome, op) = run(&engine, &store, &ctx).await;
+    assert_eq!(
+        (outcome.considered, outcome.mental_models_scheduled),
+        (0, 0)
+    );
+    assert!(!outcome.more);
+    assert_eq!(
+        engine
+            .run_queued_consolidation("bank", &op, &ctx)
+            .await
+            .unwrap(),
+        outcome
+    );
+    assert_eq!(
+        store
+            .claim_batch(
+                &schema,
+                "worker",
+                &["refresh_mental_model".into(), "webhook_delivery".into()],
+                10
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    let carry = ConsolidationTask {
+        pending_refresh_tags: vec!["topic".into()],
+        ..manual
+    };
+    engine
+        .submit_consolidation("bank", carry, &ctx)
+        .await
+        .unwrap();
+    let (outcome, _) = run(&engine, &store, &ctx).await;
+    assert_eq!(
+        (outcome.considered, outcome.mental_models_scheduled),
+        (0, 1)
+    );
+    assert_eq!(outcome.pending_refresh_tags, ["topic"]);
+    let mut tasks = store
+        .claim_batch(
+            &schema,
+            "worker",
+            &["refresh_mental_model".into(), "webhook_delivery".into()],
+            10,
+        )
+        .await
+        .unwrap();
+    tasks.sort_by_key(|task| task.operation_type.clone());
+    assert_eq!(tasks.len(), 4);
+    assert_eq!(tasks[0].operation_type, "refresh_mental_model");
+    assert_eq!(
+        tasks[0].task_payload.as_ref().unwrap()["mental_model_id"],
+        "imported"
+    );
+}

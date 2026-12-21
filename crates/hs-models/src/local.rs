@@ -494,7 +494,7 @@ impl Reranker for LocalReranker {
                 let docs = docs.to_vec();
                 let count = docs.len();
                 let batch_size = self.batch_size;
-                tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
+                tokio::task::spawn_blocking(move || -> Result<Vec<f64>> {
                     let hits = model
                         .rerank(query, docs, false, Some(batch_size))
                         .context("scoring rerank candidates")?;
@@ -505,7 +505,7 @@ impl Reranker for LocalReranker {
                                 "ONNX reranker returned an invalid document index".into(),
                             )
                         })?;
-                        *score = hit.score;
+                        *score = f64::from(hit.score);
                     }
                     Ok(scores)
                 })

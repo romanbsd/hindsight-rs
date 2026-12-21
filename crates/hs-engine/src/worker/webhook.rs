@@ -848,3 +848,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "webhook_golden.rs"]
+mod golden;

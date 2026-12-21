@@ -29,7 +29,7 @@ use schemars::Schema;
 use serde_json::{Value, json};
 
 use self::{
-    evidence::Evidence,
+    evidence::{Evidence, PrimaryRows},
     history::{TurnBuilder, TurnText},
     prompt::{Availability, Prompts},
     protocol::{Call, ToolName, Turns, into_reply_text},
@@ -90,6 +90,7 @@ pub fn render_prompt_preview(
 struct ReflectInputs<'a> {
     config: Option<&'a HindsightConfig>,
     tags: Option<&'a hs_store::tags::TagFilter>,
+    bank_identity: Option<uuid::Uuid>,
     directives_only: bool,
     session_abstain: bool,
 }
@@ -148,6 +149,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
         config: &HindsightConfig,
         tags: &hs_store::tags::TagFilter,
+        bank_identity: uuid::Uuid,
     ) -> Result<ReflectResponse> {
         self.reflect_with_inputs(
             bank,
@@ -156,6 +158,7 @@ impl MemoryEngine {
             ReflectInputs {
                 config: Some(config),
                 tags: Some(tags),
+                bank_identity: Some(bank_identity),
                 directives_only: false,
                 ..ReflectInputs::default()
             },
@@ -286,7 +289,12 @@ impl MemoryEngine {
         let schema = self.schema(ctx)?;
         let owned_config;
         let (config, profile) = if let Some(config) = inputs.config {
-            (config, self.store.get_bank_profile(&schema, bank).await?)
+            (
+                config,
+                self.store
+                    .get_bank_profile_with_identity(&schema, bank, inputs.bank_identity)
+                    .await?,
+            )
         } else {
             let (config, profile) = tokio::try_join!(
                 self.resolver.resolve(bank, ctx),
@@ -305,13 +313,18 @@ impl MemoryEngine {
             .ok_or_else(|| Error::BadRequest("Reflect requires an LLM provider".into()))?;
         let profile = if let Some(profile) = profile {
             profile
+        } else if inputs.bank_identity.is_some() {
+            // A stale refresh must neither recreate a deleted bank nor read a
+            // new bank that happens to reuse its name.
+            return Err(Error::Replan);
         } else {
-            let bank = self
+            let (row, created) = self
                 .store
                 .ensure_bank(&schema, bank, &BankDefaults::default())
-                .await?
-                .0;
-            hs_core::config::BankProfile::from_bank(&bank)
+                .await?;
+            self.apply_default_bank_resources(bank, created.then_some(row.internal_id), ctx)
+                .await;
+            hs_core::config::BankProfile::from_bank(&row)
         };
         let profile = profile.apply_config(config);
         let mut filter = requested_filter(
@@ -338,7 +351,7 @@ impl MemoryEngine {
                 &schema,
                 bank,
                 tags,
-                (!request.exclude_mental_models).then(|| request.excluded_pages()),
+                (!request.exclude_mental_models).then_some(&[][..]),
                 observations,
             ),
         )?;
@@ -592,6 +605,7 @@ struct Agent<'a> {
     context: ContextBudget,
     iterations: usize,
     recalled: bool,
+    fresh_pages: bool,
 }
 
 impl<'a> Agent<'a> {
@@ -650,6 +664,7 @@ impl<'a> Agent<'a> {
             },
             iterations,
             recalled: false,
+            fresh_pages: false,
         })
     }
 
@@ -669,7 +684,12 @@ impl<'a> Agent<'a> {
             mut evidence,
             ..
         } = self;
-        let based_on = if completion.request.include.facts.is_some() {
+        let based_on = if completion.request.abstain && text.trim().is_empty() {
+            completion.request.include.facts.map(|_| BasedOn {
+                directives: std::mem::take(&mut prompts.directives),
+                ..Default::default()
+            })
+        } else if completion.request.include.facts.is_some() {
             Some(evidence.based_on(citation.as_ref(), std::mem::take(&mut prompts.directives)))
         } else if directives_only {
             Some(BasedOn {
@@ -742,12 +762,9 @@ impl<'a> Agent<'a> {
         } else {
             self.evidence.see(&user.text);
         }
-        let mut forced = self
-            .prompts
-            .available
-            .pages
-            .then_some(ToolName::SearchMentalModels)
-            .or_else(|| self.linked_knowledge_pending().then_some(ToolName::Recall));
+        let mut forced = self.next_forced(None);
+        let mut saw_call = false;
+        let mut empty_reasked = false;
         let mut shrunk = false;
         for iteration in 1..=self.iterations {
             let (checked, prepared) = self.prepare_turn(user, forced, false).await?;
@@ -772,9 +789,25 @@ impl<'a> Agent<'a> {
                 }
                 Err(error) => return Err(error),
             };
+            let finish_reason = reply.finish_reason();
             let mut calls = match self.turns.decode(reply, forced) {
                 Ok(calls) => calls,
                 Err((error, text)) => {
+                    // Ordinary prose without a usable tool is a capability error
+                    // on the first turn. Keep bounded repair for malformed JSON.
+                    if !text.trim_start().starts_with(['{', '[']) {
+                        if !saw_call {
+                            let snippet: String = text.trim().chars().take(500).collect();
+                            return Err(Error::Upstream(format!(
+                                "Reflect needs a model that follows a response schema, but {:?} produced no usable call during initial tool selection (iteration={iteration}, tool_choice={:?}, finish_reason={finish_reason:?}). Response: {snippet:?}",
+                                self.completion.slot.provider(),
+                                forced.map_or("required", ToolName::as_str)
+                            )));
+                        }
+                        self.blocks.extend(blocks);
+                        user = TurnText::default();
+                        break;
+                    }
                     self.remember(message, blocks, text, cost).await?;
                     user = TurnText::new(format!(
                         "Your last reply did not name an available function with valid JSON arguments. {error}. Try again."
@@ -782,6 +815,7 @@ impl<'a> Agent<'a> {
                     continue;
                 }
             };
+            saw_call = true;
             // Mixed terminal batches still charge their reply to derive the
             // retrieval ceiling. A single terminal done needs no replay.
             let pending_knowledge = self.linked_knowledge_pending();
@@ -808,7 +842,7 @@ impl<'a> Agent<'a> {
                 })
                 .collect();
             user = self.retrieve(retrieval, iteration, !terminal).await?;
-            forced = self.linked_knowledge_pending().then_some(ToolName::Recall);
+            forced = forced.and_then(|tool| self.next_forced(Some(tool)));
             if let Some(done) = done {
                 if pending_knowledge && self.recalled {
                     user.text.push_str("\nUse the linked authoritative documents and retrieved evidence in your final answer.");
@@ -824,7 +858,9 @@ impl<'a> Agent<'a> {
                         return self.take_done(done);
                     }
                 } else {
-                    user.text.push_str("\nThe done tool requires a non-empty answer. Call done with your final answer and supporting IDs.");
+                    user.text.push_str(DONE_REJECTION);
+                    empty_reasked = true;
+                    break;
                 }
             }
         }
@@ -832,36 +868,53 @@ impl<'a> Agent<'a> {
         if (forced == Some(ToolName::Recall) || self.linked_knowledge_pending()) && !self.recalled {
             user.append(self.retrieve_question().await?);
         }
-        self.close_turn(user, shrunk).await
+        self.close_turn(user, shrunk, empty_reasked).await
     }
 
     async fn close_turn(
         &mut self,
         mut user: TurnText,
         mut shrunk: bool,
+        mut empty_reasked: bool,
     ) -> Result<(String, Option<Call>)> {
-        let schema = if shrunk {
-            None
-        } else {
-            let (checked, prepared) = self.prepare_turn(user, Some(ToolName::Done), true).await?;
-            user = checked;
-            prepared.map(|(schema, _)| schema)
-        };
-        let (message, blocks) = user.into_message();
-        self.blocks.extend(blocks);
-        if let Some(schema) = schema {
-            let request = self.reasoning_request(message, schema);
+        loop {
+            let prepared = if shrunk {
+                None
+            } else {
+                let (checked, prepared) =
+                    self.prepare_turn(user, Some(ToolName::Done), true).await?;
+                user = checked;
+                prepared
+            };
+            let (message, blocks) = user.into_message();
+            let Some((schema, cost)) = prepared else {
+                self.blocks.extend(blocks);
+                break;
+            };
+            let request = self.reasoning_request(message.clone(), schema);
             match self.completion.complete("reflect_done", request).await {
                 Ok(reply) => {
                     if let Ok(calls) = self.turns.decode(reply, Some(ToolName::Done))
                         && let Some(done) = calls.into_iter().next()
-                        && self.answer(&done).is_some()
                     {
+                        if self.answer(&done).is_none() {
+                            if empty_reasked {
+                                return Err(no_done_answer());
+                            }
+                            self.remember_batch(message, blocks, &[done], cost, false)
+                                .await?;
+                            empty_reasked = true;
+                            user = TurnText::new(DONE_REJECTION.to_owned());
+                            continue;
+                        }
                         if !self.requires_recall(&done) {
                             return self.take_done(done);
                         }
+                        empty_reasked = false;
+                        self.blocks.extend(blocks);
                         let recovered = self.retrieve_question().await?;
                         self.blocks.extend(recovered.into_message().1);
+                        break;
                     }
                 }
                 Err(error) if context_overflow(&error) => {
@@ -870,6 +923,11 @@ impl<'a> Agent<'a> {
                 }
                 Err(error) => return Err(error),
             }
+            self.blocks.extend(blocks);
+            break;
+        }
+        if empty_reasked {
+            return Err(no_done_answer());
         }
         // Only tool-result ranges are needed from here; release reasoning
         // turns without evidence before allocating synthesis prompts.
@@ -922,6 +980,26 @@ impl<'a> Agent<'a> {
                 .is_some_and(|banks| !banks.is_empty())
     }
 
+    fn next_forced(&self, previous: Option<ToolName>) -> Option<ToolName> {
+        let available = self.prompts.available;
+        if previous.is_none() && available.pages {
+            return Some(ToolName::SearchMentalModels);
+        }
+        if previous == Some(ToolName::SearchMentalModels)
+            && self.fresh_pages
+            && self.prompts.request.budget != hs_core::types::Budget::High
+        {
+            return self.linked_knowledge_pending().then_some(ToolName::Recall);
+        }
+        if matches!(previous, None | Some(ToolName::SearchMentalModels)) && available.observations {
+            return Some(ToolName::SearchObservations);
+        }
+        if previous != Some(ToolName::Recall) && available.recall && !self.recalled {
+            return Some(ToolName::Recall);
+        }
+        None
+    }
+
     fn requires_recall(&self, done: &Call) -> bool {
         self.linked_knowledge_pending()
             || (self.prompts.available.recall
@@ -946,8 +1024,10 @@ impl<'a> Agent<'a> {
         .await
     }
 
-    fn answer_key(&self) -> &'static str {
-        if self.prompts.request.answer_as_document {
+    fn answer_key(call: &Call) -> &'static str {
+        // Providers can emit `answer` on a document turn. The reference
+        // prefers markdown only when that member is actually a string.
+        if call.arguments.get("markdown").is_some_and(Value::is_string) {
             "markdown"
         } else {
             "answer"
@@ -956,14 +1036,15 @@ impl<'a> Agent<'a> {
 
     fn answer<'b>(&self, call: &'b Call) -> Option<&'b str> {
         call.arguments
-            .get(self.answer_key())
+            .get(Self::answer_key(call))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|text| self.prompts.request.abstain || !text.is_empty())
     }
 
     fn take_done(&self, mut done: Call) -> Result<(String, Option<Call>)> {
-        let Some(Value::String(answer)) = done.arguments.shift_remove(self.answer_key()) else {
+        let key = Self::answer_key(&done);
+        let Some(Value::String(answer)) = done.arguments.shift_remove(key) else {
             return Err(anyhow::anyhow!("Missing validated reflect answer").into());
         };
         let answer = if answer.trim().len() == answer.len() {
@@ -1067,6 +1148,17 @@ impl<'a> Agent<'a> {
         }))
         .await?;
         self.recalled |= calls.iter().any(|call| call.name == ToolName::Recall);
+        self.fresh_pages |= calls.iter().zip(&groups).any(|(call, &group)| {
+            call.name == ToolName::SearchMentalModels
+                && matches!(&results[group].0.primary, Some(PrimaryRows::Pages(pages))
+                if !pages.is_empty() && pages.iter().all(|page| {
+                    page.item["is_stale"] == json!(false)
+                    && page.citation.as_ref().map(|citation| citation.text.as_str())
+                        .or_else(|| page.item["content"].as_str())
+                        .or_else(|| page.item["snippet"].as_str())
+                        .is_some_and(|content| !content.trim().is_empty())
+                }))
+        });
         let mut remaining = crate::engine::CPU_WORK_BYTES;
         let fits = if include.is_some_and(|include| include.output) {
             // Every original wire trace can retain another copy of the payload.
@@ -1494,12 +1586,12 @@ impl ReflectCalls<'_> {
         answer: &str,
         plan: Arc<StructuredPlan>,
     ) -> Result<hs_core::types::JsonObject> {
-        let user = format!(
-            "Your task is to extract specific information from the answer below and format it as JSON.\n\nANSWER TO EXTRACT FROM:\n\"\"\"\n{answer}{}",
-            plan.suffix
+        let request = self.turn_request(
+            STRUCTURED_SYSTEM,
+            plan.prompt(answer),
+            Some(plan.schema.clone()),
+            true,
         );
-        let system = "You are a precise data extraction assistant. Extract information from text and return it as valid JSON matching the provided schema. Always extract actual content - never return empty strings for required fields if information is available.";
-        let request = self.turn_request(system, user, Some(plan.schema.clone()), true);
         let response = self.complete("reflect_structured_output", request).await?;
         let text = into_reply_text(response);
         crate::engine::bounded_cpu(self.slots, move || {
@@ -1522,14 +1614,21 @@ impl ReflectCalls<'_> {
 
 pub(crate) struct StructuredPlan {
     suffix: String,
-    schema: Schema,
-    pub(crate) raw_schema: Schema,
+    pub(crate) schema: Schema,
     pub(crate) validator: jsonschema::Validator,
 }
+
+pub(crate) const STRUCTURED_SYSTEM: &str = "You are a precise data extraction assistant. Extract information from text and return it as valid JSON matching the provided schema. Always extract actual content - never return empty strings for required fields if information is available.";
 
 pub(crate) type PreparedExtraction = Result<Arc<StructuredPlan>>;
 
 impl StructuredPlan {
+    pub(crate) fn prompt(&self, answer: &str) -> String {
+        format!(
+            "Your task is to extract specific information from the answer below and format it as JSON.\n\nANSWER TO EXTRACT FROM:\n\"\"\"\n{answer}{}",
+            self.suffix
+        )
+    }
     fn new(
         mut schema: Value,
         schema_text: Option<&str>,
@@ -1569,13 +1668,11 @@ impl StructuredPlan {
         let suffix = format!(
             "\n\"\"\"\n\nREQUIRED OUTPUT FORMAT - Extract the following fields from the answer above:\n{fields}\n\nJSON Schema:\n```json\n{schema_text}\n```\n\nINSTRUCTIONS:\n1. Read the answer carefully and identify the information that matches each field\n2. Extract the ACTUAL content from the answer - do NOT leave fields empty if information is present\n3. For string fields: use the exact text or a clear summary from the answer\n4. For array fields: return a JSON array (e.g., [\"item1\", \"item2\"]), NOT a string\n5. For required fields: you MUST provide a value extracted from the answer\n6. Return ONLY the JSON object, no explanation\n\nOUTPUT:"
         );
-        let raw_schema = Schema::try_from(schema.clone()).map_err(anyhow::Error::from)?;
         schema["title"] = json!("StructuredResponse");
         let schema = Schema::try_from(schema).map_err(anyhow::Error::from)?;
         Ok(Self {
             suffix,
             schema,
-            raw_schema,
             validator,
         })
     }
@@ -1802,6 +1899,21 @@ fn final_answer(reply: CompletionResponse) -> Result<String> {
     Ok(answer)
 }
 
+fn no_done_answer() -> Error {
+    Error::Upstream("ReflectNoAnswerError: the done tool returned no answer".into())
+}
+
+const DONE_REJECTION: &str = "\nResult of `done`:\n{\"error\":\"The done call carried no answer. Call done again with a non-empty answer or markdown document.\"}";
+
+#[derive(Debug)]
+pub(crate) struct ReflectRetrievalFailure(ToolName);
+
+impl std::fmt::Display for ReflectRetrievalFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ReflectToolExecutionError: {}", self.0)
+    }
+}
+
 struct CompletionRecord {
     trace: ReflectLlmCall,
     usage: ReflectUsage,
@@ -1839,10 +1951,9 @@ async fn complete_turn(
     let reply = hs_models::llm::model_call(model, &scope, request).await;
     let duration_ms = elapsed_ms(started);
     let reply = reply
-        .map_err(|err| {
-            Error::Other(anyhow::Error::new(err).context(format!("Reflect LLM {scope}")))
-        })
+        .map_err(hs_models::llm::classify_provider_error)
         .and_then(|mut reply| {
+            hs_models::llm::completion_policy(&reply)?;
             if let Some(error) = reply.error.take() {
                 Err(Error::Upstream(error))
             } else {

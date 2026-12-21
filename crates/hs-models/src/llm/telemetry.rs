@@ -44,9 +44,11 @@ pub async fn model_call(
         call.info("finish_reason", || {
             json!(reply.finish_reason().map(|reason| format!("{reason:?}")))
         });
-        call.finish(reply.error.is_none(), usage, |limit| {
-            json!(bounded_text(&reply.text(), limit))
-        });
+        call.finish(
+            reply.error.is_none() && super::completion_policy(reply).is_ok(),
+            usage,
+            |limit| json!(bounded_text(&reply.text(), limit)),
+        );
     } else {
         call.finish(false, ModelUsage::default(), |_| Value::Null);
     }

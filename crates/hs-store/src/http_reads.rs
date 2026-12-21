@@ -1069,19 +1069,20 @@ impl PgStore {
         let (offset, limit) = pagination(offset, limit, 5000)?;
         let entities = s.qualify("entities");
         let mut sql = QueryBuilder::new("WITH ");
-        if tags.is_active() {
-            visible_mentions(&mut sql, s, bank, tags)?;
-            sql.push(format!(", filtered AS (SELECT e.id,e.canonical_name,e.entity_kind,e.metadata,count(*) AS mention_count,min(vm.seen_at) AS first_seen,max(vm.seen_at) AS last_seen FROM {entities} e JOIN visible_mentions vm ON vm.entity_id=e.id WHERE e.bank_id="));
-            sql.push_bind(bank);
-            if let Some(id) = id {
-                sql.push(" AND e.id=").push_bind(id);
-            }
-            sql.push(" GROUP BY e.id,e.canonical_name,e.entity_kind,e.metadata");
+        visible_mentions(&mut sql, s, bank, tags, id)?;
+        let dates = if tags.is_active() {
+            "min(vm.seen_at) AS first_seen,max(vm.seen_at) AS last_seen"
         } else {
-            sql.push(format!("filtered AS NOT MATERIALIZED (SELECT id,canonical_name,entity_kind,metadata,mention_count,first_seen,last_seen FROM {entities} WHERE bank_id=")).push_bind(bank);
-            if let Some(id) = id {
-                sql.push(" AND id=").push_bind(id);
-            }
+            "e.first_seen,e.last_seen"
+        };
+        sql.push(format!(", filtered AS (SELECT e.id,e.canonical_name,e.entity_kind,e.metadata,count(*) AS mention_count,{dates} FROM {entities} e JOIN visible_mentions vm ON vm.entity_id=e.id WHERE e.bank_id="));
+        sql.push_bind(bank);
+        if let Some(id) = id {
+            sql.push(" AND e.id=").push_bind(id);
+        }
+        sql.push(" GROUP BY e.id,e.canonical_name,e.entity_kind,e.metadata");
+        if !tags.is_active() {
+            sql.push(",e.first_seen,e.last_seen");
         }
         sql.push("), page AS (SELECT * FROM filtered ORDER BY mention_count DESC,last_seen DESC,id LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
         sql.push(") SELECT p.id,p.canonical_name,p.entity_kind,p.metadata,p.mention_count::bigint AS mention_count,p.first_seen,p.last_seen,
@@ -1185,7 +1186,7 @@ impl PgStore {
         let mut sql = QueryBuilder::new("");
         if scope {
             sql.push("WITH ");
-            visible_mentions(&mut sql, s, bank, tags)?;
+            visible_mentions(&mut sql, s, bank, tags, None)?;
             sql.push(", pairs AS (SELECT a.entity_id AS entity_id_1,b.entity_id AS entity_id_2,
                 count(*) AS cooccurrence_count,max(a.seen_at) AS last_cooccurred
                 FROM visible_mentions a JOIN visible_mentions b ON b.unit_id=a.unit_id AND b.entity_id>a.entity_id
@@ -1227,21 +1228,41 @@ fn visible_mentions<'a>(
     s: &Schema<'_>,
     bank: &'a str,
     tags: &'a TagFilter,
+    entity: Option<Uuid>,
 ) -> Result<()> {
     let units = s.qualify("memory_units");
     let links = s.qualify("unit_entities");
-    sql.push(format!("visible AS (SELECT id,fact_type,source_memory_ids,tags,coalesce(occurred_start,mentioned_at,event_date) AS seen_at FROM {units} m WHERE m.bank_id=")).push_bind(bank);
+    // Detail reads use the entity posting index and source-array overlap index.
+    // For whole-bank listing and co-occurrences, materialize visibility once.
+    let materialized = if entity.is_some() {
+        "NOT MATERIALIZED "
+    } else {
+        ""
+    };
+    sql.push(format!("visible AS {materialized}(SELECT id,fact_type,source_memory_ids,tags,coalesce(occurred_start,mentioned_at,event_date) AS seen_at FROM {units} m WHERE m.bank_id=")).push_bind(bank);
     tags.push_sql(sql, "m.tags")?;
     // Direct links are unique and inherited links exist only without direct ones.
     sql.push(format!("), visible_mentions AS (
-        SELECT m.id AS unit_id,ue.entity_id,m.seen_at FROM visible m JOIN {links} ue ON ue.unit_id=m.id
-        UNION ALL
+        SELECT m.id AS unit_id,ue.entity_id,m.seen_at FROM visible m JOIN {links} ue ON ue.unit_id=m.id"));
+    if let Some(entity) = entity {
+        sql.push(" WHERE ue.entity_id=").push_bind(entity);
+    }
+    sql.push(format!(" UNION ALL
         SELECT DISTINCT m.id,ue.entity_id,m.seen_at FROM visible m JOIN {units} src ON src.id=ANY(m.source_memory_ids) AND src.bank_id=")).push_bind(bank);
     sql.push(format!(
         " JOIN {links} ue ON ue.unit_id=src.id WHERE m.fact_type='observation'
         AND (src.tags @> m.tags OR src.tags <@ m.tags)
-        AND NOT EXISTS(SELECT 1 FROM {links} direct WHERE direct.unit_id=m.id))"
+        AND NOT EXISTS(SELECT 1 FROM {links} direct WHERE direct.unit_id=m.id)"
     ));
+    if let Some(entity) = entity {
+        sql.push(" AND ue.entity_id=").push_bind(entity);
+        sql.push(format!(
+            " AND m.source_memory_ids && ARRAY(SELECT unit_id FROM {links} WHERE entity_id="
+        ))
+        .push_bind(entity)
+        .push(")");
+    }
+    sql.push(")");
     Ok(())
 }
 

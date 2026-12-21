@@ -246,6 +246,20 @@ fn shared_failure(error: &Arc<Error>) -> Error {
         },
         Error::Overloaded(message) => Error::Overloaded(message.clone()),
         Error::Upstream(message) => Error::Upstream(message.clone()),
+        Error::ProviderContentPolicy => Error::ProviderContentPolicy,
+        Error::ProviderAuth { status, .. } => Error::ProviderAuth {
+            status: *status,
+            source: anyhow::Error::new(Arc::clone(error)),
+        },
+        Error::ProviderDeferred {
+            retry_after,
+            reason,
+            ..
+        } => Error::ProviderDeferred {
+            retry_after: *retry_after,
+            reason: reason.clone(),
+            source: anyhow::Error::new(Arc::clone(error)),
+        },
         Error::Cancelled => Error::Cancelled,
         Error::Replan => Error::Replan,
         Error::Db(_) => Error::Db(Box::new(Arc::clone(error))),

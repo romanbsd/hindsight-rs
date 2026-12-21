@@ -663,3 +663,41 @@ fn vertex_requires_the_optional_feature() {
         "{error}"
     );
 }
+
+#[test]
+fn provider_refusal_and_quota_preserve_native_classification() {
+    use hs_core::Error;
+    use hs_models::llm::{ProviderError, classify_provider_error};
+    use http::{HeaderMap, HeaderValue, StatusCode};
+
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let error = classify_provider_error(ProviderError::from_http_response(status, "fixture"));
+        assert!(
+            matches!(error, Error::ProviderAuth { status: code, .. } if code == status.as_u16())
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", HeaderValue::from_static("259200"));
+    let error = classify_provider_error(
+        ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, "quota")
+            .with_response_headers(Some(headers)),
+    );
+    assert!(
+        matches!(error, Error::ProviderDeferred { retry_after, .. } if retry_after == std::time::Duration::from_hours(72))
+    );
+    assert!(matches!(
+        classify_provider_error(ProviderError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporary"
+        )),
+        Error::Other(_)
+    ));
+    let blocked = ProviderError::from_http_response(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"content_policy_violation"}}"#,
+    );
+    assert!(matches!(
+        classify_provider_error(blocked),
+        Error::ProviderContentPolicy
+    ));
+}

@@ -18,6 +18,11 @@ pub type BankConfigMutation<'a> = dyn FnOnce(JsonObject) -> Result<JsonObject> +
 /// Storage boundary for bank configuration. SQL and row provisioning belong in the store.
 #[async_trait]
 pub trait BankConfigStore: Send + Sync {
+    /// Initial server-owned overrides available only while a bank has no row.
+    fn initial_bank_overrides(&self) -> Option<&JsonObject> {
+        None
+    }
+
     /// Load the stored overrides identified by the request's schema and bank.
     /// The resolver shares this storage result across requests for that row.
     async fn load(&self, bank: &str, ctx: &RequestContext) -> Result<Option<JsonObject>>;
@@ -32,6 +37,18 @@ pub trait BankConfigStore: Send + Sync {
         create_if_missing: bool,
         mutation: Box<BankConfigMutation<'_>>,
     ) -> Result<()>;
+
+    /// Apply a mutation and report the exact newly-created bank identity when supported.
+    async fn mutate_with_creation(
+        &self,
+        bank: &str,
+        ctx: &RequestContext,
+        create_if_missing: bool,
+        mutation: Box<BankConfigMutation<'_>>,
+    ) -> Result<Option<uuid::Uuid>> {
+        self.mutate(bank, ctx, create_if_missing, mutation).await?;
+        Ok(None)
+    }
 }
 
 /// Optional extension hooks for tenant defaults and bank-config permissions.
@@ -220,14 +237,23 @@ impl ConfigResolver {
                 Some(CachedBank::Overrides(values)) if !values.is_empty() => {
                     (**values).clone().apply(Arc::make_mut(&mut parent));
                 }
+                None => self.apply_initial_bank_overrides(&mut parent),
                 _ => {}
             }
         } else if let Some(values) = self.load_overrides(bank, ctx, None).await? {
             overlay(values, &mut parent);
+        } else {
+            self.apply_initial_bank_overrides(&mut parent);
         }
         ctx.check_cancelled()?;
         validation::chunking(&parent)?;
         Ok(parent)
+    }
+
+    fn apply_initial_bank_overrides(&self, parent: &mut Arc<HindsightConfig>) {
+        if let Some(initial) = self.store.initial_bank_overrides() {
+            overlay(active_overrides(initial.clone(), None), parent);
+        }
     }
 
     /// Read a fresh configuration view with infrastructure and credentials filtered out.
@@ -269,7 +295,12 @@ impl ConfigResolver {
         let allowed = self.allowed_fields(bank, ctx).await?;
         let patch = validated_patch(updates, allowed.as_deref())?;
         let parent = self.parent(ctx).await;
-        let current = self.store.load(bank, ctx).await?.unwrap_or_default();
+        let current = self.store.load(bank, ctx).await?.unwrap_or_else(|| {
+            self.store
+                .initial_bank_overrides()
+                .cloned()
+                .unwrap_or_default()
+        });
         project(
             parent,
             &normalize(current),
@@ -345,8 +376,23 @@ impl ConfigResolver {
         updates: JsonObject,
         ctx: &RequestContext,
     ) -> Result<BankConfigView> {
+        self.update_with_creation(bank, updates, ctx)
+            .await
+            .map(|(view, _)| view)
+    }
+
+    /// Apply a configuration patch and report any exact new-bank creation receipt.
+    /// # Errors
+    /// Returns invalid patch, permission, storage or cancellation errors.
+    pub async fn update_with_creation(
+        &self,
+        bank: &str,
+        updates: JsonObject,
+        ctx: &RequestContext,
+    ) -> Result<(BankConfigView, Option<uuid::Uuid>)> {
         self.check_writes()?;
-        self.update_profile_config(bank, updates, ctx, true).await
+        self.update_profile_config_with_creation(bank, updates, ctx, true)
+            .await
     }
 
     /// Persist profile fields validated by the bank profile endpoint.
@@ -360,6 +406,18 @@ impl ConfigResolver {
         ctx: &RequestContext,
         create_if_missing: bool,
     ) -> Result<BankConfigView> {
+        self.update_profile_config_with_creation(bank, updates, ctx, create_if_missing)
+            .await
+            .map(|(view, _)| view)
+    }
+
+    async fn update_profile_config_with_creation(
+        &self,
+        bank: &str,
+        updates: JsonObject,
+        ctx: &RequestContext,
+        create_if_missing: bool,
+    ) -> Result<(BankConfigView, Option<uuid::Uuid>)> {
         ctx.check_cancelled()?;
         let allowed = self.allowed_fields(bank, ctx).await?;
         let patch = validated_patch(updates, allowed.as_deref())?;
@@ -368,8 +426,9 @@ impl ConfigResolver {
         ctx.check_cancelled()?;
 
         let mut projection = None;
-        self.store
-            .mutate(
+        let created = self
+            .store
+            .mutate_with_creation(
                 bank,
                 ctx,
                 create_if_missing,
@@ -402,7 +461,7 @@ impl ConfigResolver {
             }
         })?;
         overrides.extend(patch_response);
-        view(&effective, overrides, allowed.as_deref())
+        Ok((view(&effective, overrides, allowed.as_deref())?, created))
     }
 
     /// Remove all overrides from an existing bank.
@@ -566,6 +625,21 @@ fn overlay(values: BankValues, config: &mut Arc<HindsightConfig>) {
 
 fn visible(key: &str, allowed: Option<&[String]>) -> bool {
     allowed.is_none_or(|allowed| allowed.iter().any(|field| field == key))
+}
+
+pub(super) fn validated_template_overrides(
+    config: &HindsightConfig,
+    updates: JsonObject,
+) -> Result<JsonObject> {
+    let patch = validated_patch(updates, None)?;
+    project(
+        Arc::new(config.clone()),
+        &JsonObject::new(),
+        &patch.stored,
+        patch.values,
+        None,
+    )?;
+    Ok(patch.stored)
 }
 
 fn validated_patch(updates: JsonObject, allowed: Option<&[String]>) -> Result<BankPatch> {

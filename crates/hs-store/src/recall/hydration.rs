@@ -706,6 +706,7 @@ fn push_recall_relations<'a>(
     if include.entities {
         let relations = s.qualify("unit_entities");
         let entities = s.qualify("entities");
+        let units = s.qualify("memory_units");
         let fields = if mode == HydrationMode::Legacy {
             "'id',e.id,'canonical_name',e.canonical_name,'entity_kind',e.entity_kind,'metadata',e.metadata"
         } else {
@@ -714,7 +715,13 @@ fn push_recall_relations<'a>(
         sql.push(format_args!(
                 ", CASE WHEN r.result THEN (SELECT jsonb_agg(jsonb_build_object({fields}) ORDER BY e.id)
                    FROM (SELECT DISTINCT ue.entity_id FROM {relations} ue
-                     WHERE ue.unit_id=m.id OR (m.fact_type='observation' AND ue.unit_id=ANY(m.source_memory_ids))) posting
+                     WHERE ue.unit_id=m.id
+                     UNION
+                     SELECT ue.entity_id FROM {units} src JOIN {relations} ue ON ue.unit_id=src.id
+                     WHERE m.fact_type='observation' AND src.bank_id=m.bank_id
+                       AND src.id=ANY(m.source_memory_ids)
+                       AND (src.tags @> m.tags OR src.tags <@ m.tags)
+                       AND NOT EXISTS(SELECT 1 FROM {relations} direct WHERE direct.unit_id=m.id)) posting
                    JOIN {entities} e ON e.id=posting.entity_id AND e.bank_id=m.bank_id) END AS entities"
             ));
     } else {

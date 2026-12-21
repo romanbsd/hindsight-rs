@@ -269,9 +269,12 @@ impl MemoryEngine {
             .await?;
         require_wide(ctx)?;
         let schema = self.schema(ctx)?;
-        if self.store.get_bank_identity(&schema, bank).await?.is_some()
-            || self.store.resolve_alias(&schema, bank).await?.is_some()
-        {
+        if let Some(canonical) = self.store.resolve_alias(&schema, bank).await? {
+            if canonical != bank {
+                return Err(Error::Conflict(format!(
+                    "'{bank}' is an alias of another bank"
+                )));
+            }
             return Err(Error::BadRequest(format!(
                 "Target bank '{bank}' already exists; choose a different bank ID"
             )));

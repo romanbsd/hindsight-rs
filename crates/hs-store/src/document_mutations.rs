@@ -906,7 +906,9 @@ impl PgStore {
             Ok(Some(!requeue.is_empty()))
         }).await?;
         if result == Some(true)
-            && let Err(error) = self.queue_retracted_mental_models(s, bank).await
+            && let Err(error) = self
+                .queue_retracted_mental_models_configured(s, bank, Some(config.enable_observations))
+                .await
         {
             tracing::warn!(%error,"Could not queue mental models after document update");
         }

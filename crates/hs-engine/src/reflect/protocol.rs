@@ -124,7 +124,10 @@ impl PreparedTool {
         });
         let named = if matches!(
             name,
-            ToolName::SearchMentalModels | ToolName::Recall | ToolName::Done
+            ToolName::SearchMentalModels
+                | ToolName::SearchObservations
+                | ToolName::Recall
+                | ToolName::Done
         ) {
             schema["title"] = json!(name);
             let purpose = description
@@ -151,7 +154,7 @@ pub(super) struct Turns {
     declarations: String,
     free: Turn,
     // Present keys are available tools; only tools that can be forced need
-    // a second schema (mental-model search, recall, and done).
+    // a second schema (mental-model and observation searches, recall, and done).
     named: HashMap<ToolName, Option<Arc<Turn>>>,
 }
 
@@ -299,6 +302,15 @@ impl Turns {
                         "Reflect tool arguments must be an object".into(),
                     ));
                 };
+                if matches!(
+                    name,
+                    ToolName::SearchMentalModels | ToolName::SearchObservations | ToolName::Recall
+                ) && !arguments.contains_key("query")
+                {
+                    return Err(Error::Upstream(
+                        "Reflect search reply requires a query".into(),
+                    ));
+                }
                 vec![Call { name, arguments }]
             } else {
                 return Err(Error::Upstream(
@@ -428,3 +440,7 @@ mod tests {
         assert_eq!(calls[0].arguments["answer"], "text");
     }
 }
+
+#[cfg(test)]
+#[path = "protocol_golden.rs"]
+mod golden;

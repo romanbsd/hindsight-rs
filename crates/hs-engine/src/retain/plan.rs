@@ -37,6 +37,7 @@ pub(super) struct Plan {
     pub(super) chunk_batch: usize,
     pub(super) windows: Vec<Range<usize>>,
     pub(super) context_tokens: Option<Vec<usize>>,
+    inherited_append_tags: Option<(Vec<String>, usize)>,
 }
 
 pub(super) struct PlannedChunk {
@@ -247,13 +248,7 @@ impl Plan {
         // except for a validated frozen append or a resumed operation.
         let accounted = valid_checkpoint.is_some()
             || (delta && (frozen_append || planned.iter().any(PlannedChunk::kept)));
-        let context_tokens = accounted.then(|| {
-            let mut tokens = vec![None; input.items.len()];
-            for chunk in planned.iter().filter(|chunk| !chunk.kept()) {
-                tokens[chunk.item].get_or_insert_with(|| input.items[chunk.item].context_tokens());
-            }
-            tokens.into_iter().map(Option::unwrap_or_default).collect()
-        });
+        let context_tokens = accounted.then(|| extraction_context_tokens(input, &planned));
         prune_unused_texts(&mut planned, input.items);
         let document = document_row(input, prior.as_ref(), body, body_hash, params, append);
         let document_changed = prior.as_ref().is_none_or(|old| {
@@ -275,6 +270,7 @@ impl Plan {
                     .sum()
             });
         let mutated = valid_checkpoint.is_some_and(|part| part.mutated || recovered > 0);
+        let inherited_append_tags = inherited_append_tags(input, prior.as_ref(), append)?;
         Ok(Self {
             prior,
             document,
@@ -290,7 +286,28 @@ impl Plan {
             chunk_batch,
             windows,
             context_tokens,
+            inherited_append_tags,
         })
+    }
+
+    // Omitted append tags belong to the same prior document snapshot checked at
+    // commit, including on retries after a concurrent retag.
+    pub(super) fn tags_for<'a>(&'a self, item: &'a Item) -> &'a [String] {
+        if item.input.tags.is_none()
+            && let Some((tags, _)) = &self.inherited_append_tags
+        {
+            return tags;
+        }
+        &item.tags
+    }
+
+    pub(super) fn tag_bytes_for(&self, item: &Item) -> usize {
+        if item.input.tags.is_none()
+            && let Some((_, bytes)) = self.inherited_append_tags.as_ref()
+        {
+            return *bytes;
+        }
+        item.tag_bytes
     }
 
     /// Obsolete IDs are ordered by chunk, followed by any unmatched old tail.
@@ -381,6 +398,38 @@ fn extraction_windows(
         windows.push(start..chunks.len());
     }
     windows
+}
+
+fn extraction_context_tokens(input: &DocumentInput<'_>, planned: &[PlannedChunk]) -> Vec<usize> {
+    let mut tokens = vec![None; input.items.len()];
+    for chunk in planned.iter().filter(|chunk| !chunk.kept()) {
+        tokens[chunk.item].get_or_insert_with(|| input.items[chunk.item].context_tokens());
+    }
+    tokens.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+fn inherited_append_tags(
+    input: &DocumentInput<'_>,
+    prior: Option<&Document>,
+    append: bool,
+) -> Result<Option<(Vec<String>, usize)>> {
+    let Some(doc) = prior.filter(|doc| {
+        append && !doc.tags.is_empty() && input.items.iter().any(|item| item.input.tags.is_none())
+    }) else {
+        return Ok(None);
+    };
+    let tags: Vec<_> = doc
+        .tags
+        .iter()
+        .chain(input.document_tags)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let bytes = serde_json::to_vec(&tags)
+        .map_err(anyhow::Error::from)?
+        .len();
+    Ok(Some((tags, bytes)))
 }
 
 fn plan_chunks(
@@ -639,7 +688,17 @@ fn frozen_tail<'a>(
                     .as_ref()
                     .is_some_and(|text| chunk.hash.as_deref() == Some(hash(text).as_str())))
     });
-    (valid && ends_body(stored, tail, stored_parsed)).then_some(tail)
+    (valid
+        && ends_body(
+            stored,
+            tail,
+            old.len()
+                .checked_sub(2)
+                .and_then(|index| old.get(index))
+                .and_then(|chunk| chunk.text.as_deref()),
+            stored_parsed,
+        ))
+    .then_some(tail)
 }
 
 fn plan_fingerprint(
@@ -735,25 +794,91 @@ pub(super) fn hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
-fn ends_body(body: &str, tail: &str, parsed: Option<&[Value]>) -> bool {
+fn json_tail_of(chunk: &Value, body: &Value) -> bool {
+    match (chunk, body) {
+        (Value::String(chunk), Value::String(body)) => !chunk.is_empty() && body.ends_with(chunk),
+        (Value::Array(chunk), Value::Array(body)) => chunk
+            .last()
+            .zip(body.last())
+            .is_some_and(|(chunk, body)| json_tail_of(chunk, body)),
+        (Value::Object(chunk), Value::Object(body)) => chunk.iter().all(|(key, value)| {
+            body.get(key)
+                .is_some_and(|original| value == original || json_tail_of(value, original))
+        }),
+        _ => chunk == body,
+    }
+}
+
+fn json_entries_end(chunk: &[Value], body: &[Value]) -> bool {
+    let Some(tail) = body
+        .len()
+        .checked_sub(chunk.len())
+        .and_then(|start| body.get(start..))
+    else {
+        return false;
+    };
+    !chunk.is_empty()
+        && chunk
+            .iter()
+            .zip(tail)
+            .enumerate()
+            .all(|(i, (value, original))| {
+                value == original
+                    || ((i == 0 || i + 1 == chunk.len()) && json_tail_of(value, original))
+            })
+}
+
+fn ends_body(body: &str, tail: &str, previous: Option<&str>, parsed: Option<&[Value]>) -> bool {
+    let as_entries = |text: &str| -> Option<Vec<Value>> {
+        let entries = match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(entries)) => entries,
+            Ok(value @ Value::Object(_)) => vec![value],
+            Err(_) => text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(serde_json::from_str)
+                .collect::<std::result::Result<_, _>>()
+                .ok()?,
+            _ => return None,
+        };
+        (!entries.is_empty()).then_some(entries)
+    };
+    if let Some(tail) = as_entries(tail) {
+        let entries;
+        let body = if let Some(body) = parsed {
+            body
+        } else {
+            let Some(parsed) = as_entries(body) else {
+                return false;
+            };
+            entries = parsed;
+            &entries
+        };
+        if !json_entries_end(&tail, body) {
+            return false;
+        }
+        let start = body.len() - tail.len();
+        if body.get(start) == tail.first()
+            && let Some(previous) = previous.and_then(as_entries)
+        {
+            return json_entries_end(&previous, &body[..start]);
+        }
+        return true;
+    }
+    // Legacy chunkers may have cut a serialized string between entries.
     if body.trim_end().ends_with(tail.trim_end()) {
         return true;
     }
-    let as_entries = |text: &str| {
-        super::chunk::conversation(text).or_else(|| {
-            serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .map(|value| vec![value])
-        })
+    let alnum_tail = |text: &str| {
+        text.chars()
+            .rev()
+            .take(4000)
+            .filter(|c| c.is_alphanumeric())
+            .take(200)
+            .collect::<Vec<_>>()
     };
-    if let Some(parsed) = parsed {
-        return as_entries(tail).is_some_and(|tail| parsed.ends_with(&tail));
-    }
-    match (as_entries(body), as_entries(tail)) {
-        (Some(body), Some(tail)) => body.ends_with(&tail),
-        _ => false,
-    }
+    let tail = alnum_tail(tail);
+    !tail.is_empty() && alnum_tail(body).starts_with(&tail)
 }
 
 fn retain_params(item: &Item) -> Cow<'_, Value> {
@@ -836,6 +961,31 @@ mod tests {
             model: "fixture".into(),
             dimension: 3,
         }
+    }
+
+    #[test]
+    fn frozen_structured_tail_matches_split_entry_and_checks_repeated_turn_boundary() {
+        let body = r#"[{"role":"user","content":"continue"},{"role":"assistant","content":"a long answer with final words"},{"role":"user","content":"continue"}]"#;
+        let partial = r#"[{"role":"assistant","content":"final words"},{"role":"user","content":"continue"}]"#;
+        let whole = r#"[{"role":"user","content":"continue"}]"#;
+        let wrong = r#"[{"role":"user","content":"continue"}]"#;
+        let anchor = r#"[{"role":"assistant","content":"final words"}]"#;
+        assert!(ends_body(body, partial, None, None));
+        assert!(!ends_body(body, whole, Some(wrong), None));
+        assert!(ends_body(body, whole, Some(anchor), None));
+        let body = "{\"role\":\"user\",\"content\":\"hello\"}\n{\"role\":\"assistant\",\"content\":\"long ending\"}";
+        assert!(ends_body(
+            body,
+            r#"{"role":"assistant","content":"ending"}"#,
+            None,
+            None
+        ));
+        assert!(!ends_body(
+            body,
+            r#"{"role":"assistant","content":"not ending"}"#,
+            None,
+            None
+        ));
     }
 
     #[test]

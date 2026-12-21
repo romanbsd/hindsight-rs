@@ -89,6 +89,7 @@ fn view_fields(expose_body: bool) -> String {
 // fetching or parsing the potentially large task body.
 const VIEW_COLUMNS: &str = "operation_id,operation_type,status,created_at,updated_at,claimed_at,completed_at,error_message,retry_count,next_retry_at";
 const LEGACY_HTTP_METADATA: &str = "jsonb_strip_nulls(jsonb_build_object(
+    'is_parent',CASE WHEN operation_type='batch_retain' AND task_payload IS NULL THEN true END,
     'items_count',CASE WHEN operation_type='retain' AND jsonb_typeof(task_payload->'contents')='array' THEN jsonb_array_length(task_payload->'contents') END,
     'document_id',CASE WHEN operation_type IN ('retain','file_convert_retain') THEN serialization_key END,
     'original_filename',CASE WHEN operation_type='file_convert_retain' THEN task_payload->>'original_filename' END,
@@ -260,7 +261,7 @@ impl PgStore {
             .iter()
             .map(|child| child.payload["contents"].as_array().map_or(0, Vec::len))
             .sum();
-        let inserted = sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'batch_retain',jsonb_build_object('total_batches',$3::bigint,'items_count',$4::bigint)) ON CONFLICT(operation_id) DO NOTHING"))
+        let inserted = sqlx::query(&format!("INSERT INTO {table}(operation_id,bank_id,operation_type,result_metadata) VALUES($1,$2,'batch_retain',jsonb_build_object('is_parent',true,'total_batches',$3::bigint,'items_count',$4::bigint)) ON CONFLICT(operation_id) DO NOTHING"))
             .bind(parent)
             .bind(bank)
             .bind(i64::try_from(children.len()).map_err(anyhow::Error::from)?)
@@ -1046,25 +1047,27 @@ pub(crate) async fn update_parent(
         return Ok(());
     };
     let table = s.qualify("async_operations");
-    let parent_live:Option<OperationId>=sqlx::query_scalar(&format!("SELECT operation_id FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND status IN ('pending','processing') FOR UPDATE"))
+    let parent_kind:Option<String>=sqlx::query_scalar(&format!("SELECT operation_type FROM {table} WHERE bank_id=$1 AND operation_id=$2 AND (operation_type='batch_retain' OR result_metadata @> '{{\"is_parent\":true}}'::jsonb) AND status IN ('pending','processing') FOR UPDATE"))
         .bind(bank).bind(parent).fetch_optional(&mut *conn).await.map_err(db)?;
-    if parent_live.is_none() {
+    let Some(parent_kind) = parent_kind else {
         return Ok(());
-    }
+    };
     let child_filter = "bank_id=$1 AND result_metadata @> $2::jsonb";
     let parent_key = Json(serde_json::json!({"parent_operation_id":parent}));
     // An active child short-circuits the materialized aggregate. The final
     // update only reads sibling rows once and transfers three error messages.
-    let (total, failures, cancelled, messages): (i64, i64, i64, Vec<String>) = sqlx::query_as(&format!(
+    let (total, failures, cancelled, messages, units, extraction_errors): (i64, i64, i64, Vec<String>, i64, i64) = sqlx::query_as(&format!(
         "WITH active AS MATERIALIZED (
             SELECT EXISTS(SELECT 1 FROM {table} WHERE {child_filter} AND status IN ('pending','processing')) AS found
          ), children AS MATERIALIZED (
-            SELECT status,error_message,created_at,operation_id FROM {table}
+            SELECT status,error_message,created_at,operation_id,result_metadata FROM {table}
             WHERE {child_filter} AND NOT (SELECT found FROM active)
          )
          SELECT count(*),count(*) FILTER (WHERE status='failed'),count(*) FILTER (WHERE status='cancelled'),
             ARRAY(SELECT error_message FROM children WHERE status='failed' AND error_message IS NOT NULL
-              ORDER BY created_at,operation_id LIMIT 3)
+              ORDER BY created_at,operation_id LIMIT 3),
+            coalesce(sum(CASE WHEN jsonb_typeof(result_metadata->'unit_ids_count')='number' THEN (result_metadata->>'unit_ids_count')::bigint ELSE 0 END),0)::bigint,
+            coalesce(sum(CASE WHEN jsonb_typeof(result_metadata->'extraction_errors_count')='number' THEN (result_metadata->>'extraction_errors_count')::bigint ELSE 0 END),0)::bigint
          FROM children"
     )).bind(bank).bind(parent_key).fetch_one(&mut *conn).await.map_err(db)?;
     if total == 0 {
@@ -1088,8 +1091,13 @@ pub(crate) async fn update_parent(
     } else {
         ("completed", None)
     };
-    sqlx::query(&format!("UPDATE {table} SET status=$3,error_message=$4,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing')"))
-        .bind(bank).bind(parent).bind(status).bind(error).execute(conn).await.map_err(db)?;
+    let metadata = if parent_kind == "batch_retain" {
+        serde_json::json!({"is_parent":true,"unit_ids_count":units,"extraction_errors_count":extraction_errors})
+    } else {
+        serde_json::json!({})
+    };
+    sqlx::query(&format!("UPDATE {table} SET status=$3,error_message=$4,result_metadata=result_metadata || $5::jsonb,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing')"))
+        .bind(bank).bind(parent).bind(status).bind(error).bind(Json(metadata)).execute(conn).await.map_err(db)?;
     Ok(())
 }
 

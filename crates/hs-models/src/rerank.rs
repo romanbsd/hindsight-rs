@@ -43,7 +43,7 @@ pub fn recall_score_kind(config: &HindsightConfig) -> ScoreKind {
 /// Scores are aligned to the input documents. A passthrough returns no scores.
 #[derive(Clone, Debug)]
 pub struct RerankResult {
-    pub scores: Vec<f32>,
+    pub scores: Vec<f64>,
     pub provider: String,
     pub normalized: bool,
     pub kind: ScoreKind,
@@ -464,10 +464,10 @@ struct Hits {
 struct Hit {
     index: usize,
     #[serde(alias = "relevance_score")]
-    score: f32,
+    score: f64,
 }
 
-fn align_hits(hits: Vec<Hit>, count: usize, require_all: bool) -> Result<Vec<Option<f32>>> {
+fn align_hits(hits: Vec<Hit>, count: usize, require_all: bool) -> Result<Vec<Option<f64>>> {
     if require_all && hits.len() != count {
         return Err(Error::Upstream(
             "Reranker returned an incomplete score batch".into(),
@@ -487,7 +487,7 @@ fn align_hits(hits: Vec<Hit>, count: usize, require_all: bool) -> Result<Vec<Opt
     Ok(scores)
 }
 
-pub(crate) fn scored(provider: &str, mut scores: Vec<f32>) -> RerankResult {
+pub(crate) fn scored(provider: &str, mut scores: Vec<f64>) -> RerankResult {
     if needs_sigmoid(scores.iter()) {
         for score in &mut scores {
             *score = sigmoid(*score);
@@ -496,11 +496,11 @@ pub(crate) fn scored(provider: &str, mut scores: Vec<f32>) -> RerankResult {
     normalized_result(provider, scores)
 }
 
-fn needs_sigmoid<'a>(mut scores: impl Iterator<Item = &'a f32>) -> bool {
+fn needs_sigmoid<'a>(mut scores: impl Iterator<Item = &'a f64>) -> bool {
     scores.any(|score| !(0.0..=1.0).contains(score))
 }
 
-fn normalized_result(provider: &str, scores: Vec<f32>) -> RerankResult {
+fn normalized_result(provider: &str, scores: Vec<f64>) -> RerankResult {
     RerankResult {
         scores,
         provider: provider.into(),
@@ -509,7 +509,7 @@ fn normalized_result(provider: &str, scores: Vec<f32>) -> RerankResult {
     }
 }
 
-fn sigmoid(score: f32) -> f32 {
+fn sigmoid(score: f64) -> f64 {
     if score.is_nan() {
         0.0
     } else {
@@ -591,7 +591,7 @@ impl DecisionReranker {
             if !prune || rank == 0 || probabilities[index] >= floor {
                 #[allow(clippy::cast_precision_loss)]
                 // Scores are relative to the input candidate count.
-                let score = (docs.len() - rank) as f32 / docs.len() as f32;
+                let score = (docs.len() - rank) as f64 / docs.len() as f64;
                 scores[index] = score;
             }
         }
@@ -624,7 +624,7 @@ impl DecisionReranker {
         shared: Option<&str>,
         docs: &DecisionDocuments<'_>,
         pairs: &[(usize, usize)],
-        scores: &mut [f32],
+        scores: &mut [f64],
     ) -> Result<()> {
         let docs = &docs.0;
         let questions: Vec<_> = pairs

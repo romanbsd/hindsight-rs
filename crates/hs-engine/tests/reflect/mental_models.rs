@@ -29,6 +29,86 @@ fn recall() -> Value {
     call("recall", json!({"query":"compiler","max_tokens":1000}))
 }
 
+#[derive(Default)]
+struct PauseBeforeReflect {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl hs_engine::ext::OperationValidator for PauseBeforeReflect {
+    async fn validate_reflect(
+        &self,
+        _: hs_engine::ext::BankAccess<'_>,
+        _: &ReflectRequest,
+    ) -> hs_engine::ext::Validation<TagFilter> {
+        // This runs after the refresh snapshot and before Reflect reads its profile.
+        self.entered.notify_one();
+        self.resume.notified().await;
+        hs_engine::ext::Validation::Accept
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn stale_refresh_never_provisions_or_reads_a_replaced_bank() {
+    let provider = MockServer::start().await;
+    let (seed, store, ctx) = fixture(&provider, json!({"enable_observations":false})).await;
+    let s = Schema::from_context(&ctx).unwrap();
+    let scope = TagFilter::default();
+    for recreate in [false, true] {
+        retain(&seed, &ctx, "source", "Rust compiles packages.", &["team"]).await;
+        seed.create_mental_model("bank", model_input(), &scope, &ctx)
+            .await
+            .unwrap();
+        let old_identity = store.get_bank_identity(&s, "bank").await.unwrap().unwrap();
+        let config: HindsightConfig = serde_json::from_value(json!({
+            "enable_observations":false,
+            "llm":{"provider":"none"},
+            "mental_model_refresh_llm":{"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"}
+        })).unwrap();
+        let pause = Arc::new(PauseBeforeReflect::default());
+        let engine = MemoryEngine::with_extensions(
+            store.clone(),
+            Arc::new(config),
+            Arc::new(Embeddings::default()),
+            hs_engine::ext::ExtensionSet {
+                validator: Some(pause.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (result, ()) = tokio::join!(
+            Box::pin(engine.refresh_mental_model(
+                "bank",
+                "compiler",
+                Some(RefreshMode::Full),
+                &scope,
+                &ctx,
+            )),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+                    .await
+                    .unwrap();
+                store.delete_bank(&s, "bank").await.unwrap();
+                if recreate {
+                    store
+                        .ensure_bank(&s, "bank", &BankDefaults::default())
+                        .await
+                        .unwrap();
+                }
+                pause.resume.notify_one();
+            }
+        );
+        assert!(matches!(result, Err(Error::Replan)), "{result:?}");
+        let identity = store.get_bank_identity(&s, "bank").await.unwrap();
+        assert_eq!(identity.is_some(), recreate);
+        assert_ne!(identity, Some(old_identity));
+    }
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    clean(&store, &ctx).await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
 #[allow(clippy::too_many_lines)] // Shared fixture checks the durable checkpoint, scoped delta and webhook lifecycle.
@@ -94,6 +174,18 @@ async fn queued_full_refresh_checkpoint_and_scoped_delta() {
         initial.reflect_response.as_ref().unwrap()["based_on"]["world"][0]["id"],
         json!(first)
     );
+    for kind in [
+        "experience",
+        "opinion",
+        "observation",
+        "mental-models",
+        "directives",
+    ] {
+        assert_eq!(
+            initial.reflect_response.as_ref().unwrap()["based_on"][kind],
+            json!([])
+        );
+    }
     assert!(initial.last_memory_seen_at.is_some());
     assert!(
         initial

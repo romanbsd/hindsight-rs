@@ -311,7 +311,15 @@ async fn watcher_checks_once_delivers_until_ack_and_records_feedback() {
         .respond_with(move |request: &Request| {
             let input: Value = serde_json::from_slice(&request.body).unwrap();
             let mut answer = reply.clone();
-            if input.to_string().contains("empty watcher case") {
+            let text = input.to_string();
+            let forced = input["messages"].as_array().and_then(|messages|messages.last())
+                .is_some_and(|message|message["content"].to_string().contains("Call `search_observations` now"));
+            if forced {
+                answer["choices"][0]["message"] = json!({"role":"assistant","content":json!({"query":"binary convention"}).to_string()});
+                answer["choices"][0]["finish_reason"] = json!("stop");
+                return ResponseTemplate::new(200).set_body_json(answer);
+            }
+            if text.contains("empty watcher case") {
                 answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
                     json!(json!({"answer":"","answer_found":false,"memory_ids":[]}).to_string());
             }
@@ -400,7 +408,7 @@ async fn watcher_checks_once_delivers_until_ack_and_records_feedback() {
     });
     worker.unwrap();
     result.unwrap();
-    assert_eq!(provider.received_requests().await.unwrap().len(), 2);
+    assert_eq!(provider.received_requests().await.unwrap().len(), 4);
     f.cleanup().await;
 }
 

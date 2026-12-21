@@ -2188,3 +2188,84 @@ async fn async_retain_checks_effective_scopes_before_queueing_and_returns_origin
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn doc17_concurrent_identical_streaming_retains_converge_beyond_four_windows() {
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            completion(
+                r#"{"facts":[{"what":"One fact per retained chunk","fact_type":"world"}]}"#,
+                "stop",
+            )
+            .set_delay(std::time::Duration::from_millis(15)),
+        )
+        .mount(&provider)
+        .await;
+    let (engine,store,_,ctx)=fixture(json!({
+        "retain_llm":{"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"},
+        "retain_chunk_size":40,"retain_chunk_batch_size":2,"retain_llm_max_concurrent":2,
+        "enable_auto_consolidation":false,
+    })).await;
+    let schema = Schema::from_context(&ctx).unwrap();
+    store
+        .ensure_bank(&schema, "bank", &BankDefaults::default())
+        .await
+        .unwrap();
+    let text = (0..60)
+        .map(|i| format!("Marker{i:03} names one individual fact."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let input = || item(json!({"document_id":"same","content":text}));
+    let (first, second) = tokio::join!(
+        engine.retain_batch("bank", vec![input()], RetainOptions::default(), &ctx),
+        engine.retain_batch("bank", vec![input()], RetainOptions::default(), &ctx)
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let chunks = store
+        .get_chunks_for_document(&schema, "bank", "same")
+        .await
+        .unwrap();
+    assert!(chunks.len() > 8);
+    let units = store
+        .list_units(
+            &schema,
+            "bank",
+            &UnitListQuery {
+                page: Page::new(0, 500).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(units.len(), chunks.len());
+    let linked: std::collections::BTreeSet<_> = units
+        .iter()
+        .map(|unit| unit.chunk_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        linked,
+        chunks.iter().map(|chunk| chunk.chunk_id.as_str()).collect()
+    );
+    let expected: std::collections::BTreeSet<_> = units.iter().map(|unit| unit.id).collect();
+    assert_eq!(
+        first
+            .unit_ids
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+    assert_eq!(
+        second
+            .unit_ids
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+}

@@ -15,7 +15,7 @@ struct Golden {
     query: String,
     texts: Vec<String>,
     embeddings: Vec<Vec<f32>>,
-    scores: Vec<f32>,
+    scores: Vec<f64>,
 }
 
 #[tokio::test]
@@ -133,9 +133,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (norm(a) * norm(b))
 }
 
-fn spearman(a: &[f32], b: &[f32]) -> f64 {
+fn spearman(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
-    let ranks = |scores: &[f32]| {
+    let ranks = |scores: &[f64]| {
         let mut order: Vec<_> = (0..scores.len()).collect();
         order.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]));
         let mut ranks = vec![0.0; scores.len()];

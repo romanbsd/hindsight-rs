@@ -310,9 +310,12 @@ impl PgStore {
         bank: &str,
         fresh: bool,
     ) -> Result<Uuid> {
-        let (row, created) = self
-            .ensure_bank_in(tx, s, bank, &BankDefaults::default())
-            .await?;
+        let defaults = BankDefaults::default();
+        let (row, created) = if fresh {
+            self.ensure_restore_bank_in(tx, s, bank, &defaults).await?
+        } else {
+            self.ensure_bank_in(tx, s, bank, &defaults).await?
+        };
         if row.kind != "memory" {
             return Err(Error::BadRequest("Expected a memory bank".into()));
         }
