@@ -2731,6 +2731,7 @@ async fn operations_enqueued_in_one_transaction_claim_in_submission_order() {
                 .unwrap()
         );
     }
+    clean(&store, &schema).await;
 }
 
 #[tokio::test]

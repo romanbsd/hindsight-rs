@@ -233,6 +233,11 @@ jobs:
           name: hindsight-release-binaries
           path: target/release
       - run: chmod +x target/release/hindsight-{api,worker,admin}
+      - name: Install knowledge media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils ffmpeg
+          command -v pdfinfo pdftotext pdftoppm ffmpeg ffprobe
       - name: Install verified text2date weights
         run: |
           weights="$(python3 scripts/fetch-text2date-model.py --output "${RUNNER_TEMP}/text2date.safetensors")"

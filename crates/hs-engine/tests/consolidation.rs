@@ -88,6 +88,16 @@ async fn fixture_with_embedder(
 fn schema(context: &RequestContext) -> Schema<'_> {
     Schema::new(context.schema.as_deref().unwrap()).unwrap()
 }
+async fn clean(store: &PgStore, ctx: &RequestContext) {
+    let schema = schema(ctx);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {} CASCADE",
+        hs_store::quote_ident(schema.as_str())
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
 fn response(value: &Value) -> ResponseTemplate {
     completion(&value.to_string())
 }
@@ -303,6 +313,7 @@ async fn retained_evidence_rewrites_history_and_deletes_observations() {
     assert_eq!(observations(&store, &ctx, &tags).await, []);
     assert_eq!(history(&ctx, id).await, [] as [Value; 0]);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
+    clean(&store, &ctx).await;
 }
 
 async fn assert_coalesced_manual(engine: &MemoryEngine, store: &PgStore, ctx: &RequestContext) {
@@ -435,6 +446,7 @@ async fn manual_fanout_coalescing_followup_and_shared_scope_are_isolated() {
             .as_deref(),
         Some(&ids[1..])
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -464,6 +476,7 @@ async fn malformed_batch_is_corrected_then_bisected_and_only_bad_fact_fails() {
     let rows = store.get_units(&schema(&ctx), "bank", &ids).await.unwrap();
     assert!(rows[0].consolidated_at.is_some());
     assert!(rows[1].consolidation_failed_at.is_some());
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -544,6 +557,7 @@ async fn semantic_dedup_folds_into_twin_and_source_edit_invalidates_evidence() {
         .await
         .unwrap();
     assert!(both.iter().all(|unit| unit.consolidated_at.is_none()));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -601,6 +615,7 @@ async fn source_edit_during_completion_leaves_fact_pending_for_followup() {
         observations(&store, &ctx, &[]).await[0].text,
         "Fresh observation"
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -675,6 +690,7 @@ async fn provider_outage_is_persisted_and_exhausted_at_the_configured_bound() {
         .remove(0);
     assert_eq!(after.consolidation_outage_failures, Some(2));
     assert!(after.consolidation_failed_at.is_some());
+    clean(&store, &ctx).await;
 }
 
 async fn seed_observations(store: &PgStore, schema: &Schema<'_>, scope: &[String]) -> MemoryId {
@@ -791,6 +807,7 @@ async fn batched_candidates_match_the_two_recall_arms_and_isolate_empty_scope() 
         .unwrap();
     assert_ne!(hits, []);
     assert!(hits.iter().all(|hit| hit.observation == global));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -891,6 +908,7 @@ async fn final_round_schedules_only_relevant_refreshes_and_webhook_deliveries() 
             .iter()
             .all(|task| task.operation_type == "webhook_delivery")
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -930,6 +948,7 @@ async fn scoped_capacity_prevents_new_rows_and_mission_uses_first_strategy() {
             .consolidated_at
             .is_some()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -977,6 +996,7 @@ async fn large_prompt_and_reply_use_the_shared_cpu_workers() {
         rows[0].text,
         "A large source was summarized. ".repeat(12_000).trim_end()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1029,6 +1049,7 @@ async fn observation_edit_during_completion_triggers_a_fresh_pass() {
     let obs = observations(&store, &ctx, &[]).await.remove(0);
     assert_eq!(obs.text, "Fresh rewrite");
     assert_eq!(obs.proof_count, Some(1));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1074,6 +1095,7 @@ async fn authorization_and_explicit_quota_reset_do_not_poison_source_facts() {
         assert!(source.consolidated_at.is_none());
         assert!(source.consolidation_failed_at.is_none());
         assert!(source.consolidation_outage_failures.is_none());
+        clean(&store, &ctx).await;
     }
 }
 
@@ -1116,6 +1138,7 @@ async fn document_delete_removes_derived_observation_and_requeues_surviving_evid
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, ids[1]);
     assert!(remaining[0].consolidated_at.is_none());
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1148,6 +1171,7 @@ async fn scoped_reconciler_recovers_unqueued_facts_without_duplicate_jobs() {
         .unwrap();
     assert_eq!(task.len(), 1);
     assert_eq!(task[0].bank_id, "bank");
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1206,6 +1230,7 @@ async fn scoped_round_respects_remaining_capacity_and_leaves_other_scopes_pendin
     let facts = store.get_units(&schema, "bank", &ids).await.unwrap();
     assert!(facts[0].consolidated_at.is_some());
     assert!(facts[1].consolidated_at.is_none());
+    clean(&store, &ctx).await;
 }
 
 async fn seed_two_observations(
@@ -1272,6 +1297,7 @@ async fn update_dedup_moves_all_evidence_to_surviving_twin() {
         ids.iter()
             .all(|id| rows[0].source_memory_ids.as_ref().unwrap().contains(id))
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1302,6 +1328,7 @@ async fn explicit_merge_delete_transfers_prior_evidence() {
             .iter()
             .all(|id| rows[0].source_memory_ids.as_ref().unwrap().contains(id))
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1373,6 +1400,7 @@ async fn concurrent_scope_insert_replans_before_exceeding_capacity() {
             .consolidated_at
             .is_some()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1436,6 +1464,7 @@ async fn budgeted_evidence_keeps_whole_sources_and_repeated_proof() {
         (outcome.consolidated, outcome.created, outcome.updated),
         (1, 0, 0)
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1499,6 +1528,7 @@ async fn zero_evidence_budget_preserves_empty_sources_and_proof_counts() {
         (outcome.consolidated, outcome.created, outcome.updated),
         (1, 0, 0)
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1570,6 +1600,7 @@ async fn dedup_checks_a_hidden_twin_and_reuses_the_fresh_write_embedding() {
         history(&ctx, twin).await[0]["previous_text"],
         "Hidden semantic twin"
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1659,6 +1690,7 @@ async fn overlapping_scope_groups_serialize_and_reuse_document_embeddings() {
         expected.sort_unstable();
         assert_eq!(actual, expected);
     }
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1714,6 +1746,7 @@ async fn doc17_partial_reply_commits_accepted_writes_and_retries_only_omitted_fa
             .as_deref(),
         Some(&ids[1..2])
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1787,6 +1820,7 @@ async fn doc17_structured_triage_attaches_evidence_without_a_second_writer_call(
             .collect::<std::collections::BTreeSet<_>>(),
         first.into_iter().chain(second).collect()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1830,6 +1864,7 @@ async fn doc17_manual_request_joins_processing_sweep_without_losing_continuation
         .await
         .unwrap();
     assert_ne!(successor, id);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1924,4 +1959,5 @@ async fn doc17_empty_consolidation_skips_model_sweep_but_drains_persisted_refres
         tasks[0].task_payload.as_ref().unwrap()["mental_model_id"],
         "imported"
     );
+    clean(&store, &ctx).await;
 }

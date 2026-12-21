@@ -102,6 +102,17 @@ async fn fixture(settings: Value) -> (MemoryEngine, Arc<PgStore>, Arc<Embeddings
     (engine, store, embedder, context)
 }
 
+async fn clean(store: &PgStore, ctx: &RequestContext) {
+    let schema = Schema::from_context(ctx).unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {} CASCADE",
+        hs_store::quote_ident(schema.as_str())
+    )))
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
 fn item(value: Value) -> RetainItem {
     serde_json::from_value(value).unwrap()
 }
@@ -203,6 +214,7 @@ async fn chunks_delta_and_concurrent_append_keep_unchanged_facts() {
             .unwrap(),
         Vec::new()
     );
+    clean(&store, &context).await;
 }
 
 async fn seed_observation(store: &PgStore, schema: &Schema<'_>, source: Uuid) -> Uuid {
@@ -313,6 +325,7 @@ async fn extraction_retries_shape_errors_and_writes_graph() {
             .len(),
         2
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -425,6 +438,7 @@ async fn streaming_resume(multiple: bool, change: RecoveryChange) {
     let facts = store.get_units(&schema, "bank", &all).await.unwrap();
     assert!(facts.iter().all(|fact| fact.mentioned_at.is_none()));
     assert_completed_ann_replay(&engine, &store, &ctx, id, &result).await;
+    clean(&store, &ctx).await;
 }
 
 async fn assert_completed_ann_replay(
@@ -643,6 +657,7 @@ async fn exact_unicode_entities_follow_database_identity() {
         .await
         .unwrap();
     assert_eq!(neighbors, vec![(city.id, rust.canonical_name.clone(), 2)]);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -699,6 +714,7 @@ async fn temporal_neighbors_preserve_date_precedence() {
         && n.temporal
         && (n.weight - 1.0).abs() < f64::EPSILON
         && ids[..3].contains(&n.other)));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -732,6 +748,7 @@ async fn retain_memory_budget_rejects_oversized_prepared_part_before_embedding()
             .unwrap()
             .is_none()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -818,6 +835,7 @@ async fn queued_oversized_document_preserves_disabled_source_text_policy() {
             .await,
         Err(Error::BadRequest(_))
     ));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -927,6 +945,7 @@ async fn recovered_deletion_only_part_queues_consolidation() {
         pending(after.items),
         ["consolidation", "graph_maintenance", "retain"]
     );
+    clean(&store, &ctx).await;
 }
 
 async fn wait_for_deleted_prefix(
@@ -1010,6 +1029,7 @@ async fn retain_memory_budget_charges_shared_metadata_once_per_part() {
             .unwrap()
             .is_none()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1065,6 +1085,7 @@ async fn structured_document_join_and_append_reuse_parsed_conversations() {
             .len()
             == 1
     }));
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1097,6 +1118,7 @@ async fn fuzzy_entity_resolution_reads_context_for_unresolved_mentions() {
             .iter()
             .any(|entity| entity.canonical_name == "Acme Corporation")
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1170,6 +1192,7 @@ async fn sparse_delta_commits_only_the_dirty_window() {
     .unwrap();
     assert_eq!(prunes, 1);
     assert_eq!(embedder.count.load(Ordering::Relaxed), 41);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1245,6 +1268,7 @@ async fn reprocess_uses_prior_date_in_prompt_normalization_and_storage() {
     assert_eq!(recut_rows[0].event_date, rows[0].event_date);
     assert_eq!(recut_rows[0].occurred_start, rows[0].occurred_start);
     assert_eq!(requests.load(Ordering::Relaxed), 3);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1286,6 +1310,7 @@ async fn append_honors_explicit_dates_and_preserves_default_tail_date() {
         );
         assert_eq!(rows[0].mentioned_at, rows[0].event_date);
     }
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1380,6 +1405,7 @@ async fn delta_accounting_counts_context_and_preserves_full_submission_sentinel(
             .iter()
             .all(|id| !full_replace.unit_ids[0].contains(id))
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1479,6 +1505,7 @@ async fn queued_ann_failure_keeps_facts_and_blocks_completion_until_repaired() {
         pending.result_metadata["retain_unit_ids"]["repair"]
     );
     assert_repaired_operation_completed(&store, &schema, ids[0]).await;
+    clean(&store, &ctx).await;
 }
 
 async fn assert_repaired_operation_completed(store: &PgStore, schema: &Schema<'_>, id: Uuid) {
@@ -1535,6 +1562,7 @@ async fn extraction_budget_rejects_large_raw_response_before_embedding() {
             .unwrap()
             .is_none()
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1589,6 +1617,7 @@ async fn large_response_normalization_preserves_facts_and_causal_order() {
     let stats = store.bank_stats(&schema, "bank").await.unwrap();
     assert_eq!(stats.links_by_type["caused_by"], 1);
     assert_eq!(stats.links_by_type["causes"], 1);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1654,6 +1683,7 @@ async fn verbatim_length_retry_merges_reserved_extractions_into_one_fact() {
             .iter()
             .any(|entity| entity.canonical_name == "Grace")
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1714,6 +1744,7 @@ async fn concurrent_fact_deletion_invalidates_the_delta_snapshot() {
         store.get_units(&schema, "bank", &[deleted]).await.unwrap(),
         [] as [hs_core::types::MemoryUnit; 0]
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1755,6 +1786,7 @@ async fn validate_all_groups_before_synchronous_or_queued_writes() {
     ));
     assert_eq!(embedder.count.load(Ordering::Relaxed), 0);
     assert!(store.get_bank(&schema, "bank").await.unwrap().is_none());
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1809,6 +1841,7 @@ async fn stale_queued_retain_cannot_recreate_or_write_to_replaced_bank() {
             .is_none()
     );
     assert_eq!(embedder.count.load(Ordering::Relaxed), 0);
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1868,6 +1901,7 @@ async fn unordered_extraction_preserves_source_order_and_temporal_offsets() {
             i64::try_from(index).unwrap() * 10
         );
     }
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -1950,6 +1984,7 @@ async fn directional_temporal_top_k_matches_range_sort_with_ties_and_exclusions(
         assert_eq!((actual.index, actual.other), (index, id));
         assert!((actual.weight - weight).abs() < 1e-12);
     }
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -2028,6 +2063,7 @@ async fn assert_removed_operation_rolls_back(batch: i64) {
             .len(),
         0
     );
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -2273,4 +2309,5 @@ async fn doc17_concurrent_identical_streaming_retains_converge_beyond_four_windo
             .collect::<std::collections::BTreeSet<_>>(),
         expected
     );
+    clean(&store, &ctx).await;
 }
