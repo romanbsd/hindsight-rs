@@ -460,189 +460,243 @@ impl QueryParameter {
         }
     }
 }
-// D-103: authorization metadata shared by the HTTP contract and MCP tool names.
+/// Which trusted tag scopes an operation can enforce.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopedAccess {
+    /// Cannot apply tag scopes, so a restricted caller is refused.
     Unrestricted,
     Read,
     Write,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Read,
+    Write,
+    /// A write that may create a missing bank.
+    Create,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OperationPolicy {
     pub name: &'static str,
-    pub write: bool,
-    pub creates: bool,
-    pub precheck: Option<&'static str>,
-    pub audit_action: Option<&'static str>,
+    effect: Effect,
     scope: ScopedAccess,
+    pub precheck: Option<&'static str>,
+    /// Action of the reference HTTP `@audited` decorator.
+    pub audit_action: Option<&'static str>,
 }
 
-// Reference HTTP @audited decorator actions, keyed by OpenAPI operation id.
-fn http_audit_action(name: &'static str) -> Option<&'static str> {
-    Some(match name {
-        "recall_memories" => "recall",
-        "retain_memories" => "retain",
-        "create_or_update_bank" => "create_bank",
-        "create_knowledge_folder" => "create_page_folder",
-        "create_knowledge_page" => "create_page",
-        "update_knowledge_node" => "update_page_node",
-        "delete_knowledge_node" => "delete_page_node",
-        "trigger_consolidation" => "consolidation",
-        "clear_bank_memories" => "clear_memories",
-        name @ ("update_memory"
-        | "reflect"
-        | "create_mental_model"
-        | "refresh_mental_model"
-        | "dry_run_refresh_mental_model"
-        | "clear_mental_model"
-        | "update_mental_model"
-        | "delete_mental_model"
-        | "create_page_folder"
-        | "create_page"
-        | "update_page_node"
-        | "delete_page_node"
-        | "create_directive"
-        | "update_directive"
-        | "delete_directive"
-        | "reprocess_document"
-        | "update_document"
-        | "delete_documents"
-        | "delete_document"
-        | "cancel_operation"
-        | "retry_operation"
-        | "delete_operation"
-        | "create_bank_alias"
-        | "set_bank_alias_primary"
-        | "delete_bank_alias"
-        | "update_bank"
-        | "delete_bank"
-        | "import_bank_template"
-        | "import_documents"
-        | "import_bank_transfer"
-        | "clone_bank"
-        | "clear_observations"
-        | "recover_consolidation"
-        | "clear_memory_observations"
-        | "update_bank_config"
-        | "reset_bank_config"
-        | "create_webhook"
-        | "delete_webhook"
-        | "update_webhook"
-        | "file_retain") => name,
-        _ => return None,
-    })
+macro_rules! operation_policies {
+    ($($name:literal => $effect:ident, $scope:ident, $precheck:expr, $audit:expr;)+) => {
+        #[cfg(test)]
+        pub(crate) const POLICY_NAMES: &[&str] = &[$($name),+];
+
+        fn operation_policy(name: &str) -> Option<OperationPolicy> {
+            Some(match name {
+                $($name => OperationPolicy {
+                    name: $name,
+                    effect: Effect::$effect,
+                    scope: ScopedAccess::$scope,
+                    precheck: $precheck,
+                    audit_action: $audit,
+                },)+
+                _ => return None,
+            })
+        }
+    };
+}
+
+// D-103: authorization metadata for every OpenAPI operation id and MCP tool name.
+// Columns: effect, tag scope support, validator precheck, audit action.
+operation_policies! {
+    "add_bank_background"               => Write,  Unrestricted, None, None;
+    "append_session"                    => Write,  Unrestricted, None, None;
+    "audit_log_stats"                   => Read,   Unrestricted, None, None;
+    "cancel_knowledge_bank_operation"   => Write,  Unrestricted, None, None;
+    "cancel_operation"                  => Write,  Unrestricted, None, Some("cancel_operation");
+    "clear_bank_memories"               => Write,  Unrestricted, None, Some("clear_memories");
+    "clear_memories"                    => Write,  Unrestricted, None, None;
+    "clear_memory_observations"         => Write,  Write,        None, Some("clear_memory_observations");
+    "clear_mental_model"                => Write,  Write,        None, Some("clear_mental_model");
+    "clear_observations"                => Write,  Unrestricted, None, Some("clear_observations");
+    "clone_bank"                        => Read,   Unrestricted, None, Some("clone_bank");
+    "create_bank"                       => Create, Unrestricted, None, None;
+    "create_bank_alias"                 => Write,  Unrestricted, None, Some("create_bank_alias");
+    "create_directive"                  => Create, Write,        None, Some("create_directive");
+    "create_knowledge_bank"             => Write,  Unrestricted, None, None;
+    "create_knowledge_folder"           => Create, Write,        None, Some("create_page_folder");
+    "create_knowledge_page"             => Create, Write,        None, Some("create_page");
+    "create_mental_model"               => Create, Write,        Some("mental_model_create"), Some("create_mental_model");
+    "create_or_update_bank"             => Create, Unrestricted, None, Some("create_bank");
+    "create_page"                       => Create, Write,        None, Some("create_page");
+    "create_page_folder"                => Create, Write,        None, Some("create_page_folder");
+    "create_webhook"                    => Write,  Unrestricted, None, Some("create_webhook");
+    "delete_bank"                       => Write,  Unrestricted, None, Some("delete_bank");
+    "delete_bank_alias"                 => Write,  Unrestricted, None, Some("delete_bank_alias");
+    "delete_directive"                  => Write,  Write,        None, Some("delete_directive");
+    "delete_document"                   => Write,  Write,        None, Some("delete_document");
+    "delete_documents"                  => Write,  Unrestricted, None, Some("delete_documents");
+    "delete_knowledge_bank"             => Write,  Unrestricted, None, None;
+    "delete_knowledge_bank_operation"   => Write,  Unrestricted, None, None;
+    "delete_knowledge_document"         => Write,  Unrestricted, None, None;
+    "delete_knowledge_node"             => Write,  Write,        None, Some("delete_page_node");
+    "delete_mental_model"               => Write,  Write,        None, Some("delete_mental_model");
+    "delete_operation"                  => Write,  Unrestricted, None, Some("delete_operation");
+    "delete_page_node"                  => Write,  Write,        None, Some("delete_page_node");
+    "delete_session"                    => Write,  Unrestricted, None, None;
+    "delete_webhook"                    => Write,  Unrestricted, None, Some("delete_webhook");
+    "download_file"                     => Read,   Unrestricted, None, None;
+    "dry_run_extract_memories"          => Read,   Unrestricted, Some("dry_run_extract"), None;
+    "dry_run_refresh_mental_model"      => Read,   Read,         None, Some("dry_run_refresh_mental_model");
+    "export_bank_template"              => Read,   Unrestricted, None, None;
+    "export_bank_transfer"              => Read,   Unrestricted, None, None;
+    "export_documents"                  => Read,   Unrestricted, None, None;
+    "export_documents_sync_removed"     => Read,   Unrestricted, None, None;
+    "export_knowledge_base"             => Read,   Read,         None, None;
+    "export_pages"                      => Read,   Read,         None, None;
+    "file_retain"                       => Create, Write,        Some("files_retain"), Some("file_retain");
+    "get_agent_stats"                   => Read,   Unrestricted, None, None;
+    "get_audit_log"                     => Read,   Unrestricted, None, None;
+    "get_bank"                          => Read,   Unrestricted, None, None;
+    "get_bank_attachment"               => Read,   Read,         None, None;
+    "get_bank_config"                   => Read,   Unrestricted, None, None;
+    "get_bank_profile"                  => Read,   Unrestricted, None, None;
+    "get_bank_stats"                    => Read,   Unrestricted, None, None;
+    "get_bank_template_schema"          => Read,   Unrestricted, None, None;
+    "get_chunk"                         => Read,   Read,         None, None;
+    "get_directive"                     => Read,   Read,         None, None;
+    "get_document"                      => Read,   Read,         None, None;
+    "get_document_history"              => Read,   Read,         None, None;
+    "get_entity"                        => Read,   Read,         None, None;
+    "get_entity_graph"                  => Read,   Read,         None, None;
+    "get_graph"                         => Read,   Read,         None, None;
+    "get_knowledge_bank"                => Read,   Unrestricted, None, None;
+    "get_knowledge_bank_config"         => Read,   Unrestricted, None, None;
+    "get_knowledge_bank_operation"      => Read,   Unrestricted, None, None;
+    "get_knowledge_bank_timeseries"     => Read,   Unrestricted, None, None;
+    "get_knowledge_base_tree"           => Read,   Read,         None, None;
+    "get_knowledge_document"            => Read,   Unrestricted, None, None;
+    "get_knowledge_document_file"       => Read,   Unrestricted, None, None;
+    "get_knowledge_page"                => Read,   Read,         None, None;
+    "get_knowledge_passage_media"       => Read,   Unrestricted, None, None;
+    "get_liveness"                      => Read,   Unrestricted, None, None;
+    "get_llm_request"                   => Read,   Unrestricted, None, None;
+    "get_memories"                      => Read,   Read,         None, None;
+    "get_memories_timeseries"           => Read,   Read,         None, None;
+    "get_memory"                        => Read,   Read,         None, None;
+    "get_mental_model"                  => Read,   Read,         None, None;
+    "get_mental_model_history"          => Read,   Read,         None, None;
+    "get_observation_history"           => Read,   Read,         None, None;
+    "get_observation_tree"              => Read,   Read,         None, None;
+    "get_operation"                     => Read,   Unrestricted, None, None;
+    "get_operation_status"              => Read,   Unrestricted, None, None;
+    "get_page"                          => Read,   Read,         None, None;
+    "get_page_tree"                     => Read,   Read,         None, None;
+    "get_readiness"                     => Read,   Unrestricted, None, None;
+    "get_session"                       => Read,   Unrestricted, None, None;
+    "get_stats_summary"                 => Read,   Unrestricted, None, None;
+    "get_version"                       => Read,   Unrestricted, None, None;
+    "health_endpoint_health_get"        => Read,   Unrestricted, None, None;
+    "import_bank_template"              => Create, Unrestricted, None, Some("import_bank_template");
+    "import_bank_transfer"              => Write,  Unrestricted, None, Some("import_bank_transfer");
+    "import_documents"                  => Create, Unrestricted, None, Some("import_documents");
+    "ingest_knowledge_files"            => Write,  Unrestricted, None, None;
+    "ingest_knowledge_texts"            => Write,  Unrestricted, None, None;
+    "invalidate_memory"                 => Write,  Write,        None, None;
+    "list_audit_logs"                   => Read,   Unrestricted, None, None;
+    "list_bank_aliases"                 => Read,   Unrestricted, None, None;
+    "list_banks"                        => Read,   Unrestricted, None, None;
+    "list_directives"                   => Read,   Read,         None, None;
+    "list_document_chunks"              => Read,   Read,         None, None;
+    "list_documents"                    => Read,   Read,         None, None;
+    "list_entities"                     => Read,   Read,         None, None;
+    "list_knowledge_bank_operations"    => Read,   Unrestricted, None, None;
+    "list_knowledge_bank_tags"          => Read,   Unrestricted, None, None;
+    "list_knowledge_banks"              => Read,   Unrestricted, None, None;
+    "list_knowledge_documents"          => Read,   Unrestricted, None, None;
+    "list_llm_requests"                 => Read,   Unrestricted, None, None;
+    "list_memories"                     => Read,   Read,         None, None;
+    "list_mental_models"                => Read,   Read,         None, None;
+    "list_observation_scopes"           => Read,   Read,         None, None;
+    "list_operations"                   => Read,   Unrestricted, None, None;
+    "list_session_turns"                => Read,   Unrestricted, None, None;
+    "list_sessions"                     => Read,   Unrestricted, None, None;
+    "list_tags"                         => Read,   Read,         None, None;
+    "list_webhook_deliveries"           => Read,   Unrestricted, None, None;
+    "list_webhooks"                     => Read,   Unrestricted, None, None;
+    "llm_request_stats"                 => Read,   Unrestricted, None, None;
+    "metrics_endpoint_metrics_get"      => Read,   Unrestricted, None, None;
+    "preview_consolidation_strategies"  => Write,  Unrestricted, None, None;
+    "preview_prompt"                    => Read,   Unrestricted, None, None;
+    "recall"                            => Read,   Read,         Some("recall"), None;
+    "recall_memories"                   => Read,   Read,         Some("recall"), Some("recall");
+    "recover_consolidation"             => Write,  Unrestricted, None, Some("recover_consolidation");
+    "reflect"                           => Read,   Read,         Some("reflect"), Some("reflect");
+    "refresh_mental_model"              => Write,  Write,        Some("mental_model_refresh"), Some("refresh_mental_model");
+    "regenerate_entity_observations"    => Write,  Unrestricted, None, None;
+    "reprocess_document"                => Write,  Write,        None, Some("reprocess_document");
+    "reset_bank_config"                 => Write,  Unrestricted, None, Some("reset_bank_config");
+    "reset_knowledge_bank_config"       => Write,  Unrestricted, None, None;
+    "retain"                            => Create, Write,        Some("retain"), None;
+    "retain_memories"                   => Create, Write,        Some("retain"), Some("retain");
+    "retry_knowledge_bank_operation"    => Write,  Unrestricted, None, None;
+    "retry_operation"                   => Write,  Unrestricted, None, Some("retry_operation");
+    "search_knowledge_bank"             => Write,  Unrestricted, None, None;
+    "search_knowledge_base"             => Read,   Read,         None, None;
+    "search_mental_models"              => Read,   Read,         None, None;
+    "search_pages"                      => Read,   Read,         None, None;
+    "search_sessions"                   => Read,   Unrestricted, None, None;
+    "set_bank_alias_primary"            => Write,  Unrestricted, None, Some("set_bank_alias_primary");
+    "sync_retain"                       => Create, Write,        Some("retain"), None;
+    "test_bank_llm"                     => Write,  Unrestricted, None, None;
+    "trigger_consolidation"             => Write,  Unrestricted, None, Some("consolidation");
+    "update_bank"                       => Write,  Unrestricted, None, Some("update_bank");
+    "update_bank_config"                => Write,  Unrestricted, None, Some("update_bank_config");
+    "update_bank_disposition"           => Write,  Unrestricted, None, None;
+    "update_directive"                  => Write,  Write,        None, Some("update_directive");
+    "update_document"                   => Write,  Write,        None, Some("update_document");
+    "update_knowledge_bank_config"      => Write,  Unrestricted, None, None;
+    "update_knowledge_node"             => Write,  Write,        None, Some("update_page_node");
+    "update_memory"                     => Write,  Write,        None, Some("update_memory");
+    "update_mental_model"               => Write,  Write,        None, Some("update_mental_model");
+    "update_page_node"                  => Write,  Write,        None, Some("update_page_node");
+    "update_session"                    => Write,  Unrestricted, None, None;
+    "update_webhook"                    => Write,  Unrestricted, None, Some("update_webhook");
 }
 
 impl OperationPolicy {
-    #[allow(clippy::too_many_lines)] // Keep the endpoint policy table together.
-    pub fn new(name: &'static str, write_default: bool) -> Self {
-        let precheck = match hs_core::scopes::canonical_operation(name) {
-            "create_mental_model" => Some("mental_model_create"),
-            "dry_run_extract_memories" => Some("dry_run_extract"),
-            "file_retain" => Some("files_retain"),
-            "recall" => Some("recall"),
-            "reflect" => Some("reflect"),
-            "refresh_mental_model" => Some("mental_model_refresh"),
-            "retain" => Some("retain"),
-            _ => None,
-        };
-        let (write, creates, scope) = match name {
-            "clear_memory_observations"
-            | "clear_mental_model"
-            | "delete_directive"
-            | "delete_document"
-            | "delete_knowledge_node"
-            | "delete_mental_model"
-            | "delete_page_node"
-            | "reprocess_document"
-            | "update_document"
-            | "update_memory"
-            | "invalidate_memory"
-            | "update_directive"
-            | "update_knowledge_node"
-            | "update_mental_model"
-            | "update_page_node"
-            | "refresh_mental_model" => (write_default, false, ScopedAccess::Write),
-            "create_bank" | "create_or_update_bank" => {
-                (write_default, true, ScopedAccess::Unrestricted)
-            }
-            "create_directive"
-            | "create_knowledge_folder"
-            | "create_knowledge_page"
-            | "create_page"
-            | "create_page_folder"
-            | "create_mental_model"
-            | "file_retain"
-            | "retain"
-            | "retain_memories"
-            | "sync_retain" => (write_default, true, ScopedAccess::Write),
-            "dry_run_refresh_mental_model"
-            | "export_knowledge_base"
-            | "export_pages"
-            | "get_chunk"
-            | "get_directive"
-            | "get_document"
-            | "get_document_history"
-            | "get_bank_attachment"
-            | "get_entity"
-            | "get_entity_graph"
-            | "get_graph"
-            | "get_knowledge_base_tree"
-            | "get_knowledge_page"
-            | "get_memories"
-            | "get_memories_timeseries"
-            | "get_memory"
-            | "get_mental_model"
-            | "get_mental_model_history"
-            | "get_observation_history"
-            | "get_observation_tree"
-            | "get_page"
-            | "get_page_tree"
-            | "list_directives"
-            | "list_document_chunks"
-            | "list_documents"
-            | "list_entities"
-            | "list_memories"
-            | "list_mental_models"
-            | "list_observation_scopes"
-            | "list_tags"
-            | "search_knowledge_base"
-            | "search_mental_models"
-            | "search_pages"
-            | "recall"
-            | "recall_memories"
-            | "reflect" => (false, false, ScopedAccess::Read),
-            "export_documents"
-            | "export_bank_transfer"
-            | "export_bank_template"
-            | "export_documents_sync_removed"
-            | "clone_bank"
-            | "get_bank"
-            | "get_bank_stats"
-            | "get_session"
-            | "list_sessions"
-            | "search_sessions"
-            | "get_operation"
-            | "list_operations"
-            | "preview_prompt"
-            | "dry_run_extract_memories" => (false, false, ScopedAccess::Unrestricted),
-            "import_documents" | "import_bank_template" => (true, true, ScopedAccess::Unrestricted),
-            _ => (write_default, false, ScopedAccess::Unrestricted),
-        };
+    /// Look up a known operation.
+    ///
+    /// # Panics
+    /// Panics when the operation has no row in the table; a test covers every caller's names.
+    pub fn named(name: &str) -> Self {
+        operation_policy(name)
+            .unwrap_or_else(|| panic!("operation {name:?} has no authorization policy"))
+    }
+
+    /// Policy for a bank route outside the reference contract.
+    pub fn unlisted(write: bool) -> Self {
         Self {
-            name,
-            write,
-            creates,
-            precheck,
-            audit_action: http_audit_action(name),
-            scope,
+            name: "bank_operation",
+            effect: if write { Effect::Write } else { Effect::Read },
+            scope: ScopedAccess::Unrestricted,
+            precheck: None,
+            audit_action: None,
         }
+    }
+
+    pub fn writes(self) -> bool {
+        self.effect != Effect::Read
+    }
+
+    pub fn creates(self) -> bool {
+        self.effect == Effect::Create
     }
 
     pub fn permits_scope(self, ctx: &hs_core::RequestContext) -> bool {
         (!ctx.has_read_scope() || self.scope != ScopedAccess::Unrestricted)
-            && (!self.write || !ctx.has_write_scope() || self.scope == ScopedAccess::Write)
+            && (!self.writes() || !ctx.has_write_scope() || self.scope == ScopedAccess::Write)
     }
 }
 
@@ -713,9 +767,8 @@ pub(crate) fn operation(path: &str, method: &str) -> Option<&'static Operation> 
                             (
                                 method.as_str(),
                                 Operation {
-                                    policy: OperationPolicy::new(
+                                    policy: OperationPolicy::named(
                                         operation["operationId"].as_str().unwrap_or_default(),
-                                        !matches!(method.as_str(), "get" | "head"),
                                     ),
                                     has_query: operation["parameters"]
                                         .as_array()

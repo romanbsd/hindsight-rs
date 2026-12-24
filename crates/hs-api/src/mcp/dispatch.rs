@@ -263,7 +263,7 @@ impl Server {
             crate::extract::authorize_operation(
                 &self.state,
                 &scope.bank.bank,
-                contract::OperationPolicy::new(id.name(), !id.read_only()),
+                contract::OperationPolicy::named(id.name()),
                 scope.bank.identity.is_none(),
                 &mut scope.ctx,
                 None,

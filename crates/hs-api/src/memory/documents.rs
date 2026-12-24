@@ -395,7 +395,7 @@ async fn chunk(
         crate::extract::authorize_operation(
             &s,
             &row.bank_id,
-            crate::contract::OperationPolicy::new("get_chunk", false),
+            crate::contract::OperationPolicy::named("get_chunk"),
             false,
             &mut ctx,
             None,

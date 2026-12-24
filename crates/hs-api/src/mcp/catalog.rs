@@ -23,6 +23,8 @@ macro_rules! tool_ids {
         #[repr(u8)]
         pub(super) enum ToolId { $($variant),+ }
         impl ToolId {
+            #[cfg(test)]
+            pub(super) const ALL: &[Self] = &[$(Self::$variant),+];
             pub(super) const COUNT: usize = [$(Self::$variant),+].len();
             pub fn parse(name: &str) -> Option<Self> {
                 match name { $($name => Some(Self::$variant),)+ _ => None }
@@ -505,5 +507,42 @@ mod tests {
             }
         }
         assert_eq!(shared, reference().single.len());
+    }
+
+    #[test]
+    fn authorization_table_matches_the_http_and_mcp_operations() {
+        use crate::contract::{OperationPolicy, POLICY_NAMES};
+
+        let mut expected = std::collections::BTreeSet::new();
+        for methods in crate::contract::reference()["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
+            for (method, operation) in methods.as_object().unwrap() {
+                let name = operation["operationId"].as_str().unwrap();
+                assert!(expected.insert(name), "duplicate operation {name}");
+                assert!(
+                    method != "get" || !OperationPolicy::named(name).writes(),
+                    "{name}"
+                );
+            }
+        }
+        // Knowledge tools authorize through their own bank checks, not this table.
+        for id in ToolId::ALL.iter().filter(|id| !id.is_knowledge()) {
+            expected.insert(id.name());
+            assert_eq!(
+                OperationPolicy::named(id.name()).writes(),
+                !id.read_only(),
+                "{id:?}"
+            );
+        }
+        assert_eq!(
+            POLICY_NAMES
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
     }
 }

@@ -141,13 +141,10 @@ impl FromRequestParts<Arc<AppState>> for BankPath {
         if state.engine.validator().is_some() {
             let policy = operation(parts).map_or_else(
                 || {
-                    contract::OperationPolicy::new(
-                        "bank_operation",
-                        !matches!(
-                            parts.method,
-                            axum::http::Method::GET | axum::http::Method::HEAD
-                        ),
-                    )
+                    contract::OperationPolicy::unlisted(!matches!(
+                        parts.method,
+                        axum::http::Method::GET | axum::http::Method::HEAD
+                    ))
                 },
                 |operation| operation.policy,
             );
@@ -528,8 +525,8 @@ pub(crate) async fn authorize_operation(
         .authorize_bank(
             bank,
             policy.name,
-            policy.write,
-            missing_bank && policy.creates,
+            policy.writes(),
+            missing_bank && policy.creates(),
             ctx,
         )
         .await?;
