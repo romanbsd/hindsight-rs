@@ -18,9 +18,7 @@ pub struct MemoryEngine {
     pub(crate) store: Arc<PgStore>,
     pub(crate) file_storage: tokio::sync::OnceCell<Option<Arc<dyn object_store::ObjectStore>>>,
     pub(crate) file_parser_client: OnceCell<reqwest::Client>,
-    pub(crate) knowledge_embedding_client: OnceCell<hs_models::http::ModelHttp>,
-    pub(crate) knowledge_reranker_client: OnceCell<hs_models::http::ModelHttp>,
-    pub(crate) knowledge_slots: Semaphore,
+    pub(crate) knowledge_models: hs_models::knowledge::KnowledgeModels,
     pub(crate) tenants: crate::ext::TenantRuntime,
     pub(crate) defense: Arc<dyn crate::ext::MemoryDefense>,
     pub(crate) validator: Option<Arc<dyn crate::ext::OperationValidator>>,
@@ -137,9 +135,10 @@ impl MemoryEngine {
         Ok(Self {
             file_storage: tokio::sync::OnceCell::new(),
             file_parser_client: OnceCell::new(),
-            knowledge_embedding_client: OnceCell::new(),
-            knowledge_reranker_client: OnceCell::new(),
-            knowledge_slots,
+            knowledge_models: hs_models::knowledge::KnowledgeModels::new(
+                config.clone(),
+                knowledge_slots,
+            ),
             store,
             tenants,
             defense: extensions

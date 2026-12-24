@@ -1,51 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hs_core::{Error, RequestContext, Result};
-use hs_models::{
-    embed::{check_vectors, decode_indexed_vectors, normalize_vector},
-    http::ModelHttp,
-};
+use hs_models::knowledge::{KnowledgeInput, normalized, rerank_document, rerank_query, titled};
 use hs_store::knowledge::KnowledgeCandidate;
-use serde_json::{Value, json};
 
 use super::{KnowledgeSearch, MemoryEngine, passages::Draft};
 
-#[derive(Clone)]
-struct Input<'a> {
-    text: Option<&'a str>,
-    title: Option<&'a str>,
-    tags: &'a [String],
-    media: Vec<(&'a str, &'a [u8])>,
-}
-fn titled(text: &str, title: Option<&str>) -> String {
-    title.map_or_else(|| text.to_owned(), |title| format!("{title}\n\n{text}"))
-}
-fn template(text: &str, title: Option<&str>) -> String {
-    format!("title: {} | text: {text}", title.unwrap_or("none"))
-}
-fn caption(input: &Input<'_>) -> String {
-    let parts = input
-        .title
-        .into_iter()
-        .map(str::to_owned)
-        .chain((!input.tags.is_empty()).then(|| input.tags.join(", ")))
-        .collect::<Vec<_>>();
-    parts.join(" | ")
-}
-fn data_url(mime: &str, data: &[u8]) -> String {
-    format!("data:{mime};base64,{}", STANDARD.encode(data))
-}
-fn media_url(mime: &str) -> &'static str {
-    if mime.starts_with("audio/") {
-        "audio_url"
-    } else if mime.starts_with("video/") {
-        "video_url"
-    } else {
-        "image_url"
-    }
-}
-fn modality(mime: &str) -> &str {
-    mime.split('/').next().unwrap_or("image")
-}
 fn image_mime(data: &[u8]) -> &'static str {
     if data.starts_with(b"\x89PNG") {
         "image/png"
@@ -57,99 +16,7 @@ fn image_mime(data: &[u8]) -> &'static str {
         "image/jpeg"
     }
 }
-fn normalized(
-    mut vectors: Vec<Vec<f32>>,
-    expected: usize,
-    dimensions: Option<i64>,
-) -> Result<Vec<Vec<f32>>> {
-    let width = dimensions.map_or_else(
-        || vectors.first().map_or(0, Vec::len),
-        |d| usize::try_from(d).unwrap_or_default(),
-    );
-    if width == 0 {
-        return Err(Error::Upstream(
-            "Invalid knowledge embedding dimensions".into(),
-        ));
-    }
-    check_vectors(&vectors, expected, width)?;
-    for vector in &mut vectors {
-        normalize_vector(vector);
-    }
-    Ok(vectors)
-}
-
-#[derive(Clone, Copy)]
-enum KnowledgeEndpoint {
-    Embedding,
-    Rerank,
-}
-
 impl MemoryEngine {
-    // D-108: use the same bounded model transport as the memory providers.
-    async fn knowledge_post(
-        &self,
-        endpoint: KnowledgeEndpoint,
-        url: &str,
-        body: Value,
-        ctx: &RequestContext,
-    ) -> Result<Value> {
-        use std::time::Duration;
-        let config = &self.config;
-        let (cell, provider, key, retries, gemini) = match endpoint {
-            KnowledgeEndpoint::Embedding => (
-                &self.knowledge_embedding_client,
-                "knowledge embedding",
-                config.kb_embeddings_api_key.as_deref(),
-                config.embeddings_max_retries,
-                config.kb_embeddings_provider == "gemini",
-            ),
-            KnowledgeEndpoint::Rerank => (
-                &self.knowledge_reranker_client,
-                "knowledge reranker",
-                config.kb_reranker_api_key.as_deref(),
-                config.reranker_max_retries,
-                false,
-            ),
-        };
-        let client = cell
-            .get_or_try_init(|| async {
-                let client = ModelHttp::new(
-                    provider,
-                    url,
-                    120.0,
-                    config.kb_embeddings_max_in_flight,
-                    retries,
-                )?;
-                if gemini {
-                    client.with_key(
-                        reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                        "",
-                        key,
-                    )
-                } else {
-                    client.with_bearer(key)
-                }
-            })
-            .await?;
-        let _permit = tokio::select! {
-            () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-            permit = self.knowledge_slots.acquire() => permit.map_err(|_| Error::Cancelled)?,
-        };
-        let path = if url.ends_with('/') { "/" } else { "" };
-        let result = tokio::select! {
-            () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(120), client.post_json(path, &body)) => {
-                result.map_err(|_| Error::Upstream("Knowledge provider request timed out".into()))?
-            },
-        };
-        // Upstream credential or input rejection belongs to the configured service.
-        result.map_err(|error| match error {
-            Error::Rejected { status, .. } => {
-                Error::Upstream(format!("Knowledge provider returned HTTP {status}"))
-            }
-            error => error,
-        })
-    }
     pub(super) async fn embed_knowledge_passages(
         &self,
         drafts: &[Draft],
@@ -167,7 +34,7 @@ impl MemoryEngine {
         }
         let inputs = drafts
             .iter()
-            .map(|p| Input {
+            .map(|p| KnowledgeInput {
                 text: p.passage.text.as_deref(),
                 title,
                 tags,
@@ -177,7 +44,7 @@ impl MemoryEngine {
                     .map_or_default(|(mime, bytes)| vec![(mime.as_str(), bytes.as_slice())]),
             })
             .collect::<Vec<_>>();
-        self.embed_remote(&inputs, false, ctx).await
+        self.knowledge_models.embed(&inputs, false, ctx).await
     }
     pub(super) async fn embed_knowledge_query(
         &self,
@@ -213,8 +80,9 @@ impl MemoryEngine {
             medium.push(("video/mp4", video));
         }
         let mut vectors = self
-            .embed_remote(
-                &[Input {
+            .knowledge_models
+            .embed(
+                &[KnowledgeInput {
                     text: Some(text),
                     title: None,
                     tags: &[],
@@ -227,231 +95,6 @@ impl MemoryEngine {
         vectors
             .pop()
             .ok_or_else(|| Error::Upstream("Missing query embedding".into()))
-    }
-    #[allow(clippy::too_many_lines)] // Each provider wire contract has a distinct explicit payload and decoder.
-    async fn embed_remote(
-        &self,
-        inputs: &[Input<'_>],
-        query: bool,
-        ctx: &RequestContext,
-    ) -> Result<Vec<Vec<f32>>> {
-        let config = &self.config;
-        let provider = config.kb_embeddings_provider.as_str();
-        let dimensions = config.kb_embeddings_dimensions;
-        let default_model=match provider{
-            "gemini"=>"gemini-embedding-2","voyage"=>"voyage-multimodal-3.5","cohere"=>"embed-v4.0",
-            "openai"=>"","local"=>return Err(Error::BadRequest("The local multimodal knowledge model is unavailable; configure text, openai, gemini, voyage or cohere".into())),
-            _=>return Err(Error::BadRequest(format!("Unsupported knowledge embedding provider '{provider}'"))),
-        };
-        let model = config
-            .kb_embeddings_model
-            .as_deref()
-            .unwrap_or(default_model);
-        if model.is_empty() {
-            return Err(Error::BadRequest(
-                "KB_EMBEDDINGS_MODEL must be configured".into(),
-            ));
-        }
-        for input in inputs {
-            for (mime, _) in &input.media {
-                let kind = modality(mime);
-                let supported = match provider {
-                    "cohere" => kind == "image",
-                    "voyage" => matches!(kind, "image" | "video"),
-                    "gemini" => true,
-                    _ => config
-                        .kb_embeddings_modalities
-                        .as_ref()
-                        .is_some_and(|items| items.iter().any(|m| m == kind)),
-                };
-                if !supported {
-                    return Err(Error::BadRequest(format!("{model} does not embed {kind}")));
-                }
-            }
-        }
-        let mut trace = hs_core::telemetry::ModelCall::start(
-            if query {
-                "embedding_query"
-            } else {
-                "embedding_document"
-            },
-            provider,
-            model,
-            Some(inputs.len()),
-        );
-        trace.capture_input(|limit| {
-            let mut remaining = limit.saturating_add(1);
-            let texts = inputs
-                .iter()
-                .map(|input| {
-                    let text = input.text.unwrap_or_default();
-                    let end = text
-                        .char_indices()
-                        .nth(remaining)
-                        .map_or(text.len(), |(end, _)| end);
-                    remaining = remaining.saturating_sub(text[..end].chars().count());
-                    &text[..end]
-                })
-                .collect::<Vec<_>>();
-            json!({"texts":texts})
-        });
-        let mut usage = hs_core::telemetry::ModelUsage::default();
-        let result=async {
-        let vectors = match provider {
-            "gemini" => {
-                let url = format!(
-                    "{}/models/{model}:batchEmbedContents",
-                    config
-                        .kb_embeddings_base_url
-                        .as_deref()
-                        .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
-                        .trim_end_matches('/')
-                );
-                let requests:Vec<_>=inputs.iter().map(|input|{
-                    let mut parts=Vec::new();
-                    if let Some(text)=input.text.filter(|t|!t.is_empty()){
-                        parts.push(json!({"text":if query{format!("task: search result | query: {text}")}else{template(text,input.title)}}));
-                    }
-                    for(mime,data) in &input.media{parts.push(json!({"inlineData":{"mimeType":mime,"data":STANDARD.encode(data)}}));}
-                    let mut req=json!({"model":format!("models/{model}"),"content":{"parts":parts}});
-                    if let Some(d)=dimensions{req["outputDimensionality"]=json!(d);}
-                    req
-                }).collect();
-                let payload = self
-                    .knowledge_post(KnowledgeEndpoint::Embedding, &url, json!({"requests":requests}), ctx)
-                    .await?;
-                usage.merge(knowledge_usage(&payload));
-                let rows = payload["embeddings"]
-                    .as_array()
-                    .ok_or_else(|| Error::Upstream("Missing Gemini embeddings".into()))?;
-                rows.iter()
-                    .map(|row| {
-                        serde_json::from_value(row["values"].clone())
-                            .map_err(|_| Error::Upstream("Invalid Gemini vector".into()))
-                    })
-                    .collect::<Result<Vec<Vec<f32>>>>()?
-            }
-            "cohere" | "voyage" => {
-                let cohere = provider == "cohere";
-                let default = if cohere {
-                    "https://api.cohere.com/v2"
-                } else {
-                    "https://api.voyageai.com/v1"
-                };
-                let endpoint = if cohere {
-                    "embed"
-                } else {
-                    "multimodalembeddings"
-                };
-                let url = format!(
-                    "{}/{endpoint}",
-                    config
-                        .kb_embeddings_base_url
-                        .as_deref()
-                        .unwrap_or(default)
-                        .trim_end_matches('/')
-                );
-                let items:Vec<_>=inputs.iter().map(|input|{
-                    let mut content=Vec::new();
-                    let text=if query{input.text.unwrap_or_default().to_owned()}else if input.media.is_empty(){titled(input.text.unwrap_or_default(),input.title)}else{caption(input)}; if !text.is_empty(){content.push(json!({"type":"text","text":text}));}
-                    for(mime,data) in &input.media{
-                        if cohere{content.push(json!({"type":"image_url","image_url":{"url":data_url(mime,data)}}));}else{
-                            let kind=if mime.starts_with("video/"){"video_base64"}else{"image_base64"};
-                            content.push(json!({"type":kind,kind:data_url(mime,data)}));
-                        }
-                    }
-                    json!({"content":content})
-                }).collect();
-                let input_type = match (cohere, query) {
-                    (true, true) => "search_query",
-                    (true, false) => "search_document",
-                    (false, true) => "query",
-                    (false, false) => "document",
-                };
-                let mut body = json!({"model":model,"input_type":input_type,"inputs":items});
-                if cohere {
-                    body["embedding_types"] = json!(["float"]);
-                }
-                if let Some(d) = dimensions {
-                    body["output_dimension"] = json!(d);
-                }
-                let payload = self.knowledge_post(KnowledgeEndpoint::Embedding, &url, body, ctx).await?;
-                usage.merge(knowledge_usage(&payload));
-                if cohere {
-                    serde_json::from_value(payload["embeddings"]["float"].clone())
-                        .map_err(|_| Error::Upstream("Invalid Cohere vectors".into()))?
-                } else {
-                    decode_indexed_vectors(payload)?
-                }
-            }
-            _ => {
-                let base = config.kb_embeddings_base_url.as_deref().ok_or_else(|| {
-                    Error::BadRequest("KB_EMBEDDINGS_BASE_URL must be configured".into())
-                })?;
-                let url = format!("{}/embeddings", base.trim_end_matches('/'));
-                let mut vectors = Vec::new();
-                if inputs.iter().all(|input| input.media.is_empty()) {
-                    let texts: Vec<String> = inputs
-                        .iter()
-                        .map(|i| {
-                            if query {
-                                format!(
-                                    "task: search result | query: {}",
-                                    i.text.unwrap_or_default()
-                                )
-                            } else {
-                                template(i.text.unwrap_or_default(), i.title)
-                            }
-                        })
-                        .collect();
-                    let mut body = json!({"model":model,"input":texts});
-                    if let Some(d) = dimensions {
-                        body["dimensions"] = json!(d);
-                    }
-                    let payload=self.knowledge_post(KnowledgeEndpoint::Embedding,&url,body,ctx).await?;
-                    usage.merge(knowledge_usage(&payload));
-                    vectors=decode_indexed_vectors(payload)?;
-                } else {
-                    for input in inputs {
-                        let mut content = Vec::new();
-                        let text = if query {
-                            input.text.unwrap_or_default().to_owned()
-                        } else {
-                            caption(input)
-                        };
-                        if !text.is_empty() {
-                            content.push(json!({"type":"text","text":text}));
-                        }
-                        for (mime, data) in &input.media {
-                            let kind = media_url(mime);
-                            content.push(json!({"type":kind,kind:{"url":data_url(mime,data)}}));
-                        }
-                        let mut body = if input.media.is_empty() {
-                            json!({"model":model,"input":[input.text.unwrap_or_default()]})
-                        } else {
-                            json!({"model":model,"messages":[{"role":"user","content":content}]})
-                        };
-                        if let Some(d) = dimensions {
-                            body["dimensions"] = json!(d);
-                        }
-                        let payload=self.knowledge_post(KnowledgeEndpoint::Embedding,&url,body,ctx).await?;
-                        usage.merge(knowledge_usage(&payload));
-                        let result=decode_indexed_vectors(payload)?;
-                        if result.len() != 1 {
-                            return Err(Error::Upstream(
-                                "Invalid number of media embeddings".into(),
-                            ));
-                        }
-                        vectors.extend(result);
-                    }
-                }
-                vectors
-            }
-        };
-        normalized(vectors, inputs.len(), dimensions)
-        }.await;
-        trace.finish(result.is_ok(), usage, |_| json!({"count":inputs.len()}));
-        result
     }
     #[allow(clippy::too_many_lines)] // Request projection, provider scoring and stable rank application share one bounded candidate set.
     pub(super) async fn rerank_knowledge(
@@ -481,18 +124,10 @@ impl MemoryEngine {
             } else {
                 None
             };
-        let query = if let Some(image) = query_picture {
-            let mut value = json!({"type":"image","b64":STANDARD.encode(image)});
-            if !query.trim().is_empty() {
-                value["text"] = json!(query);
-            }
-            value
-        } else {
-            if query.trim().is_empty() {
-                return Ok(());
-            }
-            json!(query)
-        };
+        if query_picture.is_none() && query.trim().is_empty() {
+            return Ok(());
+        }
+        let query = rerank_query(query, query_picture.as_deref());
         let encoding = self.config.tokenizer_encoding;
         let mut tokens = 0usize;
         let mut docs = Vec::new();
@@ -509,72 +144,19 @@ impl MemoryEngine {
                 && let Some(bytes) = self.load_bank_file(bank, key, ctx).await?
                 && let Some(bytes) = super::media::rerank_picture(bytes, false).await?
             {
-                docs.push(json!({"type":"image","text":text,"b64":STANDARD.encode(bytes)}));
+                docs.push(rerank_document(text, Some(&bytes)));
             } else {
-                docs.push(json!(text));
+                docs.push(rerank_document(text, None));
             }
         }
         if docs.is_empty() {
             return Ok(());
         }
-        let count = docs.len();
-        let mut trace =
-            hs_core::telemetry::ModelCall::start("rerank", "knowledge", model, Some(count));
-        trace.capture_input(|limit| {
-            let mut remaining = limit.saturating_add(1);
-            let mut prefix = |value: &str| {
-                let end = value
-                    .char_indices()
-                    .nth(remaining)
-                    .map_or(value.len(), |(end, _)| end);
-                remaining = remaining.saturating_sub(value[..end].chars().count());
-                value[..end].to_owned()
-            };
-            let q = prefix(
-                query
-                    .as_str()
-                    .or_else(|| query["text"].as_str())
-                    .unwrap_or_default(),
-            );
-            let documents = docs
-                .iter()
-                .map(|doc| {
-                    prefix(
-                        doc.as_str()
-                            .or_else(|| doc["text"].as_str())
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            json!({"queries":[q],"documents":documents})
-        });
-        let response = self
-            .knowledge_post(
-                KnowledgeEndpoint::Rerank,
-                url,
-                json!({"model":model,"query":query,"documents":docs,"top_n":count}),
-                ctx,
-            )
+        let scores = self
+            .knowledge_models
+            .rerank(url, model, &query, &docs, ctx)
             .await?;
-        let results = response["results"]
-            .as_array()
-            .ok_or_else(|| Error::Upstream("Missing reranking scores".into()))?;
-        let mut scores = vec![f64::NEG_INFINITY; count];
-        for row in results {
-            if let Some(index) = row["index"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                && let Some(score) = row["relevance_score"].as_f64()
-                && let Some(target) = scores.get_mut(index)
-            {
-                *target = score;
-            }
-        }
-        trace.finish(
-            true,
-            knowledge_usage(&response),
-            |_| json!({"scores":scores}),
-        );
+        let count = scores.len();
         let mut positions: Vec<_> = (0..count).collect();
         positions.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
         let sorted: Vec<_> = positions
@@ -583,17 +165,6 @@ impl MemoryEngine {
             .collect();
         candidates[..count].clone_from_slice(&sorted);
         Ok(())
-    }
-}
-fn knowledge_usage(value: &Value) -> hs_core::telemetry::ModelUsage {
-    hs_core::telemetry::ModelUsage {
-        input: value
-            .pointer("/usage/prompt_tokens")
-            .or_else(|| value.pointer("/usage/total_tokens"))
-            .or_else(|| value.pointer("/meta/billed_units/input_tokens"))
-            .and_then(Value::as_u64),
-        total: value.pointer("/usage/total_tokens").and_then(Value::as_u64),
-        ..Default::default()
     }
 }
 fn decode(value: &str, name: &str) -> Result<Vec<u8>> {
