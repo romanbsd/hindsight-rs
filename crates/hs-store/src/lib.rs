@@ -89,6 +89,7 @@ pub use retain::{
     RetainProbe, RetainedChunkUnits, RetainedUnit,
 };
 pub use schema::{Schema, quote_ident};
+pub use sqlx::PgConnection;
 pub use text_search::TextSearchBackend;
 pub use types::{Page, Paged, PgFactType, from_pg_time, to_pg_time};
 pub use units::{

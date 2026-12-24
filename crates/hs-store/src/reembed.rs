@@ -2,7 +2,7 @@
 use crate::{PgStore, Schema, db, quote_ident, types::optional_moment, vectors};
 use hs_core::{Error, Result, types::FactType};
 use jiff::Timestamp;
-use sqlx::{Connection as _, PgConnection, Row};
+use sqlx::{Connection as _, PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 const NEXT: &str = "embedding_next";
@@ -422,11 +422,77 @@ pub async fn build_next_indexes(
     }
     Ok(())
 }
+/// Reserve one connection for a whole migration.
+/// # Errors
+/// Propagates connection errors.
+pub async fn connection(store: &PgStore) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+    store.pool.acquire().await.map_err(db)
+}
+
+/// Start the swap transaction, blocking other writers for at most the lock timeout.
+/// # Errors
+/// Propagates PostgreSQL errors; [`retryable_swap`] recognizes contention.
+pub async fn begin_swap<'c>(
+    conn: &'c mut PgConnection,
+    s: &Schema<'_>,
+) -> Result<Transaction<'c, Postgres>> {
+    let mut tx = conn.begin().await.map_err(db)?;
+    sqlx::query("SET LOCAL lock_timeout='5s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {},{} IN SHARE ROW EXCLUSIVE MODE",
+        s.qualify("memory_units"),
+        s.qualify("mental_models")
+    )))
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(tx)
+}
+
+/// Whether a swap failed on a lock timeout or deadlock and can be attempted again.
+#[must_use]
+pub fn retryable_swap(error: &Error) -> bool {
+    if let Error::Db(source) = error
+        && let Some(database) = source
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+    {
+        return matches!(database.code().as_deref(), Some("55P03" | "40P01"));
+    }
+    false
+}
+
+/// Refresh planner statistics for the swapped columns.
+/// # Errors
+/// Propagates PostgreSQL errors.
+pub async fn analyze(conn: &mut PgConnection, s: &Schema<'_>) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ANALYZE {},{}",
+        s.qualify("memory_units"),
+        s.qualify("mental_models")
+    )))
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
 
 /// Swap two fully filled side columns while the caller holds both write locks.
 /// # Errors
 /// Rejects an incomplete fill and propagates PostgreSQL errors.
-pub async fn swap_columns(conn: &mut PgConnection, s: &Schema<'_>, model: &str) -> Result<()> {
+pub async fn commit_swap(
+    mut tx: Transaction<'_, Postgres>,
+    s: &Schema<'_>,
+    model: &str,
+) -> Result<()> {
+    swap_columns(&mut tx, s, model).await?;
+    tx.commit().await.map_err(db)
+}
+
+async fn swap_columns(conn: &mut PgConnection, s: &Schema<'_>, model: &str) -> Result<()> {
     let literal = sql_literal(conn, model).await?;
     for table in TABLES {
         let relation = s.qualify(table.name());

@@ -3,11 +3,10 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use hs_core::{Error, Result, types::FactType};
 use hs_models::embed::{Embedder, check_vectors};
 use hs_store::{
-    PgStore, Schema,
+    PgConnection, PgStore, Schema,
     reembed::{self, Preparation, ReembedRow, ReembedTable},
 };
 use jiff::tz::TimeZone;
-use sqlx::{Connection as _, PgConnection};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,9 +19,6 @@ pub struct ReembedOptions {
 pub struct ReembedResult {
     pub status: &'static str,
     pub rows_embedded: u64,
-}
-fn db(error: sqlx::Error) -> Error {
-    Error::Db(Box::new(error))
 }
 
 async fn embed_rows(
@@ -137,19 +133,7 @@ async fn swap(
     options: ReembedOptions,
     model: &str,
 ) -> Result<u64> {
-    let mut tx = conn.begin().await.map_err(db)?;
-    sqlx::query("SET LOCAL lock_timeout='5s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "LOCK TABLE {},{} IN SHARE ROW EXCLUSIVE MODE",
-        schema.qualify("memory_units"),
-        schema.qualify("mental_models")
-    )))
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
+    let mut tx = reembed::begin_swap(conn, schema).await?;
     // Writers may have changed rows during the unlocked pass. Complete them
     // under the same write lock as the swap.
     let mut count = 0;
@@ -168,19 +152,8 @@ async fn swap(
         )
         .await?;
     }
-    reembed::swap_columns(&mut tx, schema, model).await?;
-    tx.commit().await.map_err(db)?;
+    reembed::commit_swap(tx, schema, model).await?;
     Ok(count)
-}
-fn retryable_swap(error: &Error) -> bool {
-    if let Error::Db(source) = error
-        && let Some(database) = source
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error)
-    {
-        return matches!(database.code().as_deref(), Some("55P03" | "40P01"));
-    }
-    false
 }
 
 /// Resume or start migration and atomically switch both vector columns.
@@ -205,7 +178,7 @@ pub async fn reembed_schema(
         .try_worker_lease(&format!("reembed:{}", schema.as_str()))
         .await?
         .ok_or_else(|| Error::Conflict("Re-embedding is already running for this schema".into()))?;
-    let mut conn = store.pool().acquire().await.map_err(db)?;
+    let mut conn = reembed::connection(store).await?;
     let Some(embedder) = embedder else {
         reembed::finish(&mut conn, schema).await?;
         return Ok(ReembedResult {
@@ -234,21 +207,14 @@ pub async fn reembed_schema(
                     rows_embedded += count;
                     break;
                 }
-                Err(error) if attempt < 20 && retryable_swap(&error) => {
+                Err(error) if attempt < 20 && reembed::retryable_swap(&error) => {
                     tracing::warn!(%error,attempt,schema=schema.as_str(),"Reembed swap lock unavailable; retrying");
                     tokio::time::sleep(Duration::from_secs(attempt.min(10))).await;
                 }
                 Err(error) => return Err(error),
             }
         }
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ANALYZE {},{}",
-            schema.qualify("memory_units"),
-            schema.qualify("mental_models")
-        )))
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
+        reembed::analyze(&mut conn, schema).await?;
     }
     drop(conn);
     for bank in store.admin_bank_ids(schema).await? {
