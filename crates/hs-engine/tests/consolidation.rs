@@ -1122,10 +1122,16 @@ async fn document_delete_removes_derived_observation_and_requeues_surviving_evid
     .unwrap();
     assert_eq!(
         store
-            .delete_document(&schema, "bank", facts[0].document_id.as_deref().unwrap())
+            .delete_document(
+                &schema,
+                "bank",
+                facts[0].document_id.as_deref().unwrap(),
+                &ctx,
+                true
+            )
             .await
             .unwrap(),
-        [ids[0]]
+        Some(vec![ids[0]])
     );
     assert_eq!(observations(&store, &ctx, &[]).await, []);
     let remaining = store.get_units(&schema, "bank", &ids).await.unwrap();

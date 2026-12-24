@@ -153,7 +153,7 @@ impl Search<'_> {
                 async move {
                     let mut graph = self
                         .store
-                        .link_expansion_with_timeout(
+                        .link_expansion(
                             self.schema,
                             self.bank,
                             &LinkExpansion {

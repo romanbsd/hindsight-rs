@@ -1547,7 +1547,7 @@ impl MemoryEngine {
         ctx.check_cancelled()?;
         validate_scope(scope)?;
         self.store
-            .list_directives_scoped(&self.schema(&ctx)?, bank, active_only, scope, page, true)
+            .list_directives(&self.schema(&ctx)?, bank, active_only, scope, page, true)
             .await
     }
 

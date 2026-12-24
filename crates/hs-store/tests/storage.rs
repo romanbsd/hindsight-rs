@@ -1109,9 +1109,10 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
     .unwrap();
     assert_eq!(
         store
-            .clear_bank_memories(&schema, bank_id, Some(FactType::World))
+            .clear_bank_memories(&schema, bank_id, Some(FactType::World), false)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         3
     );
     let jobs = store
@@ -1178,7 +1179,7 @@ async fn typed_clear_reconsolidates_surviving_sources() {
         .unwrap();
     assert_eq!(
         store
-            .clear_bank_memories_configured(&schema, "typed-clear", Some(FactType::World), true)
+            .clear_bank_memories(&schema, "typed-clear", Some(FactType::World), true)
             .await
             .unwrap()
             .0,
@@ -1342,10 +1343,16 @@ async fn documents_entities_memories_and_vector_threshold() {
     );
     assert_eq!(
         store
-            .delete_document(&schema, bank_id, "doc")
+            .delete_document(
+                &schema,
+                bank_id,
+                "doc",
+                &hs_core::RequestContext::default(),
+                true
+            )
             .await
             .unwrap(),
-        vec![first]
+        Some(vec![first])
     );
     store.delete_bank(&schema, bank_id).await.unwrap();
     assert!(!index_exists(&store, &index).await);
@@ -1665,6 +1672,7 @@ async fn exercise_recall(store: &PgStore, s: &Schema<'_>, bank: &str, first: Uui
                 per_entity_limit: 5,
                 filter: &filter,
             },
+            std::time::Duration::from_secs(10),
         )
         .await
         .unwrap();
@@ -2124,7 +2132,7 @@ async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enab
             .unwrap();
         }
         let queued = store
-            .queue_retracted_mental_models(&schema, bank_id)
+            .queue_retracted_mental_models(&schema, bank_id, None)
             .await
             .unwrap();
         assert_eq!(queued, usize::from(!(observations && pending)), "{bank_id}");
@@ -2156,7 +2164,7 @@ async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enab
         }
         assert_eq!(
             store
-                .queue_retracted_mental_models_configured(&schema, bank_id, Some(observations))
+                .queue_retracted_mental_models(&schema, bank_id, Some(observations))
                 .await
                 .unwrap(),
             0,
@@ -2487,7 +2495,8 @@ async fn exercise_directives(store: &PgStore, s: &Schema<'_>, bank: &str) {
                     mode: TagsMatch::Exact,
                     groups: Vec::new()
                 },
-                Page::default()
+                Page::default(),
+                false,
             )
             .await
             .unwrap()

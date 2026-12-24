@@ -644,7 +644,7 @@ async fn observation_scopes(
     let (limit, offset) = page(query.limit, query.offset, 0, 1000)?;
     let (total, scopes) = state
         .store
-        .observation_scope_counts_scoped(
+        .observation_scope_counts(
             &state.schema(&path.ctx)?,
             &path.bank,
             limit,
@@ -697,7 +697,7 @@ async fn clear_source_observations(State(state): State<Arc<AppState>>, path: Ban
         .map_err(|_| Error::BadRequest(format!("Invalid memory_id: '{id}' is not a valid UUID")))?;
     let count = state
         .store
-        .clear_source_observations_scoped(&state.schema(&path.ctx)?, &path.bank, id, &path.ctx)
+        .clear_source_observations(&state.schema(&path.ctx)?, &path.bank, id, &path.ctx)
         .await?;
     let config = state.resolver.resolve(&path.bank, &path.ctx).await?;
     if config.enable_auto_consolidation {

@@ -475,7 +475,7 @@ impl PgStore {
     ) -> Result<()> {
         let ids = [id.to_owned()];
         let victims = Self::affected_document_units_in(tx, s, bank, &ids).await?;
-        Self::delete_document_ids_in(tx, s, bank, &ids, &victims).await?;
+        Self::delete_document_ids_in(tx, s, bank, &ids, &victims, None).await?;
         Ok(())
     }
 

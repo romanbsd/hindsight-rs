@@ -226,7 +226,7 @@ impl MemoryEngine {
                     if retracts
                         && let Err(error) = self
                             .store
-                            .queue_retracted_mental_models_configured(
+                            .queue_retracted_mental_models(
                                 &schema,
                                 bank,
                                 Some(config.enable_observations),

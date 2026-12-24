@@ -171,7 +171,13 @@ impl MemoryEngine {
         ctx.check_cancelled()?;
         let (total, scopes) = self
             .store
-            .observation_scope_counts(&self.schema(ctx)?, bank, 10_000, 0)
+            .observation_scope_counts(
+                &self.schema(ctx)?,
+                bank,
+                10_000,
+                0,
+                &hs_store::tags::TagFilter::default(),
+            )
             .await?;
         let complete = usize::try_from(total).is_ok_and(|total| total <= scopes.len());
         let raw = raw.to_vec();

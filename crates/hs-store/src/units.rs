@@ -801,7 +801,7 @@ impl PgStore {
         })
         .await?;
         if !outcome.deleted.is_empty()
-            && let Err(error) = self.queue_retracted_mental_models(s, bank).await
+            && let Err(error) = self.queue_retracted_mental_models(s, bank, None).await
         {
             tracing::warn!(%error, "Could not queue mental models after memory deletion");
         }

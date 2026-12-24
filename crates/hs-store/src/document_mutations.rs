@@ -766,15 +766,8 @@ impl PgStore {
                 Self::document_file_keys_in(tx, s, bank, &ids).await?
             };
             batch.documents = usize::try_from(
-                Self::delete_document_ids_with_stale_in(
-                    tx,
-                    s,
-                    bank,
-                    &ids,
-                    &batch.affected_ids,
-                    Some(&stale),
-                )
-                .await?,
+                Self::delete_document_ids_in(tx, s, bank, &ids, &batch.affected_ids, Some(&stale))
+                    .await?,
             )
             .map_err(anyhow::Error::from)?;
             if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
@@ -912,7 +905,7 @@ impl PgStore {
         }).await?;
         if result == Some(true)
             && let Err(error) = self
-                .queue_retracted_mental_models_configured(s, bank, Some(config.enable_observations))
+                .queue_retracted_mental_models(s, bank, Some(config.enable_observations))
                 .await
         {
             tracing::warn!(%error,"Could not queue mental models after document update");

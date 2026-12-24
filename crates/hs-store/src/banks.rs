@@ -428,19 +428,10 @@ impl PgStore {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {} WHERE bank_id=$1 UNION SELECT file_storage_key FROM {} WHERE bank_id=$1 AND file_storage_key IS NOT NULL UNION SELECT result_metadata->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('export_documents','export_bank') AND result_metadata->>'storage_key' IS NOT NULL UNION SELECT task_payload->>'storage_key' FROM {} WHERE bank_id=$1 AND operation_type IN ('file_convert_retain','import_documents','import_bank') AND task_payload->>'storage_key' IS NOT NULL",s.qualify("attachments"),s.qualify("documents"),s.qualify("async_operations"),s.qualify("async_operations")))).bind(bank).fetch_all(conn).await.map_err(db)
     }
 
-    /// Delete a bank, non-cascading data, and its partial vector indexes atomically.
-    ///
-    /// # Errors
-    ///
-    /// Propagates database errors.
-    pub async fn delete_bank(&self, s: &Schema<'_>, bank: &str) -> Result<()> {
-        self.delete_bank_counted(s, bank).await.map(|_| ())
-    }
-
     /// Delete the bank and return the number of live memories, entities and documents removed.
     /// # Errors
     /// Propagates database errors.
-    pub async fn delete_bank_counted(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
+    pub async fn delete_bank(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
         crate::bank_commit!(self, s, bank, async |tx| {
             let banks = s.qualify("banks");
             let id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -506,40 +497,10 @@ impl PgStore {
         .await
     }
 
-    /// Delete all active memories or one fact type from a bank.
-    ///
-    /// # Errors
-    ///
-    /// Propagates database errors.
-    pub async fn clear_bank_memories(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        fact: Option<FactType>,
-    ) -> Result<u64> {
-        self.clear_bank_memories_with_files(s, bank, fact)
-            .await
-            .map(|(count, _)| count)
-    }
-
-    /// Delete the selected memories and, for an unfiltered clear, all document content.
-    /// The bank profile, operation archives and other bank-wide definitions remain.
-    /// # Errors
-    /// Propagates database errors.
-    pub async fn clear_bank_memories_with_files(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        fact: Option<FactType>,
-    ) -> Result<(u64, Vec<String>)> {
-        self.clear_bank_memories_configured(s, bank, fact, false)
-            .await
-    }
-
     /// Clear memory and atomically schedule reconsolidation when surviving sources are invalidated.
     /// # Errors
     /// Propagates database errors.
-    pub async fn clear_bank_memories_configured(
+    pub async fn clear_bank_memories(
         &self,
         s: &Schema<'_>,
         bank: &str,

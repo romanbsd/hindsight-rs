@@ -369,116 +369,51 @@ impl PgStore {
         Ok(page.finish(rows.iter().map(decode_document).collect::<Result<_>>()?))
     }
 
-    /// Delete one document and return the IDs of its affected units.
-    ///
+    /// Delete a visible document and return the IDs of its affected units, or `None` when
+    /// it does not exist or is outside the caller's scope. Retired cloud objects are queued
+    /// for cleanup in the same transaction.
     /// # Errors
-    ///
-    /// Propagates PostgreSQL errors.
+    /// Returns scope or storage errors.
     pub async fn delete_document(
         &self,
         s: &Schema<'_>,
         bank: &str,
         id: &str,
-    ) -> Result<Vec<MemoryId>> {
-        self.delete_documents(s, bank, &[id.to_owned()]).await
-    }
-
-    /// Delete documents together, returning the affected unit IDs.
-    ///
-    /// # Errors
-    ///
-    /// Propagates PostgreSQL errors.
-    pub async fn delete_documents(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[String],
-    ) -> Result<Vec<MemoryId>> {
-        Ok(self.delete_documents_counted(s, bank, ids).await?.1)
-    }
-
-    async fn delete_documents_counted(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[String],
-    ) -> Result<(u64, Vec<MemoryId>)> {
-        self.delete_documents_scoped(s, bank, ids, None, false, None)
-            .await
-            .map(|(deleted, affected, _)| (deleted, affected))
-    }
-
-    /// Delete a visible document with the caller's resolved observations setting.
-    /// # Errors
-    /// Returns scope or storage errors.
-    pub async fn delete_document_counted_with_files_configured(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
         ctx: &hs_core::RequestContext,
-        enable_observations: Option<bool>,
-    ) -> Result<(Option<Vec<MemoryId>>, Vec<String>)> {
-        let (deleted, affected, keys) = self
-            .delete_documents_scoped(
-                s,
-                bank,
-                &[id.to_owned()],
-                Some(ctx),
-                true,
-                enable_observations,
-            )
-            .await?;
-        Ok(((deleted > 0).then_some(affected), keys))
-    }
-
-    async fn delete_documents_scoped(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[String],
-        ctx: Option<&hs_core::RequestContext>,
-        collect_cloud_files: bool,
-        enable_observations: Option<bool>,
-    ) -> Result<(u64, Vec<MemoryId>, Vec<String>)> {
-        if ids.is_empty() {
-            return Ok((0, Vec::new(), Vec::new()));
-        }
-        if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument {
+        enable_observations: bool,
+    ) -> Result<Option<Vec<MemoryId>>> {
+        let with_traces =
+            self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument;
+        if with_traces {
             self.flush_observability().await?;
         }
-        let (deleted, affected, keys) = crate::bank_commit!(self, s, bank, async |tx| {
-            if let Some(ctx) = ctx {
-                for id in ids {
-                    if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
-                        return Ok((0, Vec::new(), Vec::new()));
-                    }
-                }
+        let ids = [id.to_owned()];
+        let affected = crate::bank_commit!(self, s, bank, async |tx| {
+            if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
+                return Ok(None);
             }
-            let affected = Self::affected_document_units_in(tx, s, bank, ids).await?;
-            let keys = if collect_cloud_files && !self.native_file_storage {
-                Self::document_file_keys_in(tx, s, bank, ids).await?
-            } else {
+            let affected = Self::affected_document_units_in(tx, s, bank, &ids).await?;
+            let keys = if self.native_file_storage {
                 Vec::new()
+            } else {
+                Self::document_file_keys_in(tx, s, bank, &ids).await?
             };
-            let deleted = Self::delete_document_ids_in(tx, s, bank, ids, &affected).await?;
-            if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
-                && deleted > 0
-            {
-                Self::delete_document_traces_in(tx, s, bank, ids, &affected).await?;
+            let deleted = Self::delete_document_ids_in(tx, s, bank, &ids, &affected, None).await?;
+            if with_traces && deleted > 0 {
+                Self::delete_document_traces_in(tx, s, bank, &ids, &affected).await?;
             }
             Self::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
-            Ok((deleted, affected, keys))
+            Ok((deleted > 0).then_some(affected))
         })
         .await?;
-        if !affected.is_empty()
+        if affected.as_ref().is_some_and(|ids| !ids.is_empty())
             && let Err(error) = self
-                .queue_retracted_mental_models_configured(s, bank, enable_observations)
+                .queue_retracted_mental_models(s, bank, Some(enable_observations))
                 .await
         {
             tracing::warn!(%error, "Could not queue mental models after document deletion");
         }
-        Ok((deleted, affected, keys))
+        Ok(affected)
     }
 
     pub(crate) async fn affected_document_units_in(
@@ -501,17 +436,9 @@ impl PgStore {
         .map_err(db)
     }
 
+    /// Delete documents and their derived rows. `stale` skips rediscovering observations
+    /// that the caller already selected.
     pub(crate) async fn delete_document_ids_in(
-        tx: &mut PgTx,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[String],
-        affected: &[MemoryId],
-    ) -> Result<u64> {
-        Self::delete_document_ids_with_stale_in(tx, s, bank, ids, affected, None).await
-    }
-
-    pub(crate) async fn delete_document_ids_with_stale_in(
         tx: &mut PgTx,
         s: &Schema<'_>,
         bank: &str,

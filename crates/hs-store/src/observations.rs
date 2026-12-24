@@ -770,31 +770,10 @@ impl PgStore {
         Ok(output)
     }
 
-    /// Count and page normalized observation tag scopes in descending population order.
-    ///
-    /// # Errors
-    /// Propagates database and row decoding errors.
-    pub async fn observation_scope_counts(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(i64, Vec<(Vec<String>, i64)>)> {
-        self.observation_scope_counts_scoped(
-            s,
-            bank,
-            limit,
-            offset,
-            &crate::tags::TagFilter::default(),
-        )
-        .await
-    }
-
     /// Count visibility-scoped observation tag groups before pagination.
     /// # Errors
     /// Propagates storage and invalid filter errors.
-    pub async fn observation_scope_counts_scoped(
+    pub async fn observation_scope_counts(
         &self,
         s: &Schema<'_>,
         bank: &str,
@@ -857,24 +836,10 @@ impl PgStore {
         }).await
     }
 
-    /// Clear observations derived from one memory and reset its consolidation bookkeeping.
-    ///
-    /// # Errors
-    /// Propagates database errors.
-    pub async fn clear_source_observations(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: MemoryId,
-    ) -> Result<u64> {
-        self.clear_source_observations_scoped(s, bank, id, &hs_core::RequestContext::default())
-            .await
-    }
-
     /// Authorize the source memory and clear its derived observations atomically.
     /// # Errors
     /// Rejects an invisible or unwritable source, and propagates storage errors.
-    pub async fn clear_source_observations_scoped(
+    pub async fn clear_source_observations(
         &self,
         s: &Schema<'_>,
         bank: &str,

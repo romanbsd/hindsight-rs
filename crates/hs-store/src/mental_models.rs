@@ -367,19 +367,11 @@ impl PgStore {
             .collect())
     }
 
-    /// After an explicit curation deletion, queue affected automatic models.
-    /// Called after the curation commit so scheduling failures cannot roll it back.
-    /// # Errors
-    /// Propagates storage failures; callers may log and retry reconciliation.
-    pub async fn queue_retracted_mental_models(&self, s: &Schema<'_>, bank: &str) -> Result<usize> {
-        self.queue_retracted_mental_models_configured(s, bank, None)
-            .await
-    }
-
-    /// Schedule retractions using the caller's resolved observations setting, if available.
+    /// After a committed curation deletion, queue affected automatic models. `None` reads the
+    /// observations setting from the bank's own configuration.
     /// # Errors
     /// Propagates storage failures; the caller may retry after its committed curation.
-    pub async fn queue_retracted_mental_models_configured(
+    pub async fn queue_retracted_mental_models(
         &self,
         s: &Schema<'_>,
         bank: &str,

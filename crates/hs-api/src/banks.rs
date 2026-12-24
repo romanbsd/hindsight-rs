@@ -346,7 +346,7 @@ pub(crate) async fn delete_bank(
     path: BankPath,
 ) -> ApiResult<Json<Value>> {
     let schema = state.schema(&path.ctx)?;
-    let count = state.store.delete_bank_counted(&schema, &path.bank).await?;
+    let count = state.store.delete_bank(&schema, &path.bank).await?;
     Ok(Json(
         json!({"success":true,"message":format!("Bank '{}' and all associated data deleted successfully",path.bank),"deleted_count":count}),
     ))
@@ -623,7 +623,7 @@ async fn timeseries(
     let end = now.div_euclid(step) * step;
     let mut rows = state
         .store
-        .bank_memory_timeseries_scoped(
+        .bank_memory_timeseries(
             &state.schema(&path.ctx)?,
             &path.bank,
             field,
@@ -668,7 +668,15 @@ async fn summary(
     let s = state.schema(&path.ctx)?;
     let hours: Vec<Value> = state
         .store
-        .bank_memory_timeseries(&s, &path.bank, "mentioned_at", "hour", start, Some(end))
+        .bank_memory_timeseries(
+            &s,
+            &path.bank,
+            "mentioned_at",
+            "hour",
+            start,
+            Some(end),
+            &hs_store::tags::TagFilter::default(),
+        )
         .await?
         .into_iter()
         .map(|(time, bucket)| bucket_json(time, &bucket))

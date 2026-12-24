@@ -207,8 +207,8 @@ trait BankRepo {
   async fn ensure_bank(&self, s, bank, defaults:&BankDefaults) -> Result<(Bank, bool /*created*/)>; // creates vector indexes when threshold is zero
   async fn list_banks(&self, s, page:Page, filter:BankListFilter) -> Result<Paged<BankSummary>>;
   async fn update_bank(&self, s, bank, patch:BankPatch) -> Result<Bank>;
-  async fn delete_bank(&self, s, bank) -> Result<()>;                   // cascade + drop per-bank indexes
-  async fn clear_bank_memories(&self, s, bank, fact_type:Option<FactType>) -> Result<u64>;
+  async fn delete_bank(&self, s, bank) -> Result<u64>;                  // rows removed; cascade + drop per-bank indexes
+  async fn clear_bank_memories(&self, s, bank, fact_type:Option<FactType>, auto_consolidation:bool) -> Result<(u64, Vec<String>)>; // count, retired file keys
   async fn get_config_overrides(&self, s, bank) -> Result<Map<String,Value>>;
   async fn set_config_overrides(&self, s, bank, m:&Map<String,Value>) -> Result<()>;
   async fn resolve_alias(&self, s, id:&str) -> Result<Option<String>>;
@@ -216,7 +216,7 @@ trait BankRepo {
 }
 ```
 Group A2 — documents & chunks: `upsert_document`, `get_document`, `list_documents(filters,
-page)`, `delete_document(s)` (returns affected unit ids for invalidation), `get_chunks_for_document`,
+page)`, `delete_document` (returns affected unit ids for invalidation), `get_chunks_for_document`,
 `get_chunk`, `replace_chunks`, `document_chunk_hashes`.
 
 Group A3 — memory units (retain write path)

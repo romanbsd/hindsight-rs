@@ -17,35 +17,11 @@ pub struct MemoryBucket {
 }
 
 impl PgStore {
-    /// Count facts in UTC minute, hour, or day buckets.
-    /// # Errors
-    /// Rejects unsupported timestamp fields and returns query failures.
-    pub async fn bank_memory_timeseries(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        time_field: &str,
-        trunc: &str,
-        start: Timestamp,
-        end: Option<Timestamp>,
-    ) -> Result<BTreeMap<Timestamp, MemoryBucket>> {
-        self.bank_memory_timeseries_scoped(
-            s,
-            bank,
-            time_field,
-            trunc,
-            start,
-            end,
-            &crate::tags::TagFilter::default(),
-        )
-        .await
-    }
-
     /// Count facts in UTC time buckets inside a tag scope.
     /// # Errors
     /// Rejects unsupported timestamps and invalid filters or database failures.
     #[allow(clippy::too_many_arguments)] // Existing time-series request plus the trusted scope.
-    pub async fn bank_memory_timeseries_scoped(
+    pub async fn bank_memory_timeseries(
         &self,
         s: &Schema<'_>,
         bank: &str,

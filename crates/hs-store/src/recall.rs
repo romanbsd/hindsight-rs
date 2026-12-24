@@ -434,23 +434,10 @@ impl PgStore {
             .collect()
     }
 
-    /// Expand entities, bidirectional semantic edges, and forward causal links.
-    /// # Errors
-    /// Rejects invalid limits and propagates database errors.
-    pub async fn link_expansion(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        query: &LinkExpansion<'_>,
-    ) -> Result<Vec<RecallCandidate>> {
-        self.link_expansion_with_timeout(s, bank, query, Duration::from_secs(10))
-            .await
-    }
-
     /// D-079: Run independent graph signals concurrently. A timed-out entity signal is dropped.
     /// # Errors
     /// Propagates invalid limits and non-timeout database errors.
-    pub async fn link_expansion_with_timeout(
+    pub async fn link_expansion(
         &self,
         s: &Schema<'_>,
         bank: &str,

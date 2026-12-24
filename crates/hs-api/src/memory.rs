@@ -184,7 +184,7 @@ pub(crate) async fn clear(
     let config = s.resolver.resolve(&path.bank, &path.ctx).await?;
     let (deleted, _) = s
         .store
-        .clear_bank_memories_configured(
+        .clear_bank_memories(
             &s.schema(&path.ctx)?,
             &path.bank,
             fact,

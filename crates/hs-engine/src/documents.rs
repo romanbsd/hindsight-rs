@@ -70,15 +70,9 @@ impl MemoryEngine {
             .await?;
         let schema = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let (deleted, _) = self
+        let deleted = self
             .store
-            .delete_document_counted_with_files_configured(
-                &schema,
-                bank,
-                id,
-                &ctx,
-                Some(config.enable_observations),
-            )
+            .delete_document(&schema, bank, id, &ctx, config.enable_observations)
             .await?;
         if deleted.as_ref().is_some_and(|ids| !ids.is_empty())
             && config.enable_auto_consolidation
@@ -218,7 +212,7 @@ impl MemoryEngine {
         if progress.counts.memory_units > 0
             && let Err(error) = self
                 .store
-                .queue_retracted_mental_models_configured(
+                .queue_retracted_mental_models(
                     &schema,
                     bank,
                     config.as_ref().map(|config| config.enable_observations),

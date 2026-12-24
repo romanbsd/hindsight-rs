@@ -2200,28 +2200,11 @@ impl PgStore {
         .transpose()
     }
 
-    /// List directives in priority order and apply shared tag visibility.
-    ///
-    /// # Errors
-    ///
-    /// Propagates invalid filters and PostgreSQL errors.
-    pub async fn list_directives(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        active_only: bool,
-        tags: &TagFilter,
-        page: Page,
-    ) -> Result<Paged<Directive>> {
-        self.list_directives_scoped(s, bank, active_only, tags, page, false)
-            .await
-    }
-
     /// List scoped directives, allowing bank-wide untagged directives to remain visible.
     ///
     /// # Errors
     /// Propagates invalid tags and database errors.
-    pub async fn list_directives_scoped(
+    pub async fn list_directives(
         &self,
         s: &Schema<'_>,
         bank: &str,

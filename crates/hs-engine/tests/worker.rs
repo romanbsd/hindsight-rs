@@ -599,8 +599,9 @@ async fn document_deletion_enqueues_and_drains_graph_maintenance() {
     });
     run.unwrap();
     let removed = store
-        .delete_document(&schema, "bank", "first")
+        .delete_document(&schema, "bank", "first", &RequestContext::default(), true)
         .await
+        .unwrap()
         .unwrap();
     assert_ne!(removed, [] as [Uuid; 0]);
     let queued = store
