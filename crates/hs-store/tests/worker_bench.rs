@@ -362,7 +362,7 @@ async fn baseline_vector_sweep(store: &PgStore, s: &Schema<'_>) {
     .await
     .unwrap();
     for bank in names {
-        store.with_bank_commit(s,&bank,async |tx|{
+        hs_store::bank_commit!(store, s,&bank,async |tx|{
             // Previous eligibility query used one bank-scoped transaction for every bank.
             let eligible:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH target AS MATERIALIZED (
                 SELECT internal_id FROM {banks} WHERE bank_id=$2
@@ -570,35 +570,34 @@ async fn bench_enqueue_notify(store: &PgStore, s: &Schema<'_>) {
         for round in 0..24 {
             for baseline in [round % 2 == 0, round % 2 != 0] {
                 let start = Instant::now();
-                store
-                    .with_bank_commit(s, "bank-2", async |tx| {
-                        if baseline {
-                            sqlx::query(sqlx::AssertSqlSafe(prior_sql.clone()))
-                                .bind("bank-2")
-                                .bind(&ids)
-                                .bind(&types)
-                                .bind(&payloads)
-                                .bind(&keys)
-                                .execute(&mut **tx)
+                hs_store::bank_commit!(store, s, "bank-2", async |tx| {
+                    if baseline {
+                        sqlx::query(sqlx::AssertSqlSafe(prior_sql.clone()))
+                            .bind("bank-2")
+                            .bind(&ids)
+                            .bind(&types)
+                            .bind(&payloads)
+                            .bind(&keys)
+                            .execute(&mut **tx)
+                            .await
+                            .unwrap();
+                        sqlx::query("SELECT pg_notify('hs_work',$1)")
+                            .bind(s.as_str())
+                            .execute(&mut **tx)
+                            .await
+                            .unwrap();
+                    } else {
+                        assert_eq!(
+                            PgStore::insert_operations_in(tx, s, "bank-2", &tasks)
                                 .await
-                                .unwrap();
-                            sqlx::query("SELECT pg_notify('hs_work',$1)")
-                                .bind(s.as_str())
-                                .execute(&mut **tx)
-                                .await
-                                .unwrap();
-                        } else {
-                            assert_eq!(
-                                PgStore::insert_operations_in(tx, s, "bank-2", &tasks)
-                                    .await
-                                    .unwrap(),
-                                ids
-                            );
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
+                                .unwrap(),
+                            ids
+                        );
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
                 if round >= 2 {
                     if baseline {
                         old.push(start.elapsed());
@@ -737,7 +736,7 @@ async fn baseline_graph_batch(store: &PgStore, s: &Schema<'_>, bank: &str) -> se
     let relation = s.qualify("unit_entities");
     let entity_table = s.qualify("entities");
     let pairs = s.qualify("entity_cooccurrences");
-    let seeds:Vec<(Uuid,time::OffsetDateTime)>=store.with_bank_commit(s,bank,async |tx| {
+    let seeds:Vec<(Uuid,time::OffsetDateTime)>=hs_store::bank_commit!(store, s,bank,async |tx| {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH selected AS (SELECT unit_id FROM {graph} WHERE bank_id=$1 ORDER BY enqueued_at,unit_id LIMIT 128 FOR UPDATE), stamp AS MATERIALIZED(SELECT clock_timestamp() AS at) UPDATE {graph} q SET claimed_at=stamp.at FROM selected,stamp WHERE q.bank_id=$1 AND q.unit_id=selected.unit_id RETURNING q.unit_id,q.claimed_at")))
             .bind(bank).fetch_all(&mut **tx).await.unwrap())
     }).await.unwrap();
@@ -746,7 +745,7 @@ async fn baseline_graph_batch(store: &PgStore, s: &Schema<'_>, bank: &str) -> se
         .retain_semantic_links_by_id(s, bank, &ids, &[], 0.7, true)
         .await
         .unwrap();
-    store.with_bank_commit(s,bank,async |tx| {
+    hs_store::bank_commit!(store, s,bank,async |tx| {
         let active:Vec<Uuid>=if ids.is_empty(){Vec::new()}else{
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!("DELETE FROM {graph} WHERE bank_id=$1 AND unit_id=ANY($2) AND claimed_at=$3 RETURNING unit_id")))
                 .bind(bank).bind(&ids).bind(seeds.first().map(|(_,stamp)| *stamp)).fetch_all(&mut **tx).await.unwrap()

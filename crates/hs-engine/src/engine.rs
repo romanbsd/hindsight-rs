@@ -458,7 +458,7 @@ impl QueryEntry {
         }
         let _guard = self.embedding_gate.lock().await;
         self.embedding
-            .get_or_try_init(async || embedder.embed_query(query).await.map(Arc::new))
+            .get_or_try_init(|| async { embedder.embed_query(query).await.map(Arc::new) })
             .await
             .cloned()
     }

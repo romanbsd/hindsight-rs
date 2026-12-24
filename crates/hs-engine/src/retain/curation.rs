@@ -439,95 +439,93 @@ impl MemoryEngine {
     ) -> Result<()> {
         let schema = self.schema(ctx)?;
         let id = prior.unit.id;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                PgStore::require_curation_snapshot_in(tx, &schema, bank, prior, ctx).await?;
-                let mut removed = Vec::new();
-                let (event, temporal) = match write {
-                    CurationWrite::Unchanged => (None, Vec::new()),
-                    CurationWrite::Reason(reason) => {
-                        PgStore::set_curation_reason_in(tx, &schema, bank, id, reason).await?;
-                        (None, Vec::new())
-                    }
-                    CurationWrite::Invalidate(reason) => {
-                        removed =
-                            PgStore::invalidate_curated_unit_in(tx, &schema, bank, id, reason)
-                                .await?;
-                        (Some("fact_invalidated"), Vec::new())
-                    }
-                    CurationWrite::Restore { vector, temporal } => {
-                        self.store
-                            .restore_curated_unit_in(
-                                tx,
-                                &schema,
-                                bank,
-                                id,
-                                prior.unit.fact_type,
-                                &vector,
-                            )
-                            .await?;
-                        (Some("fact_restored"), temporal)
-                    }
-                    CurationWrite::Edit(edit) => {
-                        removed = PgStore::prepare_curation_edit_in(
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            PgStore::require_curation_snapshot_in(tx, &schema, bank, prior, ctx).await?;
+            let mut removed = Vec::new();
+            let (event, temporal) = match write {
+                CurationWrite::Unchanged => (None, Vec::new()),
+                CurationWrite::Reason(reason) => {
+                    PgStore::set_curation_reason_in(tx, &schema, bank, id, reason).await?;
+                    (None, Vec::new())
+                }
+                CurationWrite::Invalidate(reason) => {
+                    removed =
+                        PgStore::invalidate_curated_unit_in(tx, &schema, bank, id, reason).await?;
+                    (Some("fact_invalidated"), Vec::new())
+                }
+                CurationWrite::Restore { vector, temporal } => {
+                    self.store
+                        .restore_curated_unit_in(
                             tx,
                             &schema,
                             bank,
                             id,
-                            matches!(edit.after, EditAfter::Active(_)),
+                            prior.unit.fact_type,
+                            &vector,
                         )
                         .await?;
-                        let ids = if let Some(plan) = edit.entities {
-                            Some(
-                                plan.apply(&self.store, tx, &schema, bank)
-                                    .await?
-                                    .into_iter()
-                                    .next()
-                                    .unwrap_or_default(),
-                            )
-                        } else {
-                            None
-                        };
-                        self.store
-                            .apply_curation_values_in(
-                                tx,
-                                &schema,
-                                bank,
-                                &edit.unit,
-                                &edit.vector,
-                                ids.as_deref(),
-                            )
-                            .await?;
-                        match edit.after {
-                            EditAfter::Active(temporal) => (Some("fact_edited"), temporal),
-                            EditAfter::Invalidate(reason) => {
-                                PgStore::invalidate_edited_curated_unit_in(
-                                    tx, &schema, bank, id, reason,
-                                )
-                                .await?;
-                                (Some("fact_invalidated"), Vec::new())
-                            }
-                        }
-                    }
-                };
-                PgStore::insert_retain_links_in(tx, &schema, bank, &temporal).await?;
-                if auto_consolidate && let Some(kind) = event {
-                    let op = PgStore::enqueue_consolidation_in(
+                    (Some("fact_restored"), temporal)
+                }
+                CurationWrite::Edit(edit) => {
+                    removed = PgStore::prepare_curation_edit_in(
                         tx,
                         &schema,
                         bank,
-                        &ConsolidationTask::default(),
+                        id,
+                        matches!(edit.after, EditAfter::Active(_)),
                     )
                     .await?;
-                    if let Some(document) = &prior.unit.document_id {
-                        let mut event = hs_store::DocumentEvent::fact(document, kind, id);
-                        event.observations_removed = hs_store::ObservationIdSample::of(removed);
-                        PgStore::append_document_event_in(tx, &schema, bank, op, &event).await?;
+                    let ids = if let Some(plan) = edit.entities {
+                        Some(
+                            plan.apply(&self.store, tx, &schema, bank)
+                                .await?
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    self.store
+                        .apply_curation_values_in(
+                            tx,
+                            &schema,
+                            bank,
+                            &edit.unit,
+                            &edit.vector,
+                            ids.as_deref(),
+                        )
+                        .await?;
+                    match edit.after {
+                        EditAfter::Active(temporal) => (Some("fact_edited"), temporal),
+                        EditAfter::Invalidate(reason) => {
+                            PgStore::invalidate_edited_curated_unit_in(
+                                tx, &schema, bank, id, reason,
+                            )
+                            .await?;
+                            (Some("fact_invalidated"), Vec::new())
+                        }
                     }
                 }
-                Ok(())
-            })
-            .await
+            };
+            PgStore::insert_retain_links_in(tx, &schema, bank, &temporal).await?;
+            if auto_consolidate && let Some(kind) = event {
+                let op = PgStore::enqueue_consolidation_in(
+                    tx,
+                    &schema,
+                    bank,
+                    &ConsolidationTask::default(),
+                )
+                .await?;
+                if let Some(document) = &prior.unit.document_id {
+                    let mut event = hs_store::DocumentEvent::fact(document, kind, id);
+                    event.observations_removed = hs_store::ObservationIdSample::of(removed);
+                    PgStore::append_document_event_in(tx, &schema, bank, op, &event).await?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 }

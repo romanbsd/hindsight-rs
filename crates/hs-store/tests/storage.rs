@@ -798,6 +798,7 @@ async fn bank_config_lock_and_versions() {
     assert!(store.load("one", &ctx).await.unwrap().unwrap().is_empty());
     let doc = document("one", "doc");
     store.upsert_document(&schema, &doc).await.unwrap();
+    Box::pin(exercise_commit_outcomes(&store, &schema)).await;
     Box::pin(exercise_commit_locks(&store, &schema, doc)).await;
     store
         .update_bank(
@@ -829,11 +830,47 @@ async fn bank_config_lock_and_versions() {
     clean(&store, &schema).await;
 }
 
+async fn exercise_commit_outcomes(store: &PgStore, schema: &Schema<'_>) {
+    let rename = async |name: &str, outcome: Option<Result<(), Error>>| {
+        hs_store::bank_commit!(store, schema, "one", async |tx| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {} SET name=$1 WHERE bank_id='one'",
+                schema.qualify("banks")
+            )))
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            std::future::pending().await
+        })
+        .await
+    };
+    let name = async || {
+        let bank = store.get_bank(schema, "one").await.unwrap().unwrap();
+        bank.name.unwrap()
+    };
+    // An early return commits; an error or a dropped future rolls back.
+    rename("early", Some(Ok(()))).await.unwrap();
+    assert_eq!(name().await, "early");
+    assert!(matches!(
+        rename("failed", Some(Err(Error::Replan))).await,
+        Err(Error::Replan)
+    ));
+    assert_eq!(name().await, "early");
+    tokio::time::timeout(Duration::from_millis(200), rename("dropped", None))
+        .await
+        .unwrap_err();
+    assert_eq!(name().await, "early");
+}
+
 async fn exercise_commit_locks(store: &PgStore, schema: &Schema<'_>, mut doc: Document) {
     let taking_lock = Notify::new();
     let other_committed = Notify::new();
     doc.content_hash = Some("committed".into());
-    let first = store.with_bank_commit(schema, "one", async |tx| {
+    let first = hs_store::bank_commit!(store, schema, "one", async |tx| {
         taking_lock.notify_waiters();
         other_committed.notified().await;
         PgStore::upsert_document_in(tx, schema, &doc).await
@@ -845,25 +882,23 @@ async fn exercise_commit_locks(store: &PgStore, schema: &Schema<'_>, mut doc: Do
     other_bank_wait.as_mut().enable();
     let second = async {
         same_bank_wait.await;
-        store
-            .with_bank_commit(schema, "one", async |tx| {
-                let hash: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT content_hash FROM {} WHERE bank_id='one' AND id='doc'",
-                    schema.qualify("documents")
-                )))
-                .fetch_one(&mut **tx)
-                .await
-                .unwrap();
-                assert_eq!(hash, "committed");
-                Ok(())
-            })
+        hs_store::bank_commit!(store, schema, "one", async |tx| {
+            let hash: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT content_hash FROM {} WHERE bank_id='one' AND id='doc'",
+                schema.qualify("documents")
+            )))
+            .fetch_one(&mut **tx)
             .await
             .unwrap();
+            assert_eq!(hash, "committed");
+            Ok(())
+        })
+        .await
+        .unwrap();
     };
     let different = async {
         other_bank_wait.await;
-        store
-            .with_bank_commit(schema, "two", async |_| Ok(()))
+        hs_store::bank_commit!(store, schema, "two", async |_| Ok(()))
             .await
             .unwrap();
         other_committed.notify_one();
@@ -892,23 +927,22 @@ async fn rejected_fact_batches_leave_the_bank_transaction_clean() {
     let schema = Schema::new(&name).unwrap();
     bank(&store, &schema, "target").await;
     bank(&store, &schema, "other").await;
-    let other_entity = store
-        .with_bank_commit(&schema, "other", async |tx| {
-            store
-                .insert_entities(
-                    tx,
-                    &schema,
-                    "other",
-                    &[NewEntity {
-                        canonical_name: "Other bank entity".into(),
-                        metadata: JsonObject::new(),
-                        label: false,
-                    }],
-                )
-                .await
-        })
-        .await
-        .unwrap()[0];
+    let other_entity = hs_store::bank_commit!(store, &schema, "other", async |tx| {
+        store
+            .insert_entities(
+                tx,
+                &schema,
+                "other",
+                &[NewEntity {
+                    canonical_name: "Other bank entity".into(),
+                    metadata: JsonObject::new(),
+                    label: false,
+                }],
+            )
+            .await
+    })
+    .await
+    .unwrap()[0];
     let orphan_document = NewUnit {
         document_id: Some("absent".into()),
         ..fact("Invalid document", FactType::World)
@@ -921,40 +955,39 @@ async fn rejected_fact_batches_leave_the_bank_transaction_clean() {
         entity_ids: vec![other_entity],
         ..fact("Invalid entity", FactType::World)
     };
-    let id = store
-        .with_bank_commit(&schema, "target", async |tx| {
-            let fact_row = fact("Misaligned entity list", FactType::World);
-            let rows = [FactWrite::from(&fact_row)];
-            let batch = FactBatch::new(&rows);
-            assert!(matches!(
-                store
-                    .insert_prepared_fact_batch(tx, &schema, "target", &batch, &[])
-                    .await,
-                Err(Error::BadRequest(_))
-            ));
-            for bad in [orphan_document, orphan_chunk, foreign_entity] {
-                let failure = store
-                    .insert_facts_batch(
-                        tx,
-                        &schema,
-                        "target",
-                        &[fact("Should roll back with batch", FactType::World), bad],
-                    )
-                    .await;
-                assert!(matches!(failure, Err(Error::BadRequest(_))), "{failure:?}");
-            }
-            let kept = store
+    let id = hs_store::bank_commit!(store, &schema, "target", async |tx| {
+        let fact_row = fact("Misaligned entity list", FactType::World);
+        let rows = [FactWrite::from(&fact_row)];
+        let batch = FactBatch::new(&rows);
+        assert!(matches!(
+            store
+                .insert_prepared_fact_batch(tx, &schema, "target", &batch, &[])
+                .await,
+            Err(Error::BadRequest(_))
+        ));
+        for bad in [orphan_document, orphan_chunk, foreign_entity] {
+            let failure = store
                 .insert_facts_batch(
                     tx,
                     &schema,
                     "target",
-                    &[fact("Good batch", FactType::World)],
+                    &[fact("Should roll back with batch", FactType::World), bad],
                 )
-                .await?;
-            Ok(kept[0])
-        })
-        .await
-        .unwrap();
+                .await;
+            assert!(matches!(failure, Err(Error::BadRequest(_))), "{failure:?}");
+        }
+        let kept = store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                "target",
+                &[fact("Good batch", FactType::World)],
+            )
+            .await?;
+        Ok(kept[0])
+    })
+    .await
+    .unwrap();
     let units = store
         .list_units(&schema, "target", &UnitListQuery::default())
         .await
@@ -987,18 +1020,17 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
         .into_iter()
         .flat_map(|kind| [fact("First", kind), fact("Second", kind)])
         .collect();
-    store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            store
-                .insert_facts_batch(tx, &schema, bank_id, &batch)
-                .await?;
-            store
-                .insert_facts_batch(tx, &schema, bank_id, &[fact("Third", FactType::World)])
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        store
+            .insert_facts_batch(tx, &schema, bank_id, &batch)
+            .await?;
+        store
+            .insert_facts_batch(tx, &schema, bank_id, &[fact("Third", FactType::World)])
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     // Remove the scheduled job without building indexes, so the sweep must
     // rediscover only the eligible bank. A bank with one row stays unqueued.
     let small = "small-vectors";
@@ -1006,20 +1038,19 @@ async fn vector_index_eligibility_combines_fact_types_and_deduplicates_work() {
         .ensure_bank(&schema, small, &BankDefaults::default())
         .await
         .unwrap();
-    store
-        .with_bank_commit(&schema, small, async |tx| {
-            store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    small,
-                    &[fact("below threshold", FactType::World)],
-                )
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, small, async |tx| {
+        store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                small,
+                &[fact("below threshold", FactType::World)],
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE bank_id=$1 AND operation_type='vector_index_maintenance'",
         schema.qualify("async_operations")
@@ -1120,8 +1151,8 @@ async fn typed_clear_reconsolidates_surviving_sources() {
     let (store, name) = fixture().await;
     let schema = Schema::new(&name).unwrap();
     bank(&store, &schema, "typed-clear").await;
-    let (survivor, observation) = store
-        .with_bank_commit(&schema, "typed-clear", async |tx| {
+    let (survivor, observation) =
+        hs_store::bank_commit!(store, &schema, "typed-clear", async |tx| {
             let sources = store
                 .insert_facts_batch(
                     tx,
@@ -1218,8 +1249,8 @@ async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_referenc
     );
     let keys = vec![key.clone()];
     let failed = store
-        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
-            assert_eq!(safe, keys.as_slice());
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe: Vec<String>| {
+            assert_eq!(safe, keys);
             Err(Error::Upstream("cloud outage".into()))
         })
         .await;
@@ -1243,8 +1274,8 @@ async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_referenc
     .await
     .unwrap();
     store
-        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
-            assert_eq!(safe, &[] as &[String]);
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe: Vec<String>| {
+            assert_eq!(safe, [] as [String; 0]);
             Ok(())
         })
         .await
@@ -1255,8 +1286,8 @@ async fn cloud_retirement_survives_bank_deletion_and_rechecks_recreated_referenc
     );
     store.delete_bank(&schema, bank_id).await.unwrap();
     store
-        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe| {
-            assert_eq!(safe, keys.as_slice());
+        .process_cloud_cleanup(&schema, bank_id, &keys, async |safe: Vec<String>| {
+            assert_eq!(safe, keys);
             Ok(())
         })
         .await
@@ -1337,49 +1368,48 @@ async fn seed_document_entities(store: &PgStore, schema: &Schema<'_>, bank_id: &
             .content_hash,
         chunk.content_hash
     );
-    let (first, entity) = store
-        .with_bank_commit(schema, bank_id, async |tx| {
-            let entities = store
-                .insert_entities(
-                    tx,
-                    schema,
-                    bank_id,
-                    &[
-                        NewEntity {
-                            canonical_name: "Ginger".into(),
-                            metadata: JsonObject::new(),
-                            label: false,
-                        },
-                        NewEntity {
-                            canonical_name: "Tea".into(),
-                            metadata: JsonObject::new(),
-                            label: false,
-                        },
-                    ],
-                )
-                .await?;
-            store
-                .bump_entity_stats(tx, schema, bank_id, &[entities[0], entities[0]])
-                .await?;
-            store
-                .upsert_cooccurrences(
-                    tx,
-                    schema,
-                    bank_id,
-                    &[(entities[0], entities[1]), (entities[1], entities[0])],
-                )
-                .await?;
-            let mut first = fact("Ginger tea tastes good", FactType::World);
-            first.document_id = Some(document.id.clone());
-            first.chunk_id = Some(chunk.chunk_id.clone());
-            first.entity_ids.push(entities[0]);
-            let rows = store
-                .insert_facts_batch(tx, schema, bank_id, &[first])
-                .await?;
-            Ok((rows[0], entities[0]))
-        })
-        .await
-        .unwrap();
+    let (first, entity) = hs_store::bank_commit!(store, schema, bank_id, async |tx| {
+        let entities = store
+            .insert_entities(
+                tx,
+                schema,
+                bank_id,
+                &[
+                    NewEntity {
+                        canonical_name: "Ginger".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    },
+                    NewEntity {
+                        canonical_name: "Tea".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    },
+                ],
+            )
+            .await?;
+        store
+            .bump_entity_stats(tx, schema, bank_id, &[entities[0], entities[0]])
+            .await?;
+        store
+            .upsert_cooccurrences(
+                tx,
+                schema,
+                bank_id,
+                &[(entities[0], entities[1]), (entities[1], entities[0])],
+            )
+            .await?;
+        let mut first = fact("Ginger tea tastes good", FactType::World);
+        first.document_id = Some(document.id.clone());
+        first.chunk_id = Some(chunk.chunk_id.clone());
+        first.entity_ids.push(entities[0]);
+        let rows = store
+            .insert_facts_batch(tx, schema, bank_id, &[first])
+            .await?;
+        Ok((rows[0], entities[0]))
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .find_entity_candidates(schema, bank_id, &["ginger".into()], 0.3)
@@ -1440,33 +1470,32 @@ async fn exercise_vector_threshold(
             .id,
         first
     );
-    let second = store
-        .with_bank_commit(schema, bank_id, async |tx| {
-            let ids = store
-                .insert_facts_batch(
-                    tx,
-                    schema,
-                    bank_id,
-                    &[fact("Tea is served later", FactType::World)],
-                )
-                .await?;
-            store
-                .insert_links(
-                    tx,
-                    schema,
-                    &[NewLink {
-                        from_unit_id: first,
-                        to_unit_id: ids[0],
-                        link_type: LinkType::Causes,
-                        entity_id: None,
-                        weight: 0.8,
-                    }],
-                )
-                .await?;
-            Ok(ids[0])
-        })
-        .await
-        .unwrap();
+    let second = hs_store::bank_commit!(store, schema, bank_id, async |tx| {
+        let ids = store
+            .insert_facts_batch(
+                tx,
+                schema,
+                bank_id,
+                &[fact("Tea is served later", FactType::World)],
+            )
+            .await?;
+        store
+            .insert_links(
+                tx,
+                schema,
+                &[NewLink {
+                    from_unit_id: first,
+                    to_unit_id: ids[0],
+                    link_type: LinkType::Causes,
+                    entity_id: None,
+                    weight: 0.8,
+                }],
+            )
+            .await?;
+        Ok(ids[0])
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .list_operations(schema, bank_id, None, Page::default())
@@ -1515,14 +1544,13 @@ async fn wide_vectors_keep_exact_recall() {
     let mut second = fact("Second", FactType::World);
     embedding[1] = 0.5;
     second.embedding = Some(Vector::from(embedding.clone()));
-    let ids = store
-        .with_bank_commit(&s, bank_id, async |tx| {
-            store
-                .insert_facts_batch(tx, &s, bank_id, &[first, second])
-                .await
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &s, bank_id, async |tx| {
+        store
+            .insert_facts_batch(tx, &s, bank_id, &[first, second])
+            .await
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .list_operations(&s, bank_id, None, Page::default())
@@ -1823,12 +1851,11 @@ async fn temporal_recall_uses_first_present_date_and_includes_window_edges() {
             ..fact("Temporal precedence", FactType::World)
         })
         .collect();
-    let inserted = store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            store.insert_facts_batch(tx, &schema, bank_id, &batch).await
-        })
-        .await
-        .unwrap();
+    let inserted = hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        store.insert_facts_batch(tx, &schema, bank_id, &batch).await
+    })
+    .await
+    .unwrap();
     let found = store
         .temporal_candidates(
             &schema,
@@ -1942,33 +1969,32 @@ async fn observations_pages_and_directives() {
     let schema = Schema::new(&name).unwrap();
     let bank_id = "writing";
     bank(&store, &schema, bank_id).await;
-    let (source, observation) = store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            let source = store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    bank_id,
-                    &[fact("Uses blue ink", FactType::Experience)],
-                )
-                .await?[0];
-            let mut observation = fact("Prefers blue ink", FactType::Observation);
-            observation.source_memory_ids.push(source);
-            let id = store
-                .insert_observation(tx, &schema, bank_id, &observation)
-                .await?;
-            observation.text = "Prefers blue fountain pen ink".into();
-            let updated = store
-                .update_observation(tx, &schema, bank_id, id, &observation)
-                .await?;
-            assert_eq!(updated.proof_count, Some(1));
-            store
-                .mark_consolidated(tx, &schema, bank_id, &[source])
-                .await?;
-            Ok((source, id))
-        })
-        .await
-        .unwrap();
+    let (source, observation) = hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        let source = store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                bank_id,
+                &[fact("Uses blue ink", FactType::Experience)],
+            )
+            .await?[0];
+        let mut observation = fact("Prefers blue ink", FactType::Observation);
+        observation.source_memory_ids.push(source);
+        let id = store
+            .insert_observation(tx, &schema, bank_id, &observation)
+            .await?;
+        observation.text = "Prefers blue fountain pen ink".into();
+        let updated = store
+            .update_observation(tx, &schema, bank_id, id, &observation)
+            .await?;
+        assert_eq!(updated.proof_count, Some(1));
+        store
+            .mark_consolidated(tx, &schema, bank_id, &[source])
+            .await?;
+        Ok((source, id))
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .unconsolidated_units(&schema, bank_id, &TagFilter::default(), 10)
@@ -2083,20 +2109,19 @@ async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enab
         );
         store.upsert_mental_model(&schema, &model).await.unwrap();
         if pending {
-            store
-                .with_bank_commit(&schema, bank_id, async |tx| {
-                    store
-                        .insert_facts_batch(
-                            tx,
-                            &schema,
-                            bank_id,
-                            &[fact("Unrelated tea preference", FactType::World)],
-                        )
-                        .await?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
+            hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+                store
+                    .insert_facts_batch(
+                        tx,
+                        &schema,
+                        bank_id,
+                        &[fact("Unrelated tea preference", FactType::World)],
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         }
         let queued = store
             .queue_retracted_mental_models(&schema, bank_id)
@@ -2105,29 +2130,28 @@ async fn retracted_pages_defer_to_unrelated_pending_consolidation_only_when_enab
         assert_eq!(queued, usize::from(!(observations && pending)), "{bank_id}");
         if observations && pending {
             // Consolidation's unrelated tag scope still notices the retracted page.
-            let count = store
-                .with_bank_commit(&schema, bank_id, async |tx| {
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1",
-                        schema.qualify("memory_units")
-                    )))
-                    .bind(bank_id)
-                    .execute(&mut **tx)
-                    .await
-                    .unwrap();
-                    store
-                        .queue_consolidation_completion_in(
-                            tx,
-                            &schema,
-                            bank_id,
-                            &[],
-                            &json!({}),
-                            Uuid::new_v4(),
-                        )
-                        .await
-                })
+            let count = hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {} SET consolidated_at=clock_timestamp() WHERE bank_id=$1",
+                    schema.qualify("memory_units")
+                )))
+                .bind(bank_id)
+                .execute(&mut **tx)
                 .await
                 .unwrap();
+                store
+                    .queue_consolidation_completion_in(
+                        tx,
+                        &schema,
+                        bank_id,
+                        &[],
+                        &json!({}),
+                        Uuid::new_v4(),
+                    )
+                    .await
+            })
+            .await
+            .unwrap();
             assert_eq!(count, 1);
         }
         assert_eq!(
@@ -2150,20 +2174,19 @@ async fn cross_schema_maintenance() {
     store.migrate(&Schema::public()).await.unwrap();
     let bank_id = "maintenance";
     bank(&store, &schema, bank_id).await;
-    store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    bank_id,
-                    &[fact("Schedule maintenance", FactType::World)],
-                )
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                bank_id,
+                &[fact("Schedule maintenance", FactType::World)],
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     check_tenant_discovery(&store, &schema, &name, bank_id).await;
     let mut model = mental_model(bank_id);
     model.trigger = json!({"refresh_cron":"0 * * * *"});
@@ -2197,20 +2220,19 @@ async fn check_tenant_discovery(store: &PgStore, schema: &Schema<'_>, name: &str
         .await
         .unwrap();
     bank(store, &unrelated, bank_id).await;
-    store
-        .with_bank_commit(&unrelated, bank_id, async |tx| {
-            store
-                .insert_facts_batch(
-                    tx,
-                    &unrelated,
-                    bank_id,
-                    &[fact("Other tenant", FactType::World)],
-                )
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &unrelated, bank_id, async |tx| {
+        store
+            .insert_facts_batch(
+                tx,
+                &unrelated,
+                bank_id,
+                &[fact("Other tenant", FactType::World)],
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let mut lock = store.pool().begin().await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
@@ -2716,12 +2738,11 @@ async fn operations_enqueued_in_one_transaction_claim_in_submission_order() {
         })
         .collect();
     let expected: Vec<_> = operations.iter().map(|op| op.id).collect();
-    let ids = store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            PgStore::insert_operations_in(tx, &schema, bank_id, &operations).await
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        PgStore::insert_operations_in(tx, &schema, bank_id, &operations).await
+    })
+    .await
+    .unwrap();
     assert_eq!(ids, expected);
     for id in expected {
         let claims = store
@@ -2747,43 +2768,41 @@ async fn typed_link_batches_validate_endpoints_and_keep_entity_ids() {
     let schema = Schema::new(&name).unwrap();
     bank(&store, &schema, "links").await;
     bank(&store, &schema, "other").await;
-    let (ids, entity) = store
-        .with_bank_commit(&schema, "links", async |tx| {
-            let ids = store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    "links",
-                    &[
-                        fact("First", FactType::World),
-                        fact("Second", FactType::World),
-                    ],
-                )
-                .await?;
-            let entities = store
-                .insert_entities(
-                    tx,
-                    &schema,
-                    "links",
-                    &[NewEntity {
-                        canonical_name: "Ada".into(),
-                        metadata: JsonObject::new(),
-                        label: false,
-                    }],
-                )
-                .await?;
-            Ok((ids, entities[0]))
-        })
-        .await
-        .unwrap();
-    let other = store
-        .with_bank_commit(&schema, "other", async |tx| {
-            store
-                .insert_facts_batch(tx, &schema, "other", &[fact("Other", FactType::World)])
-                .await
-        })
-        .await
-        .unwrap();
+    let (ids, entity) = hs_store::bank_commit!(store, &schema, "links", async |tx| {
+        let ids = store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                "links",
+                &[
+                    fact("First", FactType::World),
+                    fact("Second", FactType::World),
+                ],
+            )
+            .await?;
+        let entities = store
+            .insert_entities(
+                tx,
+                &schema,
+                "links",
+                &[NewEntity {
+                    canonical_name: "Ada".into(),
+                    metadata: JsonObject::new(),
+                    label: false,
+                }],
+            )
+            .await?;
+        Ok((ids, entities[0]))
+    })
+    .await
+    .unwrap();
+    let other = hs_store::bank_commit!(store, &schema, "other", async |tx| {
+        store
+            .insert_facts_batch(tx, &schema, "other", &[fact("Other", FactType::World)])
+            .await
+    })
+    .await
+    .unwrap();
     let kinds = [
         LinkType::Temporal,
         LinkType::Semantic,
@@ -2803,26 +2822,25 @@ async fn typed_link_batches_validate_endpoints_and_keep_entity_ids() {
             weight: 0.8,
         })
         .collect();
-    store
-        .with_bank_commit(&schema, "links", async |tx| {
-            store.insert_links(tx, &schema, &links).await?;
-            store.insert_links(tx, &schema, &links).await?;
-            let mut invalid = links[0].clone();
-            invalid.to_unit_id = other[0];
-            assert!(matches!(
-                store.insert_links(tx, &schema, &[invalid]).await,
-                Err(Error::BadRequest(_))
-            ));
-            let mut invalid = links[2].clone();
-            invalid.entity_id = Some(Uuid::new_v4());
-            assert!(matches!(
-                store.insert_links(tx, &schema, &[invalid]).await,
-                Err(Error::BadRequest(_))
-            ));
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "links", async |tx| {
+        store.insert_links(tx, &schema, &links).await?;
+        store.insert_links(tx, &schema, &links).await?;
+        let mut invalid = links[0].clone();
+        invalid.to_unit_id = other[0];
+        assert!(matches!(
+            store.insert_links(tx, &schema, &[invalid]).await,
+            Err(Error::BadRequest(_))
+        ));
+        let mut invalid = links[2].clone();
+        invalid.entity_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            store.insert_links(tx, &schema, &[invalid]).await,
+            Err(Error::BadRequest(_))
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_link_rows(&store, &schema, &links).await;
     assert_compact_candidates(&store, &schema).await;
     clean(&store, &schema).await;
@@ -2894,7 +2912,7 @@ async fn retain_entity_identity_rechecks_a_concurrent_insert_winner() {
     .await
     .unwrap();
     let names = ["Already", "ALREADY", "Fresh"];
-    let resolve = store.with_bank_commit(&schema, "identity", async |tx| {
+    let resolve = hs_store::bank_commit!(store, &schema, "identity", async |tx| {
         PgStore::ensure_retain_entities_in(tx, &schema, "identity", &names, &[false, false, false])
             .await
     });
@@ -3081,55 +3099,52 @@ async fn seed_recall_benchmark(
     count: usize,
 ) -> Vec<(FactType, Vec<Uuid>)> {
     let kinds = [FactType::World, FactType::Experience, FactType::Observation];
-    store
-        .with_bank_commit(s, bank, async |tx| {
-            let mut groups = Vec::new();
-            for fact_type in kinds {
-                let facts: Vec<_> = (0..count)
-                    .map(|index| {
-                        let mut row =
-                            fact(&format!("compiler optimization note {index}"), fact_type);
-                        let mut vector = vec![0.0_f32; 384];
-                        vector[0] = 1.0;
-                        vector[1] = 0.05 + (index as f32 + 1.0) / (count as f32 + 1.0);
-                        // Realistic vector width, varied similarity and no exact ties within each type.
-                        for (i, value) in vector.iter_mut().enumerate().skip(2) {
-                            *value =
-                                ((index.wrapping_mul(17 + i * 11) % 997) as f32 - 498.0) * 0.0001;
-                        }
-                        row.embedding = Some(Vector::from(vector));
-                        row
-                    })
-                    .collect();
-                let ids = store.insert_facts_batch(tx, s, bank, &facts).await?;
-                let seeds = ids[..20].to_vec();
-                let links: Vec<_> = seeds
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(position, &seed)| {
-                        let ids = &ids;
-                        (20..count.min(220))
-                            .filter(move |i| (i + position) % 3 == 0)
-                            .map(move |i| NewLink {
-                                from_unit_id: seed,
-                                to_unit_id: ids[i],
-                                link_type: if i % 2 == 0 {
-                                    LinkType::Semantic
-                                } else {
-                                    LinkType::Causes
-                                },
-                                entity_id: None,
-                                weight: 0.5 + (i % 99) as f64 / 200.0,
-                            })
-                    })
-                    .collect();
-                store.insert_links(tx, s, &links).await?;
-                groups.push((fact_type, seeds));
-            }
-            Ok(groups)
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(store, s, bank, async |tx| {
+        let mut groups = Vec::new();
+        for fact_type in kinds {
+            let facts: Vec<_> = (0..count)
+                .map(|index| {
+                    let mut row = fact(&format!("compiler optimization note {index}"), fact_type);
+                    let mut vector = vec![0.0_f32; 384];
+                    vector[0] = 1.0;
+                    vector[1] = 0.05 + (index as f32 + 1.0) / (count as f32 + 1.0);
+                    // Realistic vector width, varied similarity and no exact ties within each type.
+                    for (i, value) in vector.iter_mut().enumerate().skip(2) {
+                        *value = ((index.wrapping_mul(17 + i * 11) % 997) as f32 - 498.0) * 0.0001;
+                    }
+                    row.embedding = Some(Vector::from(vector));
+                    row
+                })
+                .collect();
+            let ids = store.insert_facts_batch(tx, s, bank, &facts).await?;
+            let seeds = ids[..20].to_vec();
+            let links: Vec<_> = seeds
+                .iter()
+                .enumerate()
+                .flat_map(|(position, &seed)| {
+                    let ids = &ids;
+                    (20..count.min(220))
+                        .filter(move |i| (i + position) % 3 == 0)
+                        .map(move |i| NewLink {
+                            from_unit_id: seed,
+                            to_unit_id: ids[i],
+                            link_type: if i % 2 == 0 {
+                                LinkType::Semantic
+                            } else {
+                                LinkType::Causes
+                            },
+                            entity_id: None,
+                            weight: 0.5 + (i % 99) as f64 / 200.0,
+                        })
+                })
+                .collect();
+            store.insert_links(tx, s, &links).await?;
+            groups.push((fact_type, seeds));
+        }
+        Ok(groups)
+    })
+    .await
+    .unwrap()
 }
 
 fn temporal_signals(
@@ -3566,59 +3581,55 @@ async fn batched_observations_preserve_history_caps_and_reject_missing_targets_a
     let (store, name) = fixture().await;
     let schema = Schema::new(&name).unwrap();
     bank(&store, &schema, "bank").await;
-    let (source_ids, obs_ids) = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let sources = store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    "bank",
-                    &[
-                        fact("First", FactType::World),
-                        fact("Second", FactType::World),
-                    ],
-                )
-                .await?;
-            let mut first = fact("First observation", FactType::Observation);
-            first.source_memory_ids = vec![sources[0], sources[0]];
-            let mut second = fact("Second observation", FactType::Observation);
-            second.source_memory_ids = vec![sources[1]];
-            let ids = store
-                .insert_observations(tx, &schema, "bank", &[first, second])
-                .await?;
-            Ok((sources, ids))
-        })
-        .await
-        .unwrap();
+    let (source_ids, obs_ids) = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let sources = store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                "bank",
+                &[
+                    fact("First", FactType::World),
+                    fact("Second", FactType::World),
+                ],
+            )
+            .await?;
+        let mut first = fact("First observation", FactType::Observation);
+        first.source_memory_ids = vec![sources[0], sources[0]];
+        let mut second = fact("Second observation", FactType::Observation);
+        second.source_memory_ids = vec![sources[1]];
+        let ids = store
+            .insert_observations(tx, &schema, "bank", &[first, second])
+            .await?;
+        Ok((sources, ids))
+    })
+    .await
+    .unwrap();
     let original = store.get_units(&schema, "bank", &obs_ids).await.unwrap();
     assert!(original.iter().all(|row| row.proof_count == Some(1)));
     let mut first = fact("Updated first", FactType::Observation);
     first.source_memory_ids = source_ids.clone();
     let mut second = fact("Updated second", FactType::Observation);
     second.source_memory_ids = vec![source_ids[1], source_ids[0], source_ids[0]];
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let existing = [
-                ObservationRewrite {
-                    id: obs_ids[0],
-                    unit: &first,
-                },
-                ObservationRewrite {
-                    id: obs_ids[1],
-                    unit: &second,
-                },
-            ];
-            store
-                .update_observations_with_history(tx, &schema, "bank", &existing, Some(1))
-                .await?;
-            assert_invalid_observation_rewrites(&store, tx, &schema, obs_ids[0], &first, &second)
-                .await;
-            assert_invalid_encoded_observation_writes(&store, tx, &schema, obs_ids[0], &second)
-                .await;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let existing = [
+            ObservationRewrite {
+                id: obs_ids[0],
+                unit: &first,
+            },
+            ObservationRewrite {
+                id: obs_ids[1],
+                unit: &second,
+            },
+        ];
+        store
+            .update_observations_with_history(tx, &schema, "bank", &existing, Some(1))
+            .await?;
+        assert_invalid_observation_rewrites(&store, tx, &schema, obs_ids[0], &first, &second).await;
+        assert_invalid_encoded_observation_writes(&store, tx, &schema, obs_ids[0], &second).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let updated = store.get_units(&schema, "bank", &obs_ids).await.unwrap();
     assert_eq!(updated[0].text, "Updated first");
     assert_eq!(updated[1].text, "Updated second");
@@ -3633,24 +3644,23 @@ async fn batched_observations_preserve_history_caps_and_reject_missing_targets_a
     assert_eq!(content[0]["previous_text"], "First observation");
     assert_eq!(content[0]["new_source_memory_ids"], json!([source_ids[1]]));
     first.text = "Final first".into();
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let encoded = store.encode_observation_rewrites(
-                "bank",
-                &[ObservationRewrite {
-                    id: obs_ids[0],
-                    unit: &first,
-                }],
-                Some(1),
-            )?;
-            let empty = FactBatch::observations(&[])?;
-            let creates = store.encode_fact_batch("bank", &empty)?;
-            store
-                .commit_observation_writes(tx, &schema, "bank", encoded, creates, &[])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let encoded = store.encode_observation_rewrites(
+            "bank",
+            &[ObservationRewrite {
+                id: obs_ids[0],
+                unit: &first,
+            }],
+            Some(1),
+        )?;
+        let empty = FactBatch::observations(&[])?;
+        let creates = store.encode_fact_batch("bank", &empty)?;
+        store
+            .commit_observation_writes(tx, &schema, "bank", encoded, creates, &[])
+            .await
+    })
+    .await
+    .unwrap();
     let content = observation_history_content(&store, &schema, obs_ids[0]).await;
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["previous_text"], "Updated first");
@@ -3668,18 +3678,17 @@ async fn consolidation_job_guard_preserves_bank_and_operation_errors() {
         .await
         .unwrap()
         .unwrap();
-    let operation = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            PgStore::enqueue_consolidation_in(
-                tx,
-                &schema,
-                "bank",
-                &hs_store::ConsolidationTask::default(),
-            )
-            .await
-        })
+    let operation = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        PgStore::enqueue_consolidation_in(
+            tx,
+            &schema,
+            "bank",
+            &hs_store::ConsolidationTask::default(),
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let mut tx = store.pool().begin().await.unwrap();
     PgStore::require_consolidation_job(&mut tx, &schema, "bank", identity, None)
         .await
@@ -3767,12 +3776,11 @@ async fn consolidation_rewrites_require_a_live_locked_target_and_disjoint_delete
     let schema = Schema::new(&name).unwrap();
     bank(&store, &schema, "bank").await;
     let first = fact("Prior observation", FactType::Observation);
-    let id = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store.insert_observation(tx, &schema, "bank", &first).await
-        })
-        .await
-        .unwrap();
+    let id = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store.insert_observation(tx, &schema, "bank", &first).await
+    })
+    .await
+    .unwrap();
     let snapshot: Vec<_> = store
         .consolidation_units(&schema, "bank", &[id])
         .await
@@ -3789,28 +3797,27 @@ async fn consolidation_rewrites_require_a_live_locked_target_and_disjoint_delete
     let deleted = [id];
     let unknown = [Uuid::new_v4()];
     let commit = async |observations: &[Arc<hs_store::ConsolidationUnit>], removed: &[Uuid]| {
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                let updates = store.encode_observation_rewrites("bank", &rewrites, Some(2))?;
-                let creates = store.encode_fact_batch("bank", &empty)?;
-                store
-                    .commit_consolidation_observation_writes(
-                        tx,
-                        &schema,
-                        "bank",
-                        updates,
-                        creates,
-                        ConsolidationCommit {
-                            facts: &[],
-                            observations,
-                            deleted: removed,
-                            capacity: None,
-                            entities: &[],
-                        },
-                    )
-                    .await
-            })
-            .await
+        hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+            let updates = store.encode_observation_rewrites("bank", &rewrites, Some(2))?;
+            let creates = store.encode_fact_batch("bank", &empty)?;
+            store
+                .commit_consolidation_observation_writes(
+                    tx,
+                    &schema,
+                    "bank",
+                    updates,
+                    creates,
+                    ConsolidationCommit {
+                        facts: &[],
+                        observations,
+                        deleted: removed,
+                        capacity: None,
+                        entities: &[],
+                    },
+                )
+                .await
+        })
+        .await
     };
     for (observations, removed) in [
         (&[][..], &[][..]),
@@ -3828,15 +3835,14 @@ async fn consolidation_rewrites_require_a_live_locked_target_and_disjoint_delete
             [] as [serde_json::Value; 0]
         );
     }
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store
-                .update_observation(tx, &schema, "bank", id, &replacement)
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store
+            .update_observation(tx, &schema, "bank", id, &replacement)
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let result = commit(&snapshot, &[]).await;
     assert!(matches!(result, Err(Error::Replan)));
     assert_eq!(
@@ -3857,54 +3863,53 @@ async fn graph_maintenance_prunes_entity_only_queue_and_preserves_empty_result()
     let s = Schema::new(&name).unwrap();
     let bank_id = "entity-only";
     bank(&store, &s, bank_id).await;
-    let (id, entities) = store
-        .with_bank_commit(&s, bank_id, async |tx| {
-            let entities = store
-                .insert_entities(
-                    tx,
-                    &s,
-                    bank_id,
-                    &[
-                        NewEntity {
-                            canonical_name: "First".into(),
-                            metadata: JsonObject::new(),
-                            label: false,
-                        },
-                        NewEntity {
-                            canonical_name: "Second".into(),
-                            metadata: JsonObject::new(),
-                            label: false,
-                        },
-                        NewEntity {
-                            canonical_name: "Survivor".into(),
-                            metadata: JsonObject::new(),
-                            label: false,
-                        },
-                    ],
-                )
-                .await?;
-            store
-                .upsert_cooccurrences(tx, &s, bank_id, &[(entities[0], entities[1])])
-                .await?;
-            let mut unit = fact("Entity-only graph victim", FactType::World);
-            unit.entity_ids = entities.clone();
-            let mut survivor = fact("Unchanged entity mention", FactType::World);
-            survivor.entity_ids = vec![entities[2]];
-            let ids = store
-                .insert_facts_batch(tx, &s, bank_id, &[unit, survivor])
-                .await?;
-            store
-                .bump_entity_stats(
-                    tx,
-                    &s,
-                    bank_id,
-                    &[entities[0], entities[1], entities[2], entities[2]],
-                )
-                .await?;
-            Ok((ids[0], entities))
-        })
-        .await
-        .unwrap();
+    let (id, entities) = hs_store::bank_commit!(store, &s, bank_id, async |tx| {
+        let entities = store
+            .insert_entities(
+                tx,
+                &s,
+                bank_id,
+                &[
+                    NewEntity {
+                        canonical_name: "First".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    },
+                    NewEntity {
+                        canonical_name: "Second".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    },
+                    NewEntity {
+                        canonical_name: "Survivor".into(),
+                        metadata: JsonObject::new(),
+                        label: false,
+                    },
+                ],
+            )
+            .await?;
+        store
+            .upsert_cooccurrences(tx, &s, bank_id, &[(entities[0], entities[1])])
+            .await?;
+        let mut unit = fact("Entity-only graph victim", FactType::World);
+        unit.entity_ids = entities.clone();
+        let mut survivor = fact("Unchanged entity mention", FactType::World);
+        survivor.entity_ids = vec![entities[2]];
+        let ids = store
+            .insert_facts_batch(tx, &s, bank_id, &[unit, survivor])
+            .await?;
+        store
+            .bump_entity_stats(
+                tx,
+                &s,
+                bank_id,
+                &[entities[0], entities[1], entities[2], entities[2]],
+            )
+            .await?;
+        Ok((ids[0], entities))
+    })
+    .await
+    .unwrap();
     store.delete_units(&s, bank_id, &[id]).await.unwrap();
     let repaired = store
         .graph_maintenance_batch(&s, bank_id, None, 0.5)
@@ -4408,14 +4413,13 @@ async fn transfer_insert_preserves_creation_times_and_duplicate_model() {
     );
     let mut model = mental_model(bank_id);
     model.created_at = archived;
-    store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            PgStore::write_transfer_document_in(tx, &schema, &doc).await?;
-            assert!(PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await?);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        PgStore::write_transfer_document_in(tx, &schema, &doc).await?;
+        assert!(PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await?);
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .get_document(&schema, bank_id, &doc.id)
@@ -4429,12 +4433,11 @@ async fn transfer_insert_preserves_creation_times_and_duplicate_model() {
     model.content = "duplicate input".into();
     model.created_at = utc_now();
     assert!(
-        !store
-            .with_bank_commit(&schema, bank_id, async |tx| {
-                PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await
-            })
-            .await
-            .unwrap()
+        !hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+            PgStore::insert_transfer_mental_model_in(tx, &schema, &model).await
+        })
+        .await
+        .unwrap()
     );
     let retained = store
         .get_mental_model(&schema, bank_id, &model.id)
@@ -4444,12 +4447,11 @@ async fn transfer_insert_preserves_creation_times_and_duplicate_model() {
     assert_eq!(retained.created_at, archived);
     assert_eq!(retained.content, original_content);
     doc.id = "imported".into();
-    store
-        .with_bank_commit(&schema, bank_id, async |tx| {
-            PgStore::write_transfer_document_in(tx, &schema, &doc).await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, bank_id, async |tx| {
+        PgStore::write_transfer_document_in(tx, &schema, &doc).await
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .get_document(&schema, bank_id, &doc.id)

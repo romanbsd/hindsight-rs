@@ -150,12 +150,11 @@ impl MemoryEngine {
             .get_bank_identity(&schema, bank)
             .await?
             .ok_or_else(|| Error::NotFound("Consolidation bank does not exist".into()))?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                PgStore::require_consolidation_job(tx, &schema, bank, identity, None).await?;
-                PgStore::enqueue_consolidation_result_in(tx, &schema, bank, &task, true).await
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            PgStore::require_consolidation_job(tx, &schema, bank, identity, None).await?;
+            PgStore::enqueue_consolidation_result_in(tx, &schema, bank, &task, true).await
+        })
+        .await
     }
 
     /// Preview draft strategy rules against at most 10,000 existing observation scopes.
@@ -545,46 +544,47 @@ impl Run<'_> {
         Ok((groups, considered))
     }
 
-    async fn with_checked_commit<T>(
+    /// Begin a bank commit after revalidating the job, its claim and cancellation.
+    /// The flag reports whether `tags` are already persisted.
+    async fn begin_checked_commit(
         &self,
         tags: Option<&[String]>,
-        write: impl for<'t> AsyncFnOnce(&'t mut hs_store::PgTx, bool) -> Result<T>,
-    ) -> Result<T> {
-        self.engine
+    ) -> Result<(hs_store::PgTx, bool)> {
+        let mut tx = self
+            .engine
             .store
-            .with_bank_commit(self.schema, self.bank, async |tx| {
-                self.context.check_cancelled()?;
-                let tags_persisted = if let Some(tags) = tags {
-                    PgStore::require_consolidation_job_with_tags(
-                        tx,
-                        self.schema,
-                        self.bank,
-                        self.identity,
-                        self.operation,
-                        tags,
-                    )
-                    .await?
-                } else {
-                    PgStore::require_consolidation_job(
-                        tx,
-                        self.schema,
-                        self.bank,
-                        self.identity,
-                        Some(self.operation),
-                    )
-                    .await?;
-                    false
-                };
-                PgStore::require_worker_claim_in(
-                    tx,
-                    self.schema,
-                    self.bank,
-                    self.context.worker_claim.as_ref(),
-                )
-                .await?;
-                write(tx, tags_persisted).await
-            })
-            .await
+            .begin_bank_commit(self.schema, self.bank)
+            .await?;
+        self.context.check_cancelled()?;
+        let tags_persisted = if let Some(tags) = tags {
+            PgStore::require_consolidation_job_with_tags(
+                &mut tx,
+                self.schema,
+                self.bank,
+                self.identity,
+                self.operation,
+                tags,
+            )
+            .await?
+        } else {
+            PgStore::require_consolidation_job(
+                &mut tx,
+                self.schema,
+                self.bank,
+                self.identity,
+                Some(self.operation),
+            )
+            .await?;
+            false
+        };
+        PgStore::require_worker_claim_in(
+            &mut tx,
+            self.schema,
+            self.bank,
+            self.context.worker_claim.as_ref(),
+        )
+        .await?;
+        Ok((tx, tags_persisted))
     }
 
     async fn complete_round(
@@ -593,7 +593,9 @@ impl Run<'_> {
         filter: &hs_store::tags::TagFilter,
         outcome: &mut ConsolidationOutcome,
     ) -> Result<()> {
-        self.with_checked_commit(None, async |tx, _| {
+        let (mut guard, _) = self.begin_checked_commit(None).await?;
+        let result = async {
+            let tx = &mut guard;
             outcome.more =
                 PgStore::has_consolidation_backlog_in(tx, self.schema, self.bank, filter).await?;
             if outcome.more {
@@ -631,8 +633,9 @@ impl Run<'_> {
                 &json!(outcome),
             )
             .await
-        })
-        .await
+        }
+        .await;
+        PgStore::finish_bank_commit(guard, result).await
     }
 
     async fn dispatch(
@@ -676,7 +679,9 @@ impl Run<'_> {
     }
 
     async fn event(&self, event: &str, data: &serde_json::Value) -> Result<()> {
-        self.with_checked_commit(None, async |tx, _| {
+        let (mut guard, _) = self.begin_checked_commit(None).await?;
+        let result = async {
+            let tx = &mut guard;
             self.engine
                 .store
                 .queue_consolidation_event_in(
@@ -688,8 +693,9 @@ impl Run<'_> {
                     self.operation,
                 )
                 .await
-        })
-        .await
+        }
+        .await;
+        PgStore::finish_bank_commit(guard, result).await
     }
 
     async fn group(
@@ -788,12 +794,15 @@ impl Run<'_> {
     }
 
     async fn fail(&self, batch: &[Unit], outage: Option<i64>) -> Result<u64> {
-        self.with_checked_commit(None, async |tx, _| {
+        let (mut guard, _) = self.begin_checked_commit(None).await?;
+        let result = async {
+            let tx = &mut guard;
             PgStore::require_consolidation_snapshot(tx, self.schema, self.bank, batch, &[]).await?;
             let ids = batch.iter().map(|unit| unit.id).collect::<Vec<_>>();
             PgStore::fail_consolidation_in(tx, self.schema, self.bank, &ids, outage).await
-        })
-        .await
+        }
+        .await;
+        PgStore::finish_bank_commit(guard, result).await
     }
 }
 

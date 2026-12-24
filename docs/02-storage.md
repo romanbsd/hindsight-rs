@@ -181,11 +181,13 @@ work, and return `hs_core::Result`. Engine tests use PostgreSQL 18 with pgvector
 **Per-bank commit lock (doc 18 A3).** Every write path (retain Phase 2, delta/append,
 consolidation apply, curation, deletes, imports) commits through one helper:
 ```rust
-/// Runs `f` in a transaction holding `pg_advisory_xact_lock(hashtext('bank:'||schema||':'||bank))`.
-/// Keep `f` short: no LLM/embedding/HTTP calls inside.
-pub async fn with_bank_commit<T>(&self, s: &Schema, bank: &str,
-    f: impl for<'t> AsyncFnOnce(&'t mut PgTx) -> Result<T>) -> Result<T>;
+/// Runs the body in a transaction holding `pg_advisory_xact_lock(hashtext('bank:'||schema||':'||bank))`.
+/// `Ok` (also through an early `return`) commits; `Err` or cancellation rolls back.
+/// Keep the body short: no LLM/embedding/HTTP calls inside.
+bank_commit!(store, schema, bank, async |tx| { ... }).await
 ```
+The macro expands to `begin_bank_commit` and `finish_bank_commit` around an ordinary
+`async` block, so callers' futures are `Send` and run on the multithreaded runtime.
 Inside, the caller re-reads the version marker it planned against (document
 `content_hash`, the source facts' `updated_at`) and returns `Error::Replan` if it moved; the
 caller re-plans (bounded retries). This replaces Python's bespoke rechecks
@@ -349,7 +351,7 @@ inside `NOT`. This matches the Python in-memory evaluator (D-041).
   locally on a disposable database with
   `HINDSIGHT_STORAGE_TEST_URL=... cargo test -p hs-store --test storage -- --ignored`.
 - Tag-filter property test passes.
-- `with_bank_commit`: two concurrent committers on one bank serialize (second observes
+- `bank_commit!`: two concurrent committers on one bank serialize (second observes
   the first's writes); different banks don't block each other; a `Replan` is returned when
   the version marker moved.
 - Vector index threshold: a bank below `VECTOR_INDEX_MIN_ROWS` has no partial index and

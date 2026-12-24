@@ -632,8 +632,8 @@ impl Run<'_> {
         } else {
             std::iter::repeat_with(|| None).take(writes.len()).collect()
         };
-        let judgments = adjudicate_twins(&writes, &twins, &targets, async |new, existing| {
-            calls.dedup(new, existing).await
+        let judgments = adjudicate_twins(&writes, &twins, &targets, |new, existing| {
+            calls.dedup(new, existing)
         })
         .await?;
         let mut merged_positions = Vec::new();
@@ -691,6 +691,7 @@ impl Run<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // One guarded transaction applies the whole round.
     async fn apply(
         &self,
         facts: &[Unit],
@@ -736,79 +737,84 @@ impl Run<'_> {
         let entities: Vec<_> = entities.iter().map(Vec::as_slice).collect();
         let capacity = (!tags.is_empty() && settings.max_observations_per_scope >= 0)
             .then_some((tags, settings.max_observations_per_scope));
-        self.with_checked_commit(
-            (!tags.is_empty()).then_some(tags),
-            async |tx, tags_persisted| {
-                let mut delta = RoundDelta {
-                    deleted: self
-                        .engine
-                        .store
-                        .commit_consolidation_observation_writes(
-                            tx,
-                            self.schema,
-                            self.bank,
-                            updates,
-                            creates,
-                            hs_store::ConsolidationCommit {
-                                facts,
-                                observations,
-                                deleted: &deleted,
-                                capacity,
-                                entities: &entities,
-                            },
-                        )
-                        .await?,
-                    created: create_count,
-                    updated: update_count,
-                    ..RoundDelta::default()
-                };
-                PgStore::append_consolidation_document_events_in(
-                    tx,
-                    self.schema,
-                    self.bank,
-                    self.operation,
-                    &history,
-                )
-                .await?;
-                if !reset.is_empty() {
-                    PgStore::reset_consolidation_in(tx, self.schema, self.bank, &reset).await?;
+        let (mut guard, tags_persisted) = self
+            .begin_checked_commit((!tags.is_empty()).then_some(tags))
+            .await?;
+        let result = async {
+            let tx = &mut guard;
+            let mut delta = RoundDelta {
+                deleted: self
+                    .engine
+                    .store
+                    .commit_consolidation_observation_writes(
+                        tx,
+                        self.schema,
+                        self.bank,
+                        updates,
+                        creates,
+                        hs_store::ConsolidationCommit {
+                            facts,
+                            observations,
+                            deleted: &deleted,
+                            capacity,
+                            entities: &entities,
+                        },
+                    )
+                    .await?,
+                created: create_count,
+                updated: update_count,
+                ..RoundDelta::default()
+            };
+            PgStore::append_consolidation_document_events_in(
+                tx,
+                self.schema,
+                self.bank,
+                self.operation,
+                &history,
+            )
+            .await?;
+            if !reset.is_empty() {
+                PgStore::reset_consolidation_in(tx, self.schema, self.bank, &reset).await?;
+            }
+            if final_pass {
+                let ids = facts.iter().map(|unit| unit.id).collect::<Vec<_>>();
+                delta.consolidated = self
+                    .engine
+                    .store
+                    .mark_consolidated(tx, self.schema, self.bank, &ids)
+                    .await?;
+            }
+            if delta.created + delta.updated + delta.deleted > 0 || final_pass {
+                if !tags_persisted {
+                    PgStore::save_consolidation_refresh_tags(
+                        tx,
+                        self.schema,
+                        self.bank,
+                        self.operation,
+                        tags,
+                    )
+                    .await?;
                 }
-                if final_pass {
-                    let ids = facts.iter().map(|unit| unit.id).collect::<Vec<_>>();
-                    delta.consolidated = self
-                        .engine
-                        .store
-                        .mark_consolidated(tx, self.schema, self.bank, &ids)
-                        .await?;
-                }
-                if delta.created + delta.updated + delta.deleted > 0 || final_pass {
-                    if !tags_persisted {
-                        PgStore::save_consolidation_refresh_tags(
-                            tx,
-                            self.schema,
-                            self.bank,
-                            self.operation,
-                            tags,
-                        )
-                        .await?;
-                    }
-                    delta.tags.extend(tags.iter().cloned());
-                }
-                Ok(delta)
-            },
-        )
-        .await
+                delta.tags.extend(tags.iter().cloned());
+            }
+            Ok(delta)
+        }
+        .await;
+        PgStore::finish_bank_commit(guard, result).await
     }
 }
 
 /// Each twin is owned by the first successful merge in action order. Distinct
 /// twins can be judged concurrently because their ownership is independent.
-async fn adjudicate_twins(
-    writes: &[Write],
-    twins: &[Option<hs_store::ConsolidationUnit>],
+async fn adjudicate_twins<'a, F>(
+    writes: &'a [Write],
+    twins: &'a [Option<hs_store::ConsolidationUnit>],
     targets: &HashSet<MemoryId>,
-    judge: impl AsyncFn(&str, &str) -> BatchResult<Option<String>>,
-) -> BatchResult<Vec<Option<String>>> {
+    judge: impl Fn(&'a str, &'a str) -> F,
+) -> BatchResult<Vec<Option<String>>>
+where
+    F: Future<Output = BatchResult<Option<String>>>,
+{
     let mut groups = IndexMap::<MemoryId, Vec<_>>::new();
     for (position, (write, twin)) in writes.iter().zip(twins).enumerate() {
         if let Some(twin) = twin.as_ref().filter(|twin| !targets.contains(&twin.id)) {
@@ -823,25 +829,29 @@ async fn adjudicate_twins(
     let cutoff = AtomicUsize::new(usize::MAX);
     let cutoff = &cutoff;
     let judge = &judge;
-    let jobs = stream::iter(groups.into_values()).map(|positions| async move {
-        for (position, new, existing) in positions {
-            // Finish earlier actions to preserve the sequential error choice.
-            // An observed failure makes all later judgments unnecessary.
-            if position >= cutoff.load(Ordering::Relaxed) {
-                break;
-            }
-            match judge(new, existing).await {
-                Ok(None) => (),
-                Ok(Some(merged)) => return Ok(Some((position, merged))),
-                Err(error) => {
-                    cutoff.fetch_min(position, Ordering::Relaxed);
-                    return Err((position, error));
+    // Collect the lazy futures: a borrowing closure inside the stream would make it non-Send.
+    let jobs: Vec<_> = groups
+        .into_values()
+        .map(|positions| async move {
+            for (position, new, existing) in positions {
+                // Finish earlier actions to preserve the sequential error choice.
+                // An observed failure makes all later judgments unnecessary.
+                if position >= cutoff.load(Ordering::Relaxed) {
+                    break;
+                }
+                match judge(new, existing).await {
+                    Ok(None) => (),
+                    Ok(Some(merged)) => return Ok(Some((position, merged))),
+                    Err(error) => {
+                        cutoff.fetch_min(position, Ordering::Relaxed);
+                        return Err((position, error));
+                    }
                 }
             }
-        }
-        Ok(None)
-    });
-    let mut jobs = std::pin::pin!(jobs.buffer_unordered(4));
+            Ok(None)
+        })
+        .collect();
+    let mut jobs = stream::iter(jobs).buffer_unordered(4);
     let mut first_error = None;
     while let Some(result) = jobs.next().await {
         match result {
@@ -1572,7 +1582,7 @@ mod tests {
             let (writes, twins) = twin_fixture(count, repeated);
             let mut baseline = Vec::new();
             let mut candidate = Vec::new();
-            let judge = async |new: &str, existing: &str| calls.dedup(new, existing).await;
+            let judge = |new, existing| calls.dedup(new, existing);
             let mut expected = None;
             for trial in 0..7 {
                 for parallel in [trial % 2 == 0, trial % 2 != 0] {

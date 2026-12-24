@@ -21,7 +21,6 @@ use crate::{
     contract::{Routes, reference},
     error::{missing, validation},
     extract::{ApiJson, ApiQuery, BankPath},
-    http::local,
     query::TagQuery,
 };
 
@@ -33,50 +32,35 @@ pub(crate) fn register(routes: &mut Routes) {
 
 fn register_models(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::LIST_MODELS, list_models);
-    routes.endpoint(
-        &crate::contract::endpoints::CREATE_MODEL,
-        local(create_model),
-    );
+    routes.endpoint(&crate::contract::endpoints::CREATE_MODEL, create_model);
     routes.endpoint(&crate::contract::endpoints::SEARCH_MODELS, search_models);
     routes.endpoint(&crate::contract::endpoints::GET_MODEL, get_model);
-    routes.endpoint(
-        &crate::contract::endpoints::UPDATE_MODEL,
-        local(update_model),
-    );
-    routes.endpoint(
-        &crate::contract::endpoints::DELETE_MODEL,
-        local(delete_model),
-    );
+    routes.endpoint(&crate::contract::endpoints::UPDATE_MODEL, update_model);
+    routes.endpoint(&crate::contract::endpoints::DELETE_MODEL, delete_model);
     routes.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/history",
         model_history,
     );
-    routes.endpoint(
-        &crate::contract::endpoints::REFRESH_MODEL,
-        local(refresh_model),
-    );
+    routes.endpoint(&crate::contract::endpoints::REFRESH_MODEL, refresh_model);
     routes.post(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/dry-run-refresh",
-        local(dry_run_model),
+        dry_run_model,
     );
-    routes.endpoint(&crate::contract::endpoints::CLEAR_MODEL, local(clear_model));
+    routes.endpoint(&crate::contract::endpoints::CLEAR_MODEL, clear_model);
 }
 
 fn register_pages(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::PAGE_TREE, page_tree);
     routes.get("/v1/default/banks/{bank_id}/knowledge-base/tree", page_tree);
-    routes.endpoint(
-        &crate::contract::endpoints::CREATE_FOLDER,
-        local(create_folder),
-    );
+    routes.endpoint(&crate::contract::endpoints::CREATE_FOLDER, create_folder);
     routes.post(
         "/v1/default/banks/{bank_id}/knowledge-base/folders",
-        local(create_folder),
+        create_folder,
     );
-    routes.endpoint(&crate::contract::endpoints::CREATE_PAGE, local(create_page));
+    routes.endpoint(&crate::contract::endpoints::CREATE_PAGE, create_page);
     routes.post(
         "/v1/default/banks/{bank_id}/knowledge-base/pages",
-        local(create_page),
+        create_page,
     );
     routes.get("/v1/default/banks/{bank_id}/pages/export", export_pages);
     routes.get(
@@ -93,15 +77,15 @@ fn register_pages(routes: &mut Routes) {
         "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
         get_page,
     );
-    routes.endpoint(&crate::contract::endpoints::UPDATE_NODE, local(update_node));
+    routes.endpoint(&crate::contract::endpoints::UPDATE_NODE, update_node);
     routes.patch(
         "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        local(update_node),
+        update_node,
     );
-    routes.endpoint(&crate::contract::endpoints::DELETE_NODE, local(delete_node));
+    routes.endpoint(&crate::contract::endpoints::DELETE_NODE, delete_node);
     routes.delete(
         "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        local(delete_node),
+        delete_node,
     );
 }
 
@@ -112,7 +96,7 @@ fn register_directives(routes: &mut Routes) {
     );
     routes.endpoint(
         &crate::contract::endpoints::CREATE_DIRECTIVE,
-        local(create_directive),
+        create_directive,
     );
     routes.get(
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
@@ -120,11 +104,11 @@ fn register_directives(routes: &mut Routes) {
     );
     routes.patch(
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
-        local(update_directive),
+        update_directive,
     );
     routes.endpoint(
         &crate::contract::endpoints::DELETE_DIRECTIVE,
-        local(delete_directive),
+        delete_directive,
     );
 }
 

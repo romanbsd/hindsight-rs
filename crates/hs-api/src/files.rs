@@ -4,7 +4,6 @@ use crate::{
     contract::{AdmissionLane, Routes},
     error::missing,
     extract::BankPath,
-    http::local,
 };
 use axum::{
     Extension, Json,
@@ -24,7 +23,7 @@ use std::sync::Arc;
 pub(crate) fn register(routes: &mut Routes) {
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/files/retain",
-        local(upload),
+        upload,
         Some(AdmissionLane::Retain),
     );
     routes.get(

@@ -710,7 +710,7 @@ impl PgStore {
         id: MemoryId,
         edit: &UnitEdit,
     ) -> Result<MemoryUnit> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let ids = [id];
             let prior = get_units_in(tx, s, bank, &ids).await?.into_iter().next()
                 .ok_or_else(|| Error::NotFound("Memory does not exist in the bank".into()))?;
@@ -768,39 +768,38 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(DeleteOutcome::default());
         }
-        let outcome = self
-            .with_bank_commit(s, bank, async |tx| {
-                // D-066: a fact deletion invalidates concurrent document retain plans.
-                Self::queue_graph_victims_in(tx, s, bank, ids).await?;
-                crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
-                    s.qualify("observation_history")
-                )))
-                .bind(bank)
-                .bind(ids)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?;
-                let deleted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "WITH deleted AS (
+        let outcome = crate::bank_commit!(self, s, bank, async |tx| {
+            // D-066: a fact deletion invalidates concurrent document retain plans.
+            Self::queue_graph_victims_in(tx, s, bank, ids).await?;
+            crate::retain::invalidate_retain_observations(tx, s, bank, ids).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {} WHERE bank_id=$1 AND observation_id=ANY($2)",
+                s.qualify("observation_history")
+            )))
+            .bind(bank)
+            .bind(ids)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+            let deleted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "WITH deleted AS (
                    DELETE FROM {} WHERE bank_id=$1 AND id=ANY($2) RETURNING id,document_id
                  ), moved AS (
                    UPDATE {} SET updated_at=clock_timestamp() WHERE bank_id=$1
                    AND id IN (SELECT DISTINCT document_id FROM deleted)
                  )
                  SELECT id FROM deleted",
-                    s.qualify("memory_units"),
-                    s.qualify("documents")
-                )))
-                .bind(bank)
-                .bind(ids)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(db)?;
-                Ok(DeleteOutcome { deleted })
-            })
-            .await?;
+                s.qualify("memory_units"),
+                s.qualify("documents")
+            )))
+            .bind(bank)
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db)?;
+            Ok(DeleteOutcome { deleted })
+        })
+        .await?;
         if !outcome.deleted.is_empty()
             && let Err(error) = self.queue_retracted_mental_models(s, bank).await
         {
@@ -1030,7 +1029,7 @@ mod tests {
                         None
                     };
                     let mut elapsed = None;
-                    let rolled_back: Result<()> = store.with_bank_commit(&schema,"bank", async |tx| {
+                    let rolled_back: Result<()> = crate::bank_commit!(store, &schema,"bank", async |tx| {
                         let inside = Instant::now();
                         if let Some(encoded) = encoded {
                             store.insert_encoded_fact_batch(tx,&schema,encoded,&entities).await?;

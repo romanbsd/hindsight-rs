@@ -146,11 +146,10 @@ async fn migration_resumes_and_guards_old_model() {
     );
     let mut fact = hs_store::NewUnit::new("old vector".into(), hs_core::types::FactType::World);
     fact.embedding = Some(hs_store::Vector::from(vec![1., 0., 0.]));
-    let rejected = old
-        .with_bank_commit(&s, "b", async |tx| {
-            old.insert_facts_batch(tx, &s, "b", &[fact]).await
-        })
-        .await;
+    let rejected = hs_store::bank_commit!(old, &s, "b", async |tx| {
+        old.insert_facts_batch(tx, &s, "b", &[fact]).await
+    })
+    .await;
     assert!(matches!(rejected, Err(Error::Overloaded(_))));
     let fresh = PgStore::connect_with_embedding_model(&config, Some(&id))
         .await

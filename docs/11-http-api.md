@@ -146,8 +146,8 @@ CI enforces the allowlist and exercises the API on PostgreSQL 18; integration
 tests validate JSON responses against the reference independently (D-093).
 
 Admission controls cover retain, recall and reflect per the reference lanes.
-Request cancellation tracks the actual handler future, including the bounded
-LocalSet used for the bank transaction futures. Startup opens the model and
+Handlers, including those with bank transactions, are native Send futures: a client
+disconnect drops the handler future and rolls back an open transaction. Startup opens the model and
 storage resources, warms the reranker unless lazy initialization is configured,
 and optionally starts the embedded worker. The health readiness probe observes
 database availability and worker initialization, and reports pool acquisition latency separately. Configurable request limits,

@@ -785,12 +785,11 @@ async fn queued_noop_preserves_legacy_grounding_and_automatic_deferral() {
             .await
             .unwrap()
     );
-    let automatic = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            PgStore::enqueue_mental_model_refresh_in(tx, &s, "bank", "compiler", None, false).await
-        })
-        .await
-        .unwrap();
+    let automatic = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        PgStore::enqueue_mental_model_refresh_in(tx, &s, "bank", "compiler", None, false).await
+    })
+    .await
+    .unwrap();
     let job = store
         .claim_batch(&s, "worker", &["refresh_mental_model".into()], 1)
         .await
@@ -856,20 +855,12 @@ async fn assert_queued_delta_uses_deferred_grounding(
     )
     .await;
     script(provider,vec![recall(),document("Rust now builds workspaces."),json!({"operations":[{"op":"append_block","section_id":"compiler","text":"Rust now builds workspaces."}]})]).await;
-    let operation = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            PgStore::enqueue_mental_model_refresh_in(
-                tx,
-                &s,
-                "bank",
-                "compiler",
-                Some("delta"),
-                false,
-            )
+    let operation = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        PgStore::enqueue_mental_model_refresh_in(tx, &s, "bank", "compiler", Some("delta"), false)
             .await
-        })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let job = store
         .claim_batch(&s, "worker", &["refresh_mental_model".into()], 1)
         .await

@@ -787,12 +787,11 @@ mod tests {
                 unit
             })
             .collect();
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                store.insert_facts_batch(tx, &schema, "bank", &facts).await
-            })
-            .await
-            .unwrap();
+        hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+            store.insert_facts_batch(tx, &schema, "bank", &facts).await
+        })
+        .await
+        .unwrap();
         (store, name)
     }
 

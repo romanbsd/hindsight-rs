@@ -123,7 +123,7 @@ bank config for that scope (`_config_for_scope`). Glob matching with compiled `g
    Independent twins are adjudicated with at most four concurrent calls using the
    shared model permits. Competing writes for one twin follow action order and
    keep first-merge ownership (D-085).
-9. **Apply** inside `PgStore::with_bank_commit` (doc 02 §5), one transaction per batch:
+9. **Apply** inside `hs_store::bank_commit!` (doc 02 §5), one transaction per batch:
    history snapshot, update/create/delete, `source_memory_ids`, `proof_count`,
    `search_vector` (text only), mark facts `consolidated_at = now()`. Inside the lock,
    compare the `updated_at` of the batch's source facts and of the observations it read

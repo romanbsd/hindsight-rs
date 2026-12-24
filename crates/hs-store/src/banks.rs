@@ -182,7 +182,7 @@ impl PgStore {
         bank: &str,
         defaults: &BankDefaults,
     ) -> Result<(Bank, bool)> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             self.ensure_bank_in(tx, s, bank, defaults).await
         })
         .await
@@ -395,7 +395,7 @@ impl PgStore {
     ///
     /// Returns `NotFound` for an unknown bank and propagates database errors.
     pub async fn update_bank(&self, s: &Schema<'_>, bank: &str, patch: &BankPatch) -> Result<Bank> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let banks = s.qualify("banks");
             let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {banks} SET name = CASE WHEN $2 THEN $3 ELSE name END,
@@ -441,7 +441,7 @@ impl PgStore {
     /// # Errors
     /// Propagates database errors.
     pub async fn delete_bank_counted(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let banks = s.qualify("banks");
             let id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT internal_id FROM {banks} WHERE bank_id = $1 FOR UPDATE"
@@ -665,7 +665,7 @@ impl PgStore {
         bank: &str,
         overrides: &JsonObject,
     ) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             set_overrides(tx, s, bank, overrides).await
         })
         .await
@@ -791,7 +791,7 @@ impl PgStore {
                 "A bank cannot be an alias of itself".into(),
             ));
         }
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let aliases = s.qualify("bank_aliases");
             let banks = s.qualify("banks");
             if bank_identity_in(tx, s, bank, false).await?.is_none() {
@@ -831,7 +831,7 @@ impl PgStore {
         alias: &str,
         primary: bool,
     ) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             set_primary_alias(tx, s, bank, alias, primary).await
         })
         .await
@@ -841,7 +841,7 @@ impl PgStore {
     /// # Errors
     /// Returns `NotFound` for an unknown alias, or database errors.
     pub async fn delete_bank_alias(&self, s: &Schema<'_>, bank: &str, alias: &str) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let aliases = s.qualify("bank_aliases");
             let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {aliases} WHERE alias=$1 AND bank_id=$2"

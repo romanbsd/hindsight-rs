@@ -563,50 +563,47 @@ impl MemoryEngine {
             .iter()
             .map(|(source, _)| source.document_id.clone())
             .collect();
-        let transaction = self
-            .store
-            .with_bank_commit(&s, bank, async |tx| {
-                let (mut accepted, mut unchanged, mut retired) =
-                    (Vec::new(), Vec::new(), Vec::new());
-                let sources: Vec<_> = prepared.iter().map(|(source, _)| source).collect();
-                let registration =
-                    PgStore::register_knowledge_sources_in(tx, &s, bank, &sources, &ctx).await?;
-                if !cloud {
-                    let files: Vec<_> = prepared
-                        .iter()
-                        .zip(&registration)
-                        .filter(|(_, (changed, _))| *changed)
-                        .map(|((source, bytes), _)| (source.storage_key.as_str(), bytes.as_ref()))
-                        .collect();
-                    PgStore::put_files_in(tx, &s, &files).await?;
-                }
-                for ((source, _), (changed, old)) in prepared.into_iter().zip(registration) {
-                    if changed {
-                        retired.extend(old);
-                        accepted.push(source);
-                    } else {
-                        unchanged.push(source.document_id);
-                        if cloud {
-                            retired.push(source.storage_key);
-                        }
+        let transaction = hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            let (mut accepted, mut unchanged, mut retired) = (Vec::new(), Vec::new(), Vec::new());
+            let sources: Vec<_> = prepared.iter().map(|(source, _)| source).collect();
+            let registration =
+                PgStore::register_knowledge_sources_in(tx, &s, bank, &sources, &ctx).await?;
+            if !cloud {
+                let files: Vec<_> = prepared
+                    .iter()
+                    .zip(&registration)
+                    .filter(|(_, (changed, _))| *changed)
+                    .map(|((source, bytes), _)| (source.storage_key.as_str(), bytes.as_ref()))
+                    .collect();
+                PgStore::put_files_in(tx, &s, &files).await?;
+            }
+            for ((source, _), (changed, old)) in prepared.into_iter().zip(registration) {
+                if changed {
+                    retired.extend(old);
+                    accepted.push(source);
+                } else {
+                    unchanged.push(source.document_id);
+                    if cloud {
+                        retired.push(source.storage_key);
                     }
                 }
-                if cloud {
-                    PgStore::queue_cloud_cleanup_in(tx, &s, bank, &retired).await?;
-                } else {
-                    PgStore::retire_knowledge_files_in(tx, &s, bank, &retired).await?;
-                }
-                let operations = if asynchronous && !accepted.is_empty() {
-                    let parent = Uuid::new_v4();
-                    let tasks = batch_tasks(&accepted, &settings, &self.config)?;
-                    PgStore::insert_knowledge_batch_in(tx, &s, bank, parent, &tasks).await?;
-                    vec![parent; accepted.len()]
-                } else {
-                    Vec::new()
-                };
-                Ok((accepted, unchanged, operations))
-            })
-            .await;
+            }
+            if cloud {
+                PgStore::queue_cloud_cleanup_in(tx, &s, bank, &retired).await?;
+            } else {
+                PgStore::retire_knowledge_files_in(tx, &s, bank, &retired).await?;
+            }
+            let operations = if asynchronous && !accepted.is_empty() {
+                let parent = Uuid::new_v4();
+                let tasks = batch_tasks(&accepted, &settings, &self.config)?;
+                PgStore::insert_knowledge_batch_in(tx, &s, bank, parent, &tasks).await?;
+                vec![parent; accepted.len()]
+            } else {
+                Vec::new()
+            };
+            Ok((accepted, unchanged, operations))
+        })
+        .await;
         let (accepted, unchanged, operations) = match transaction {
             Ok(value) => value,
             Err(error) => {

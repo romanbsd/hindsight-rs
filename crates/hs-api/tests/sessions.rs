@@ -344,18 +344,17 @@ async fn watcher_checks_once_delivers_until_ack_and_records_feedback() {
     )
     .await;
     let schema = Schema::new(&f.schema).unwrap();
-    f.store
-        .with_bank_commit(&schema, "live", async |tx| {
-            let observation = hs_store::NewUnit::new(
-                "The team decided the parser must use binary units.".into(),
-                hs_core::types::FactType::Observation,
-            );
-            f.store
-                .insert_facts_batch(tx, &schema, "live", &[observation])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(f.store, &schema, "live", async |tx| {
+        let observation = hs_store::NewUnit::new(
+            "The team decided the parser must use binary units.".into(),
+            hs_core::types::FactType::Observation,
+        );
+        f.store
+            .insert_facts_batch(tx, &schema, "live", &[observation])
+            .await
+    })
+    .await
+    .unwrap();
     let turn = json!({"session":{"document":false,"thoughts":true},"messages":[{"id":"a","role":"user","content":"Please implement the parser for these units"}]});
     let initial = request(&f, Method::POST, "/sessions/s", Some(turn.clone())).await;
     assert_eq!(initial["checking"], true);
@@ -461,18 +460,17 @@ async fn empty_bank_and_confident_decision_gate_abstain_without_llm() {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            f.store
-                .with_bank_commit(&schema, "live", async |tx| {
-                    let obs = hs_store::NewUnit::new(
-                        "The parser configuration for this project allows a binary option.".into(),
-                        hs_core::types::FactType::Observation,
-                    );
-                    f.store
-                        .insert_facts_batch(tx, &schema, "live", &[obs])
-                        .await
-                })
-                .await
-                .unwrap();
+            hs_store::bank_commit!(f.store, &schema, "live", async |tx| {
+                let obs = hs_store::NewUnit::new(
+                    "The parser configuration for this project allows a binary option.".into(),
+                    hs_core::types::FactType::Observation,
+                );
+                f.store
+                    .insert_facts_batch(tx, &schema, "live", &[obs])
+                    .await
+            })
+            .await
+            .unwrap();
             request(&f, Method::POST, "/sessions/decision", Some(turn)).await;
             loop {
                 let d = request(&f, Method::GET, "/sessions/decision", None).await;

@@ -15,30 +15,26 @@ use crate::{
     contract::Routes,
     error::missing,
     extract::{ApiJson, ApiQuery, BankPath},
-    http::local,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 
 pub(super) fn register(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::LIST_DOCUMENTS, list);
     routes.endpoint(&crate::contract::endpoints::GET_DOCUMENT, get);
-    routes.endpoint(&crate::contract::endpoints::DELETE_DOCUMENT, local(delete));
-    routes.endpoint(&crate::contract::endpoints::UPDATE_DOCUMENT, local(update));
+    routes.endpoint(&crate::contract::endpoints::DELETE_DOCUMENT, delete);
+    routes.endpoint(&crate::contract::endpoints::UPDATE_DOCUMENT, update);
     routes.get(
         "/v1/default/banks/{bank_id}/documents/{document_id}/history",
         history,
     );
-    routes.post(
-        "/v1/default/banks/{bank_id}/documents/delete",
-        local(bulk_delete),
-    );
+    routes.post("/v1/default/banks/{bank_id}/documents/delete", bulk_delete);
     routes.get(
         "/v1/default/banks/{bank_id}/documents/{document_id}/chunks",
         chunks,
     );
     routes.post(
         "/v1/default/banks/{bank_id}/documents/{document_id}/reprocess",
-        local(reprocess),
+        reprocess,
     );
     routes.get("/v1/default/chunks/{chunk_id}", chunk);
 }

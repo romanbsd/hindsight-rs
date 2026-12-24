@@ -332,15 +332,8 @@ impl Worker {
     /// Run until cancellation, recovering prior owned claims and draining on shutdown.
     /// # Errors
     /// Propagates unrecoverable ownership, execution bookkeeping or storage failures.
-    pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        // D-090: bank-transaction futures are driven concurrently on this local task set.
-        tokio::task::LocalSet::new()
-            .run_until(self.run_local(shutdown))
-            .await
-    }
-
     #[allow(clippy::too_many_lines)] // Keep claim, drain and lease release in one lifecycle.
-    async fn run_local(&self, shutdown: CancellationToken) -> Result<()> {
+    pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
         let store = &self.engine.store;
         let mut lease = store
             .try_worker_identity_lease(&self.id)
@@ -361,7 +354,7 @@ impl Worker {
         let background_stop = CancellationToken::new();
         let (wake_tx, mut wake_rx) = mpsc::channel(WAKE_CAPACITY);
         let listener = tokio::spawn(listen(store.clone(), wake_tx, background_stop.clone()));
-        let maintenance = tokio::task::spawn_local(maintenance::run(
+        let maintenance = tokio::spawn(maintenance::run(
             self.engine.clone(),
             self.schemas.clone(),
             background_stop.clone(),
@@ -664,7 +657,7 @@ impl Worker {
                 .entry(schema.clone())
                 .or_default()
                 .insert(stamp, cancel.clone());
-            state.tasks.spawn_local(async move {
+            state.tasks.spawn(async move {
                 let result = Box::pin(execute_claim(
                     &engine, &sender, kind, &schema, &row, claim, cancel,
                 ))

@@ -9,7 +9,6 @@ mod extract;
 mod files;
 mod http;
 mod knowledge;
-mod local;
 pub mod mcp;
 mod memory;
 mod metrics;

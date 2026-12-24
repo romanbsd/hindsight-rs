@@ -3,7 +3,6 @@ use crate::{
     ApiError, ApiResult, AppState,
     contract::{AdmissionLane, Routes},
     extract::{ApiJson, ApiQuery, BankPath, PathParams, ResolvedBank},
-    http::local,
     operations,
 };
 use axum::{
@@ -29,20 +28,20 @@ macro_rules! path {
     };
 }
 pub(crate) fn register(routes: &mut Routes) {
-    routes.post(BASE, local(create));
+    routes.post(BASE, create);
     routes.get(BASE, list);
     routes.get(path!("/{bank_id}"), get);
-    routes.delete(path!("/{bank_id}"), local(delete));
-    routes.get(path!("/{bank_id}/config"), local(get_config));
-    routes.patch(path!("/{bank_id}/config"), local(update_config));
-    routes.delete(path!("/{bank_id}/config"), local(reset_config));
+    routes.delete(path!("/{bank_id}"), delete);
+    routes.get(path!("/{bank_id}/config"), get_config);
+    routes.patch(path!("/{bank_id}/config"), update_config);
+    routes.delete(path!("/{bank_id}/config"), reset_config);
     routes.get(path!("/{bank_id}/stats/timeseries"), timeseries);
     routes.post_multipart(
         path!("/{bank_id}/files/ingest"),
-        local(ingest_files),
+        ingest_files,
         Some(AdmissionLane::Retain),
     );
-    routes.post(path!("/{bank_id}/ingest"), local(ingest_text));
+    routes.post(path!("/{bank_id}/ingest"), ingest_text);
     routes.get(path!("/{bank_id}/documents"), documents);
     routes.get(path!("/{bank_id}/documents/{document_id}/file"), file);
     routes.get(
@@ -50,26 +49,23 @@ pub(crate) fn register(routes: &mut Routes) {
         media,
     );
     routes.get(path!("/{bank_id}/documents/{document_id}"), document);
-    routes.delete(
-        path!("/{bank_id}/documents/{document_id}"),
-        local(delete_document),
-    );
+    routes.delete(path!("/{bank_id}/documents/{document_id}"), delete_document);
     routes.get(path!("/{bank_id}/operations"), list_operations);
     routes.get(path!("/{bank_id}/operations/{operation_id}"), get_operation);
     routes.delete(
         path!("/{bank_id}/operations/{operation_id}"),
-        local(cancel_operation),
+        cancel_operation,
     );
     routes.post(
         path!("/{bank_id}/operations/{operation_id}/retry"),
-        local(retry_operation),
+        retry_operation,
     );
     routes.delete(
         path!("/{bank_id}/operations/{operation_id}/delete"),
-        local(delete_operation),
+        delete_operation,
     );
     routes.get(path!("/{bank_id}/tags"), tags);
-    routes.post(path!("/{bank_id}/search"), local(search));
+    routes.post(path!("/{bank_id}/search"), search);
 }
 
 struct KnowledgePath(BankPath);

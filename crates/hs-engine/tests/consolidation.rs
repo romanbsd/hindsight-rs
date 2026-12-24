@@ -395,19 +395,18 @@ async fn manual_fanout_coalescing_followup_and_shared_scope_are_isolated() {
     )
     .await;
     let schema = schema(&ctx);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut observation =
-                NewUnit::new("private scoped observation".into(), FactType::Observation);
-            observation.tags = vec!["private".into()];
-            observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            store
-                .insert_observation(tx, &schema, "bank", &observation)
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut observation =
+            NewUnit::new("private scoped observation".into(), FactType::Observation);
+        observation.tags = vec!["private".into()];
+        observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        store
+            .insert_observation(tx, &schema, "bank", &observation)
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_coalesced_manual(&engine, &store, &ctx).await;
     let (first, old) = run(&engine, &store, &ctx).await;
     assert_eq!(
@@ -505,19 +504,17 @@ async fn semantic_dedup_folds_into_twin_and_source_edit_invalidates_evidence() {
     // A different emitted sentence forces the focused adjudication instead of the exact-text guard.
     let schema = schema(&ctx);
     let prior = observations(&store, &ctx, &[]).await.remove(0);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut observation =
-                NewUnit::new("Rust is used on Linux.".into(), FactType::Observation);
-            observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            observation.source_memory_ids = ids.clone();
-            store
-                .update_observation(tx, &schema, "bank", prior.id, &observation)
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut observation = NewUnit::new("Rust is used on Linux.".into(), FactType::Observation);
+        observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        observation.source_memory_ids = ids.clone();
+        store
+            .update_observation(tx, &schema, "bank", prior.id, &observation)
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let other = retain(
         &engine,
         &ctx,
@@ -694,24 +691,23 @@ async fn provider_outage_is_persisted_and_exhausted_at_the_configured_bound() {
 }
 
 async fn seed_observations(store: &PgStore, schema: &Schema<'_>, scope: &[String]) -> MemoryId {
-    store
-        .with_bank_commit(schema, "bank", async |tx| {
-            for (text, vector, tags) in [
-                ("Rust language", vec![1., 0., 0.], scope.to_vec()),
-                ("Python language", vec![0., 1., 0.], scope.to_vec()),
-                ("Rust private", vec![1., 0., 0.], vec!["private".into()]),
-            ] {
-                let mut obs = NewUnit::new(text.into(), FactType::Observation);
-                obs.embedding = Some(Vector::from(vector));
-                obs.tags = tags;
-                store.insert_observation(tx, schema, "bank", &obs).await?;
-            }
-            let mut obs = NewUnit::new("Global language".into(), FactType::Observation);
-            obs.embedding = Some(Vector::from(vec![1., 0., 0.]));
-            store.insert_observation(tx, schema, "bank", &obs).await
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(store, schema, "bank", async |tx| {
+        for (text, vector, tags) in [
+            ("Rust language", vec![1., 0., 0.], scope.to_vec()),
+            ("Python language", vec![0., 1., 0.], scope.to_vec()),
+            ("Rust private", vec![1., 0., 0.], vec!["private".into()]),
+        ] {
+            let mut obs = NewUnit::new(text.into(), FactType::Observation);
+            obs.embedding = Some(Vector::from(vector));
+            obs.tags = tags;
+            store.insert_observation(tx, schema, "bank", &obs).await?;
+        }
+        let mut obs = NewUnit::new("Global language".into(), FactType::Observation);
+        obs.embedding = Some(Vector::from(vec![1., 0., 0.]));
+        store.insert_observation(tx, schema, "bank", &obs).await
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -968,17 +964,16 @@ async fn large_prompt_and_reply_use_the_shared_cpu_workers() {
         .ensure_bank(&schema, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    let id = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut fact = NewUnit::new("large source ".repeat(26_000), FactType::World);
-            fact.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            let ids = store
-                .insert_facts_batch(tx, &schema, "bank", &[fact])
-                .await?;
-            Ok(ids[0])
-        })
-        .await
-        .unwrap();
+    let id = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut fact = NewUnit::new("large source ".repeat(26_000), FactType::World);
+        fact.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        let ids = store
+            .insert_facts_batch(tx, &schema, "bank", &[fact])
+            .await?;
+        Ok(ids[0])
+    })
+    .await
+    .unwrap();
     engine
         .submit_consolidation(
             "bank",
@@ -1023,26 +1018,24 @@ async fn observation_edit_during_completion_triggers_a_fresh_pass() {
     let mut obs = NewUnit::new("Original observation".into(), FactType::Observation);
     obs.source_memory_ids = vec![fact];
     obs.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-    let id = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store.insert_observation(tx, &schema, "bank", &obs).await
-        })
-        .await
-        .unwrap();
+    let id = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store.insert_observation(tx, &schema, "bank", &obs).await
+    })
+    .await
+    .unwrap();
     let ((outcome, _), ()) = tokio::join!(run(&engine, &store, &ctx), async {
         tokio::time::timeout(std::time::Duration::from_secs(5), notified.notified())
             .await
             .unwrap();
         let mut edited = obs.clone();
         edited.text = "Curated observation".into();
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                store
-                    .update_observation(tx, &schema, "bank", id, &edited)
-                    .await
-            })
-            .await
-            .unwrap();
+        hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+            store
+                .update_observation(tx, &schema, "bank", id, &edited)
+                .await
+        })
+        .await
+        .unwrap();
     });
     assert_eq!(
         (outcome.updated, outcome.consolidated, outcome.more),
@@ -1117,17 +1110,16 @@ async fn document_delete_removes_derived_observation_and_requeues_surviving_evid
     .await;
     let schema = schema(&ctx);
     let facts = store.get_units(&schema, "bank", &ids).await.unwrap();
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut obs = NewUnit::new("Both sources".into(), FactType::Observation);
-            obs.source_memory_ids = ids.clone();
-            obs.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            store.insert_observation(tx, &schema, "bank", &obs).await?;
-            store.mark_consolidated(tx, &schema, "bank", &ids).await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut obs = NewUnit::new("Both sources".into(), FactType::Observation);
+        obs.source_memory_ids = ids.clone();
+        obs.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        store.insert_observation(tx, &schema, "bank", &obs).await?;
+        store.mark_consolidated(tx, &schema, "bank", &ids).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         store
             .delete_document(&schema, "bank", facts[0].document_id.as_deref().unwrap())
@@ -1154,17 +1146,16 @@ async fn scoped_reconciler_recovers_unqueued_facts_without_duplicate_jobs() {
         .ensure_bank(&schema, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut fact = NewUnit::new("Recovery fact".into(), FactType::World);
-            fact.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            store
-                .insert_facts_batch(tx, &schema, "bank", &[fact])
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut fact = NewUnit::new("Recovery fact".into(), FactType::World);
+        fact.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        store
+            .insert_facts_batch(tx, &schema, "bank", &[fact])
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(engine.reconcile_consolidations(&ctx).await.unwrap(), 1);
     assert_eq!(engine.reconcile_consolidations(&ctx).await.unwrap(), 0);
     let task = store
@@ -1199,16 +1190,15 @@ async fn scoped_round_respects_remaining_capacity_and_leaves_other_scopes_pendin
     )
     .await;
     let schema = schema(&ctx);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut obs = NewUnit::new("Existing observation".into(), FactType::Observation);
-            obs.tags = vec!["a".into()];
-            obs.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            store.insert_observation(tx, &schema, "bank", &obs).await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut obs = NewUnit::new("Existing observation".into(), FactType::Observation);
+        obs.tags = vec!["a".into()];
+        obs.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        store.insert_observation(tx, &schema, "bank", &obs).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     engine
         .submit_consolidation(
             "bank",
@@ -1240,25 +1230,24 @@ async fn seed_two_observations(
     schema: &Schema<'_>,
     ids: &[MemoryId],
 ) -> (MemoryId, MemoryId) {
-    store
-        .with_bank_commit(schema, "bank", async |tx| {
-            let mut first = NewUnit::new("Original A".into(), FactType::Observation);
-            first.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            first.source_memory_ids = vec![ids[0]];
-            let mut second = NewUnit::new("Original B".into(), FactType::Observation);
-            second.embedding = Some(Vector::from(vec![0.99, 0.15, 0.]));
-            second.source_memory_ids = vec![ids[1]];
-            let first = store.insert_observation(tx, schema, "bank", &first).await?;
-            let second = store
-                .insert_observation(tx, schema, "bank", &second)
-                .await?;
-            store
-                .mark_consolidated(tx, schema, "bank", &ids[..2])
-                .await?;
-            Ok((first, second))
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(store, schema, "bank", async |tx| {
+        let mut first = NewUnit::new("Original A".into(), FactType::Observation);
+        first.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        first.source_memory_ids = vec![ids[0]];
+        let mut second = NewUnit::new("Original B".into(), FactType::Observation);
+        second.embedding = Some(Vector::from(vec![0.99, 0.15, 0.]));
+        second.source_memory_ids = vec![ids[1]];
+        let first = store.insert_observation(tx, schema, "bank", &first).await?;
+        let second = store
+            .insert_observation(tx, schema, "bank", &second)
+            .await?;
+        store
+            .mark_consolidated(tx, schema, "bank", &ids[..2])
+            .await?;
+        Ok((first, second))
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1382,12 +1371,11 @@ async fn concurrent_scope_insert_replans_before_exceeding_capacity() {
         let mut row = NewUnit::new("Concurrent observation".into(), FactType::Observation);
         row.tags = vec!["topic".into()];
         row.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-        store
-            .with_bank_commit(&s, "bank", async |tx| {
-                store.insert_observation(tx, &s, "bank", &row).await
-            })
-            .await
-            .unwrap()
+        hs_store::bank_commit!(store, &s, "bank", async |tx| {
+            store.insert_observation(tx, &s, "bank", &row).await
+        })
+        .await
+        .unwrap()
     });
     // D-085: the commit must recheck capacity after the unlocked model call.
     assert_eq!(
@@ -1433,34 +1421,32 @@ async fn budgeted_evidence_keeps_whole_sources_and_repeated_proof() {
     )
     .await;
     let schema = schema(&ctx);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut evidence = vec![
-                NewUnit::new("Shared small evidence".into(), FactType::World),
-                NewUnit::new("Oversized evidence marker ".repeat(1000), FactType::World),
-                NewUnit::new("a".repeat(15000), FactType::World),
-            ];
-            evidence.extend(
-                (0..19).map(|i| NewUnit::new(format!("Additional evidence {i}"), FactType::World)),
-            );
-            let ids = store
-                .insert_facts_batch(tx, &schema, "bank", &evidence)
-                .await?;
-            store.mark_consolidated(tx, &schema, "bank", &ids).await?;
-            let mut left = NewUnit::new("First related observation".into(), FactType::Observation);
-            left.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            left.source_memory_ids = ids.clone();
-            let mut right =
-                NewUnit::new("Second related observation".into(), FactType::Observation);
-            right.embedding = left.embedding.clone();
-            right.source_memory_ids = ids;
-            store
-                .insert_observations(tx, &schema, "bank", &[left, right])
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut evidence = vec![
+            NewUnit::new("Shared small evidence".into(), FactType::World),
+            NewUnit::new("Oversized evidence marker ".repeat(1000), FactType::World),
+            NewUnit::new("a".repeat(15000), FactType::World),
+        ];
+        evidence.extend(
+            (0..19).map(|i| NewUnit::new(format!("Additional evidence {i}"), FactType::World)),
+        );
+        let ids = store
+            .insert_facts_batch(tx, &schema, "bank", &evidence)
+            .await?;
+        store.mark_consolidated(tx, &schema, "bank", &ids).await?;
+        let mut left = NewUnit::new("First related observation".into(), FactType::Observation);
+        left.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        left.source_memory_ids = ids.clone();
+        let mut right = NewUnit::new("Second related observation".into(), FactType::Observation);
+        right.embedding = left.embedding.clone();
+        right.source_memory_ids = ids;
+        store
+            .insert_observations(tx, &schema, "bank", &[left, right])
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let (outcome, _) = run(&engine, &store, &ctx).await;
     assert_eq!(
         (outcome.consolidated, outcome.created, outcome.updated),
@@ -1498,33 +1484,32 @@ async fn zero_evidence_budget_preserves_empty_sources_and_proof_counts() {
     )
     .await;
     let schema = schema(&ctx);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let mut empty = NewUnit::new(String::new(), FactType::World);
-            empty.mentioned_at = Some("2024-02-03T04:05:00Z".parse().unwrap());
-            let ids = store
-                .insert_facts_batch(
-                    tx,
-                    &schema,
-                    "bank",
-                    &[
-                        empty,
-                        NewUnit::new("Nonempty source evidence".into(), FactType::World),
-                        NewUnit::new(" ".into(), FactType::World),
-                    ],
-                )
-                .await?;
-            store.mark_consolidated(tx, &schema, "bank", &ids).await?;
-            let mut observation = NewUnit::new("Related observation".into(), FactType::Observation);
-            observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            observation.source_memory_ids = ids;
-            store
-                .insert_observation(tx, &schema, "bank", &observation)
-                .await?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let mut empty = NewUnit::new(String::new(), FactType::World);
+        empty.mentioned_at = Some("2024-02-03T04:05:00Z".parse().unwrap());
+        let ids = store
+            .insert_facts_batch(
+                tx,
+                &schema,
+                "bank",
+                &[
+                    empty,
+                    NewUnit::new("Nonempty source evidence".into(), FactType::World),
+                    NewUnit::new(" ".into(), FactType::World),
+                ],
+            )
+            .await?;
+        store.mark_consolidated(tx, &schema, "bank", &ids).await?;
+        let mut observation = NewUnit::new("Related observation".into(), FactType::Observation);
+        observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        observation.source_memory_ids = ids;
+        store
+            .insert_observation(tx, &schema, "bank", &observation)
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let (outcome, _) = run(&engine, &store, &ctx).await;
     assert_eq!(
         (outcome.consolidated, outcome.created, outcome.updated),
@@ -1558,28 +1543,26 @@ async fn dedup_checks_a_hidden_twin_and_reuses_the_fresh_write_embedding() {
     )
     .await[0];
     let s = schema(&ctx);
-    let (prior, twin) = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            let source = store
-                .insert_facts_batch(
-                    tx,
-                    &s,
-                    "bank",
-                    &[NewUnit::new("Earlier evidence".into(), FactType::World)],
-                )
-                .await?[0];
-            store.mark_consolidated(tx, &s, "bank", &[source]).await?;
-            let mut observation =
-                NewUnit::new("Hidden semantic twin".into(), FactType::Observation);
-            observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
-            observation.source_memory_ids = vec![source];
-            let id = store
-                .insert_observation(tx, &s, "bank", &observation)
-                .await?;
-            Ok((source, id))
-        })
-        .await
-        .unwrap();
+    let (prior, twin) = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        let source = store
+            .insert_facts_batch(
+                tx,
+                &s,
+                "bank",
+                &[NewUnit::new("Earlier evidence".into(), FactType::World)],
+            )
+            .await?[0];
+        store.mark_consolidated(tx, &s, "bank", &[source]).await?;
+        let mut observation = NewUnit::new("Hidden semantic twin".into(), FactType::Observation);
+        observation.embedding = Some(Vector::from(vec![1., 0.1, 0.]));
+        observation.source_memory_ids = vec![source];
+        let id = store
+            .insert_observation(tx, &s, "bank", &observation)
+            .await?;
+        Ok((source, id))
+    })
+    .await
+    .unwrap();
     let before = calls.load(Ordering::Relaxed);
     let query_before = query_calls.load(Ordering::Relaxed);
     let (outcome, _) = run(&engine, &store, &ctx).await;
@@ -1859,12 +1842,11 @@ async fn doc17_manual_request_joins_processing_sweep_without_losing_continuation
             .unwrap(),
         (id, true)
     );
-    let successor = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            PgStore::enqueue_consolidation_in(tx, &schema, "bank", &task).await
-        })
-        .await
-        .unwrap();
+    let successor = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        PgStore::enqueue_consolidation_in(tx, &schema, "bank", &task).await
+    })
+    .await
+    .unwrap();
     assert_ne!(successor, id);
     clean(&store, &ctx).await;
 }

@@ -699,16 +699,15 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
         &["team"],
     )
     .await;
-    let observation = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            let mut unit = NewUnit::new("The compiler is Rust.".into(), FactType::Observation);
-            unit.embedding = Some(Vector::from(vec![1., 0., 0.]));
-            unit.source_memory_ids = vec![source];
-            unit.tags = vec!["team".into()];
-            store.insert_observation(tx, &s, "bank", &unit).await
-        })
-        .await
-        .unwrap();
+    let observation = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        let mut unit = NewUnit::new("The compiler is Rust.".into(), FactType::Observation);
+        unit.embedding = Some(Vector::from(vec![1., 0., 0.]));
+        unit.source_memory_ids = vec![source];
+        unit.tags = vec!["team".into()];
+        store.insert_observation(tx, &s, "bank", &unit).await
+    })
+    .await
+    .unwrap();
     let mut req = request("Compiler");
     req.include.tool_calls.as_mut().unwrap().output = false;
     req.tags = Some(vec!["team".into()]);
@@ -1535,14 +1534,13 @@ async fn batched_reflect_reads_preserve_visibility_and_deduplicate_sources() {
     visible.tags = vec!["shared".into()];
     let mut hidden = visible.clone();
     hidden.tags = vec!["private".into()];
-    let ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store
-                .insert_facts_batch(tx, &s, "bank", &[visible, hidden])
-                .await
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store
+            .insert_facts_batch(tx, &s, "bank", &[visible, hidden])
+            .await
+    })
+    .await
+    .unwrap();
     let filter = TagFilter {
         tags: vec!["shared".into()],
         mode: TagsMatch::AnyStrict,

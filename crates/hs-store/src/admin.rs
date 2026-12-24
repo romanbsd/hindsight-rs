@@ -157,7 +157,7 @@ impl PgStore {
             crate::files::attachment_reference(s, "a"),
             s.qualify("async_operations")
         );
-        self.with_bank_commit(s,bank,async|tx|{
+        crate::bank_commit!(self, s,bank,async|tx|{
             let rows:Vec<(Uuid,Option<Vec<Uuid>>)>=sqlx::query_as(sqlx::AssertSqlSafe(orphan_sql.clone())).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             result.orphan_observations=u64::try_from(rows.len()).map_err(anyhow::Error::from)?;
             if !dry&&!rows.is_empty(){

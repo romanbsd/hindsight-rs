@@ -833,9 +833,8 @@ async fn attachment_write_case(
     let mut elapsed = Duration::ZERO;
     let mut bytes = 0;
     for _ in 0..4 {
-        let (duration, transmitted) = f
-            .store
-            .with_bank_commit(&schema, "file-test", async |tx| {
+        let (duration, transmitted) =
+            hs_store::bank_commit!(f.store, &schema, "file-test", async |tx| {
                 // Observe the actual missing-key state outside the timed path; both
                 // arms share this read so neither benefits over the other.
                 let states = PgStore::attachment_write_states_in(tx, &schema, &refs).await?;
@@ -1084,24 +1083,22 @@ async fn native_attachment_batch_repairs_original_key_and_rejects_collisions() {
         kind: "image".into(),
         filename: None,
     };
-    f.store
-        .with_bank_commit(&schema, "file-test", async |tx| {
-            PgStore::ensure_native_attachments_in(tx, &schema, &[(&record, b"hello")]).await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(f.store, &schema, "file-test", async |tx| {
+        PgStore::ensure_native_attachments_in(tx, &schema, &[(&record, b"hello")]).await
+    })
+    .await
+    .unwrap();
     f.store
         .delete_file(&schema, &record.storage_key)
         .await
         .unwrap();
     let mut repeated = record.clone();
     repeated.storage_key = format!("{}/alternate", record.storage_key);
-    f.store
-        .with_bank_commit(&schema, "file-test", async |tx| {
-            PgStore::ensure_native_attachments_in(tx, &schema, &[(&repeated, b"hello")]).await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(f.store, &schema, "file-test", async |tx| {
+        PgStore::ensure_native_attachments_in(tx, &schema, &[(&repeated, b"hello")]).await
+    })
+    .await
+    .unwrap();
     assert_eq!(
         f.store
             .get_file(&schema, &record.storage_key)
@@ -1135,13 +1132,11 @@ async fn native_attachment_batch_repairs_original_key_and_rejects_collisions() {
         &collision.document_id,
         &collision.attachment_hash,
     );
-    let error = f
-        .store
-        .with_bank_commit(&schema, "file-test", async |tx| {
-            PgStore::ensure_native_attachments_in(tx, &schema, &[(&collision, b"wrong")]).await
-        })
-        .await
-        .unwrap_err();
+    let error = hs_store::bank_commit!(f.store, &schema, "file-test", async |tx| {
+        PgStore::ensure_native_attachments_in(tx, &schema, &[(&collision, b"wrong")]).await
+    })
+    .await
+    .unwrap_err();
     assert!(matches!(error, Error::Conflict(_)));
     assert!(
         f.store

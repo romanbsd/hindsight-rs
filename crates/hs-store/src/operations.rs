@@ -193,7 +193,7 @@ impl PgStore {
         bank: &str,
         operation: &NewOperation,
     ) -> Result<AsyncOperation> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::insert_operation_in(tx, s, bank, operation).await
         })
         .await
@@ -466,7 +466,7 @@ impl PgStore {
             }
         };
         let expected = claimed_at.map(to_pg_time).transpose()?;
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let table=s.qualify("async_operations");
             let parent:Option<Option<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status=$4,result_metadata=result_metadata || $5::jsonb,error_message=$6,
                 next_retry_at=$7,retry_count=retry_count+CASE WHEN $8 THEN 1 ELSE 0 END,
@@ -567,7 +567,7 @@ impl PgStore {
         bank: &str,
         id: OperationId,
     ) -> Result<bool> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let table=s.qualify("async_operations");
             let row=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='cancelled',next_retry_at=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND status IN ('pending','processing') RETURNING operation_type,result_metadata->>'parent_operation_id' AS parent_id,result_metadata @> '{{\"is_parent\":true}}'::jsonb AS is_parent")))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
@@ -591,7 +591,7 @@ impl PgStore {
         bank: &str,
         id: OperationId,
     ) -> Result<bool> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let table = s.qualify("async_operations");
             let reset = "SET status='pending',worker_id=NULL,claimed_at=NULL,next_retry_at=NULL,retry_count=0,error_message=NULL,completed_at=NULL,updated_at=clock_timestamp()";
             let retryable = "task_payload IS NOT NULL AND (status IN ('failed','cancelled') OR (status='pending' AND next_retry_at>now()))";
@@ -626,7 +626,7 @@ impl PgStore {
         bank: &str,
         id: OperationId,
     ) -> Result<(DeleteOperationOutcome, Option<String>)> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let table=s.qualify("async_operations");
             let deleted:Option<RetiredOperationFiles>=sqlx::query_as(sqlx::AssertSqlSafe(format!("DELETE FROM {table} o WHERE o.bank_id=$1 AND o.operation_id=$2 AND o.status IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM {table} p WHERE p.bank_id=o.bank_id AND p.operation_id::text=o.result_metadata->>'parent_operation_id' AND p.status IN ('pending','processing')) RETURNING {RETIRED_OPERATION_FILES}")))
                 .bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;

@@ -128,7 +128,7 @@ impl PgStore {
     /// Rejects aliases and memory bank collisions.
     pub async fn create_knowledge_bank(&self, s: &Schema<'_>, bank: &str) -> Result<()> {
         crate::banks::validate_new_bank_id(bank)?;
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))").bind(s.as_str()).bind(bank).execute(&mut **tx).await.map_err(db)?;
             let (banks,aliases)=(s.qualify("banks"),s.qualify("bank_aliases"));
             let alias:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {aliases} WHERE alias=$1)"))).bind(bank).fetch_one(&mut **tx).await.map_err(db)?;
@@ -218,7 +218,7 @@ impl PgStore {
         old: &Value,
         new: &Value,
     ) -> Result<bool> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET config=$3,updated_at=now() WHERE bank_id=$1 AND kind='knowledge' AND config=$2",s.qualify("banks")))).bind(bank).bind(old).bind(new).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0)
         }).await
     }
@@ -435,7 +435,7 @@ impl PgStore {
         passages: Vec<PassageWrite>,
         claim: Option<&WorkerClaim>,
     ) -> Result<(bool, Vec<String>)> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             let table=s.qualify("kb_documents");
             let current:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4)"))).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).fetch_one(&mut **tx).await.map_err(db)?;
@@ -485,7 +485,7 @@ impl PgStore {
         message: &str,
         claim: Option<&WorkerClaim>,
     ) -> Result<bool> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             let table=s.qualify("kb_documents");
             let changed=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET status='failed',error=$5,storage_key=NULL,updated_at=now() WHERE bank_id=$1 AND document_id=$2 AND content_hash=$3 AND storage_key=$4"))).bind(bank).bind(&source.document_id).bind(&source.content_hash).bind(&source.storage_key).bind(message).execute(&mut **tx).await.map_err(db)?.rows_affected()!=0;
@@ -506,7 +506,7 @@ impl PgStore {
         id: &str,
         ctx: &hs_core::RequestContext,
     ) -> Result<Option<Vec<String>>> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let current:Option<Vec<String>>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT tags FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify("kb_documents")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
             let Some(tags)=current else{return Ok(None);};
             if !TagFilter::matches_groups(&ctx.tag_scope,Some(&tags)){return Ok(None);}
@@ -524,7 +524,7 @@ impl PgStore {
     /// # Errors
     /// Returns missing bank or database errors.
     pub async fn delete_knowledge_bank(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             let docs=s.qualify("kb_documents");let passages=s.qualify("kb_passages");
             let keys:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT storage_key FROM {docs} WHERE bank_id=$1 AND storage_key IS NOT NULL UNION SELECT media_key FROM {passages} WHERE bank_id=$1 AND media_key IS NOT NULL"))).bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
             let result=sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND kind='knowledge'",s.qualify("banks")))).bind(bank).execute(&mut **tx).await.map_err(db)?;

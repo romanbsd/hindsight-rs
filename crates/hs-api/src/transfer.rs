@@ -3,7 +3,6 @@ use crate::{
     ApiResult, AppState,
     contract::Routes,
     extract::{ApiQuery, BankPath},
-    http::local,
 };
 use axum::{
     Json,
@@ -27,25 +26,22 @@ pub(crate) fn register(routes: &mut Routes) {
     );
     routes.post(
         "/v1/default/banks/{bank_id}/document-transfer/export",
-        local(export_documents),
+        export_documents,
     );
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/document-transfer",
-        local(import_documents),
+        import_documents,
         None,
     );
-    routes.post(
-        "/v1/default/banks/{bank_id}/transfer/export",
-        local(export_bank),
-    );
+    routes.post("/v1/default/banks/{bank_id}/transfer/export", export_bank);
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/transfer/import",
-        local(import_bank),
+        import_bank,
         None,
     );
-    routes.post("/v1/default/banks/{bank_id}/clone", local(clone_bank));
+    routes.post("/v1/default/banks/{bank_id}/clone", clone_bank);
     routes.get("/v1/default/banks/{bank_id}/export", export_template);
-    routes.post("/v1/default/banks/{bank_id}/import", local(import_template));
+    routes.post("/v1/default/banks/{bank_id}/import", import_template);
 }
 
 async fn removed_export(path: BankPath) -> ApiResult<Json<Value>> {

@@ -1498,7 +1498,7 @@ impl PgStore {
         s: &Schema<'_>,
         model: &MentalModel,
     ) -> Result<MentalModel> {
-        self.with_bank_commit(s, &model.bank_id, async |tx| {
+        crate::bank_commit!(self, s, &model.bank_id, async |tx| {
             Self::upsert_mental_model_in(tx, s, model, true).await
         })
         .await
@@ -1778,7 +1778,7 @@ impl PgStore {
     ///
     /// Propagates PostgreSQL errors.
     pub async fn delete_mental_model(&self, s: &Schema<'_>, bank: &str, id: &str) -> Result<bool> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::delete_mental_model_in(tx, s, bank, id).await
         })
         .await
@@ -2060,7 +2060,7 @@ impl PgStore {
     ///
     /// Rejects cyclic or cross-bank hierarchy changes and propagates database errors.
     pub async fn upsert_page(&self, s: &Schema<'_>, page: &KnowledgePage) -> Result<KnowledgePage> {
-        self.with_bank_commit(s, &page.bank_id, async |tx| {
+        crate::bank_commit!(self, s, &page.bank_id, async |tx| {
             Self::upsert_page_in(tx, s, page).await
         })
         .await
@@ -2322,7 +2322,7 @@ impl PgStore {
         s: &Schema<'_>,
         directive: &Directive,
     ) -> Result<Directive> {
-        self.with_bank_commit(s, &directive.bank_id, async |tx| {
+        crate::bank_commit!(self, s, &directive.bank_id, async |tx| {
             Self::upsert_directive_in(tx, s, directive).await
         })
         .await
@@ -2365,7 +2365,7 @@ impl PgStore {
     ///
     /// Propagates PostgreSQL errors.
     pub async fn delete_directive(&self, s: &Schema<'_>, bank: &str, id: Uuid) -> Result<bool> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::delete_directive_in(tx, s, bank, id).await
         })
         .await

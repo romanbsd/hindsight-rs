@@ -18,14 +18,13 @@ async fn observation(f: &common::Fixture, schema: &Schema<'_>, sources: &[Uuid])
         hs_core::types::FactType::Observation,
     );
     row.source_memory_ids = sources.to_vec();
-    f.store
-        .with_bank_commit(schema, "curation", async |tx| {
-            f.store
-                .insert_facts_batch(tx, schema, "curation", &[row])
-                .await
-        })
-        .await
-        .unwrap()[0]
+    hs_store::bank_commit!(f.store, schema, "curation", async |tx| {
+        f.store
+            .insert_facts_batch(tx, schema, "curation", &[row])
+            .await
+    })
+    .await
+    .unwrap()[0]
 }
 
 async fn assert_memory_absent(f: &common::Fixture, schema: &Schema<'_>, id: Uuid) {
@@ -96,24 +95,23 @@ async fn memory_edit_invalidate_restore_preserves_causal_links_and_search() {
         .await
         .unwrap()[0]
         .id;
-    f.store
-        .with_bank_commit(&schema, "curation", async |tx| {
-            PgStore::insert_retain_links_in(
-                tx,
-                &schema,
-                "curation",
-                &[NewLink {
-                    from_unit_id: first,
-                    to_unit_id: second,
-                    link_type: LinkType::Causes,
-                    entity_id: None,
-                    weight: 1.0,
-                }],
-            )
-            .await
-        })
+    hs_store::bank_commit!(f.store, &schema, "curation", async |tx| {
+        PgStore::insert_retain_links_in(
+            tx,
+            &schema,
+            "curation",
+            &[NewLink {
+                from_unit_id: first,
+                to_unit_id: second,
+                link_type: LinkType::Causes,
+                entity_id: None,
+                weight: 1.0,
+            }],
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let path = format!("/memories/{first}");
     let edited=ok(&f,Method::PATCH,&path,Some(json!({"text":"Alice launched the corrected project","context":"updated context","occurred_start":"2026-11-05","entities":["Alice","New Entity"],"resolve_entities":false}))).await;
     assert_eq!(edited["text"], "Alice launched the corrected project");

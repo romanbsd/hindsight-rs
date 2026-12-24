@@ -276,7 +276,7 @@ impl PgStore {
             .bank_id
             .as_deref()
             .ok_or_else(|| Error::BadRequest("A bank webhook requires a bank ID".into()))?;
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let (row, created) = self
                 .ensure_bank_in(tx, s, bank, &crate::BankDefaults::default())
                 .await?;
@@ -333,7 +333,7 @@ impl PgStore {
         if subscription_scope.is_some_and(|scope| scope != bank) {
             return Err(Error::NotFound("Webhook does not exist in the bank".into()));
         }
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let subscription = get_webhook_in(tx, s, subscription_scope, webhook)
                 .await?
                 .filter(|hook| {
@@ -419,7 +419,7 @@ impl PgStore {
         if decisions.is_empty() {
             return Ok(());
         }
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             const MAX_DELIVERY_ROWS: usize = 512;
             const DELIVERY_BYTES: usize = 4 * 1024 * 1024;
             let name = "memory_defense.triggered";

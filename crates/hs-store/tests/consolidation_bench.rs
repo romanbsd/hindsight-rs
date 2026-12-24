@@ -440,19 +440,17 @@ async fn benchmark_consolidation_storage() {
     let facts: Vec<_> = (0..2500)
         .map(|n| fact(n, if n % 4 == 0 { 900 } else { 8 }))
         .collect();
-    let source_ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store.insert_facts_batch(tx, &s, "bank", &facts).await
-        })
-        .await
-        .unwrap();
+    let source_ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store.insert_facts_batch(tx, &s, "bank", &facts).await
+    })
+    .await
+    .unwrap();
     let rows: Vec<_> = (0..2400).map(|n| observation(n, source_ids[n])).collect();
-    let obs_ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store.insert_observations(tx, &s, "bank", &rows).await
-        })
-        .await
-        .unwrap();
+    let obs_ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store.insert_observations(tx, &s, "bank", &rows).await
+    })
+    .await
+    .unwrap();
     let distinct: HashSet<_> = source_ids.iter().collect();
     assert_eq!(distinct.len(), facts.len());
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -488,30 +486,22 @@ async fn benchmark_consolidation_storage() {
 
 async fn compare_durable_refresh_tags(store: &PgStore, s: &Schema<'_>) {
     let identity = store.get_bank_identity(s, "bank").await.unwrap().unwrap();
-    let operation = store
-        .with_bank_commit(s, "bank", async |tx| {
-            PgStore::enqueue_consolidation_in(
-                tx,
-                s,
-                "bank",
-                &hs_store::ConsolidationTask::default(),
-            )
+    let operation = hs_store::bank_commit!(store, s, "bank", async |tx| {
+        PgStore::enqueue_consolidation_in(tx, s, "bank", &hs_store::ConsolidationTask::default())
             .await
-        })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let claimed = store
         .claim_batch(s, "worker", &["consolidation".into()], 1)
         .await
         .unwrap();
     assert_eq!(claimed[0].operation_id, operation);
-    store
-        .with_bank_commit(s, "bank", async |tx| {
-            PgStore::save_consolidation_refresh_tags(tx, s, "bank", operation, &["shared".into()])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, s, "bank", async |tx| {
+        PgStore::save_consolidation_refresh_tags(tx, s, "bank", operation, &["shared".into()]).await
+    })
+    .await
+    .unwrap();
     for repeat in [true, false] {
         compare_refresh_tag_case(store, s, identity, operation, repeat).await;
     }
@@ -802,14 +792,13 @@ async fn compare_encoded_writes(
 async fn benchmark_global_consolidation_discovery() {
     let (store, name) = fixture().await;
     let schema = Schema::new(&name).unwrap();
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store
-                .insert_facts_batch(tx, &schema, "bank", &[fact(1, 8)])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store
+            .insert_facts_batch(tx, &schema, "bank", &[fact(1, 8)])
+            .await
+    })
+    .await
+    .unwrap();
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_catalog.pg_class WHERE relname='memory_units' AND relkind='r'",
     )
@@ -856,12 +845,11 @@ async fn benchmark_fourth_pass_storage() {
             row
         })
         .collect();
-    let source_ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store.insert_facts_batch(tx, &s, "bank", &facts).await
-        })
-        .await
-        .unwrap();
+    let source_ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store.insert_facts_batch(tx, &s, "bank", &facts).await
+    })
+    .await
+    .unwrap();
     for budget in [16, 64, 256] {
         for mixed in [true, false] {
             let ids: Vec<_> = source_ids
@@ -885,12 +873,11 @@ async fn benchmark_fourth_pass_storage() {
             row
         })
         .collect();
-    let obs_ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store.insert_observations(tx, &s, "bank", &rows).await
-        })
-        .await
-        .unwrap();
+    let obs_ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store.insert_observations(tx, &s, "bank", &rows).await
+    })
+    .await
+    .unwrap();
     for count in [32, 128, 512] {
         for mixed in [true, false] {
             let ids: Vec<_> = obs_ids
@@ -1167,29 +1154,22 @@ async fn compare_locked_rewrites(
 
 async fn compare_combined_job_lock(store: &PgStore, s: &Schema<'_>) {
     let identity = store.get_bank_identity(s, "bank").await.unwrap().unwrap();
-    let operation = store
-        .with_bank_commit(s, "bank", async |tx| {
-            PgStore::enqueue_consolidation_in(
-                tx,
-                s,
-                "bank",
-                &hs_store::ConsolidationTask::default(),
-            )
+    let operation = hs_store::bank_commit!(store, s, "bank", async |tx| {
+        PgStore::enqueue_consolidation_in(tx, s, "bank", &hs_store::ConsolidationTask::default())
             .await
-        })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     store
         .claim_batch(s, "worker", &["consolidation".into()], 1)
         .await
         .unwrap();
     let tags = vec!["scope".to_owned()];
-    store
-        .with_bank_commit(s, "bank", async |tx| {
-            PgStore::save_consolidation_refresh_tags(tx, s, "bank", operation, &tags).await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, s, "bank", async |tx| {
+        PgStore::save_consolidation_refresh_tags(tx, s, "bank", operation, &tags).await
+    })
+    .await
+    .unwrap();
     for requested in [None, Some(tags.as_slice())] {
         let mut baseline = Vec::new();
         let mut candidate = Vec::new();

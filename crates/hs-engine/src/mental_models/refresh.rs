@@ -312,25 +312,22 @@ impl MemoryEngine {
         } else {
             None
         };
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                if !PgStore::mental_model_tags_in(tx, &schema, bank, id)
-                    .await?
-                    .is_some_and(|tags| scope.matches(tags.as_deref()))
-                {
-                    return Err(Error::NotFound("Mental model does not exist".into()));
-                }
-                if let Some(baseline) = &baseline
-                    && !PgStore::validate_model_plan_in(tx, &schema, baseline).await?
-                {
-                    return Err(Error::Replan);
-                }
-                PgStore::enqueue_authorized_mental_model_refresh_in(
-                    tx, &schema, bank, id, mode, &ctx,
-                )
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            if !PgStore::mental_model_tags_in(tx, &schema, bank, id)
+                .await?
+                .is_some_and(|tags| scope.matches(tags.as_deref()))
+            {
+                return Err(Error::NotFound("Mental model does not exist".into()));
+            }
+            if let Some(baseline) = &baseline
+                && !PgStore::validate_model_plan_in(tx, &schema, baseline).await?
+            {
+                return Err(Error::Replan);
+            }
+            PgStore::enqueue_authorized_mental_model_refresh_in(tx, &schema, bank, id, mode, &ctx)
                 .await
-            })
-            .await
+        })
+        .await
     }
 
     /// Check the model's exact memory scope and stored grounding.

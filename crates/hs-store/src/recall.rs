@@ -1424,12 +1424,11 @@ mod tests {
             .unwrap();
         let mut fact = crate::NewUnit::new("compiler".into(), FactType::World);
         fact.embedding = Some(Vector::from(vec![1.0, 0.0, 0.0]));
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                store.insert_facts_batch(tx, &schema, "bank", &[fact]).await
-            })
-            .await
-            .unwrap();
+        crate::bank_commit!(store, &schema, "bank", async |tx| {
+            store.insert_facts_batch(tx, &schema, "bank", &[fact]).await
+        })
+        .await
+        .unwrap();
         store
             .maintain_vector_indexes(&schema, "bank")
             .await

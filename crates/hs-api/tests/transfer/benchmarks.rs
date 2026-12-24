@@ -24,12 +24,11 @@ async fn seed_facts(f: &common::Fixture, s: &Schema<'_>, bank: &str) -> Vec<Uuid
             unit
         })
         .collect();
-    f.store
-        .with_bank_commit(s, bank, async |tx| {
-            f.store.insert_facts_batch(tx, s, bank, &facts).await
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(f.store, s, bank, async |tx| {
+        f.store.insert_facts_batch(tx, s, bank, &facts).await
+    })
+    .await
+    .unwrap()
 }
 
 async fn observation_run(
@@ -393,37 +392,33 @@ async fn benchmark_transfer_pass2_bulk_conflicts() {
     let mut bulk = Vec::new();
     for round in 0..6 {
         for old in [round % 2 == 0, round % 2 != 0] {
-            let elapsed = f
-                .store
-                .with_bank_commit(&s, bank, async |tx| {
-                    let start = Instant::now();
-                    let found = if old {
-                        let query = format!(
-                            "SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND id=$2)"
-                        );
-                        let mut found = HashSet::new();
-                        for id in &ids {
-                            if sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
-                                .bind(bank)
-                                .bind(id)
-                                .fetch_one(&mut **tx)
-                                .await
-                                .unwrap()
-                            {
-                                found.insert(id.clone());
-                            }
+            let elapsed = hs_store::bank_commit!(f.store, &s, bank, async |tx| {
+                let start = Instant::now();
+                let found = if old {
+                    let query =
+                        format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND id=$2)");
+                    let mut found = HashSet::new();
+                    for id in &ids {
+                        if sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
+                            .bind(bank)
+                            .bind(id)
+                            .fetch_one(&mut **tx)
+                            .await
+                            .unwrap()
+                        {
+                            found.insert(id.clone());
                         }
-                        found
-                    } else {
-                        hs_store::PgStore::existing_transfer_documents_in(tx, &s, bank, &ids)
-                            .await?
-                    };
-                    let elapsed = start.elapsed();
-                    assert_eq!(found, expected);
-                    Ok(elapsed)
-                })
-                .await
-                .unwrap();
+                    }
+                    found
+                } else {
+                    hs_store::PgStore::existing_transfer_documents_in(tx, &s, bank, &ids).await?
+                };
+                let elapsed = start.elapsed();
+                assert_eq!(found, expected);
+                Ok(elapsed)
+            })
+            .await
+            .unwrap();
             if round > 0 {
                 if old {
                     baseline.push(elapsed);

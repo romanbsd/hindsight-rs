@@ -62,7 +62,8 @@ impl Run<'_> {
         else {
             return Ok(Verdicts::new());
         };
-        let jobs = stream::iter(facts.iter()).filter_map(|fact| async move {
+        // Collect the lazy futures: borrowing closures inside the stream would make it non-Send.
+        let jobs: Vec<_> = facts.iter().filter_map(|fact| {
             let candidates: Vec<_> = closest.get(&fact.id).into_iter().flatten()
                 .take(MAX_CANDIDATES)
                 .filter_map(|id| index.observations.get(id).map(|&position| &observations[position]))
@@ -85,8 +86,8 @@ impl Run<'_> {
                     Ok(None)
                 }
             }
-        });
-        let mut jobs = std::pin::pin!(jobs.buffered(4));
+        }).collect();
+        let mut jobs = stream::iter(jobs).buffered(4);
         let mut verdicts = Verdicts::new();
         while let Some(result) = jobs.next().await {
             if let Some((fact, verdict)) = result? {

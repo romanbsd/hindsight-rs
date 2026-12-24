@@ -16,14 +16,13 @@ use crate::{
     contract::{Routes, reference},
     error::validation,
     extract::{ApiJson, ApiQuery, BankPath},
-    http::local,
 };
 
 pub(crate) fn register(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::LIST_BANKS, list_banks);
     routes.endpoint(&crate::contract::endpoints::PUT_BANK, put_bank);
     routes.patch("/v1/default/banks/{bank_id}", patch_bank);
-    routes.endpoint(&crate::contract::endpoints::DELETE_BANK, local(delete_bank));
+    routes.endpoint(&crate::contract::endpoints::DELETE_BANK, delete_bank);
     routes.endpoint(&crate::contract::endpoints::BANK_STATS, stats);
     routes.post("/v1/default/banks/{bank_id}/health/llm", llm_health);
     routes.get(
@@ -38,15 +37,9 @@ pub(crate) fn register(routes: &mut Routes) {
     routes.patch("/v1/default/banks/{bank_id}/config", patch_config);
     routes.delete("/v1/default/banks/{bank_id}/config", reset_config);
     routes.get("/v1/default/banks/{bank_id}/aliases", list_aliases);
-    routes.post("/v1/default/banks/{bank_id}/aliases", local(create_alias));
-    routes.patch(
-        "/v1/default/banks/{bank_id}/aliases/{alias}",
-        local(set_primary),
-    );
-    routes.delete(
-        "/v1/default/banks/{bank_id}/aliases/{alias}",
-        local(delete_alias),
-    );
+    routes.post("/v1/default/banks/{bank_id}/aliases", create_alias);
+    routes.patch("/v1/default/banks/{bank_id}/aliases/{alias}", set_primary);
+    routes.delete("/v1/default/banks/{bank_id}/aliases/{alias}", delete_alias);
     routes.get("/v1/bank-template-schema", template_schema);
 }
 
@@ -318,8 +311,6 @@ pub(crate) async fn write_profile(
     Ok(profile)
 }
 
-// Only configured new-bank resource templates need the LocalSet transaction
-// adapter. Ordinary profile/config writes preserve the native Send path.
 async fn apply_created_resources(
     state: &AppState,
     bank: &str,
@@ -334,20 +325,10 @@ async fn apply_created_resources(
     {
         return;
     }
-    let engine = state.engine.clone();
-    let bank = bank.to_owned();
-    let ctx = ctx.clone();
-    if let Err(error) = state
-        .local_executor
-        .execute(move || async move {
-            engine
-                .apply_default_bank_resources(&bank, created, &ctx)
-                .await;
-        })
-        .await
-    {
-        tracing::warn!(%error,"Could not dispatch default bank template resources");
-    }
+    state
+        .engine
+        .apply_default_bank_resources(bank, created, ctx)
+        .await;
 }
 
 pub(crate) fn profile_payload(profile: hs_core::config::BankProfile, background: bool) -> Value {

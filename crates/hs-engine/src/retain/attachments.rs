@@ -442,14 +442,11 @@ impl AttachmentBlobCache {
         cache
     }
 
-    async fn get(&self, id: &str, load: impl AsyncFnOnce() -> Result<Bytes>) -> Result<Bytes> {
+    async fn get(&self, id: &str, load: impl Future<Output = Result<Bytes>>) -> Result<Bytes> {
         if let Some(cell) = self.blobs.get(id) {
-            Ok(cell
-                .get_or_try_init(|| async move { load().await })
-                .await?
-                .clone())
+            Ok(cell.get_or_try_init(|| load).await?.clone())
         } else {
-            load().await
+            load.await
         }
     }
 }
@@ -473,7 +470,7 @@ impl AttachmentReader<'_> {
             .ok_or_else(|| Error::NotFound("Missing document attachment".into()))?;
         let bytes = self
             .cache
-            .get(id, async || {
+            .get(id, async {
                 let bytes = self
                     .engine
                     .load_expected_bank_bytes(
@@ -612,15 +609,15 @@ mod cache_tests {
             tokio::task::yield_now().await;
             Ok(Bytes::from(vec![7; 64]))
         };
-        let (left, right) = tokio::join!(cache.get("a", load), cache.get("a", load));
+        let (left, right) = tokio::join!(cache.get("a", load()), cache.get("a", load()));
         assert_eq!(left.unwrap(), right.unwrap());
         assert_eq!(
-            cache.get("a", load).await.unwrap(),
+            cache.get("a", load()).await.unwrap(),
             Bytes::from(vec![7; 64])
         );
         assert_eq!(loads.load(Ordering::SeqCst), 1);
-        cache.get("b", load).await.unwrap();
-        cache.get("b", load).await.unwrap();
+        cache.get("b", load()).await.unwrap();
+        cache.get("b", load()).await.unwrap();
         assert_eq!(loads.load(Ordering::SeqCst), 3);
     }
 }

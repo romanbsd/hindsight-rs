@@ -886,7 +886,7 @@ impl PgStore {
     /// # Errors
     /// Returns database errors or invalid stored data.
     pub async fn delete_session(&self, s: &Schema<'_>, bank: &str, id: &str) -> Result<bool> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let n = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE bank_id=$1 AND session_id=$2",
                 s.qualify("sessions")

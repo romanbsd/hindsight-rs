@@ -330,7 +330,7 @@ impl PgStore {
         };
         let mut recovered = 0;
         for bank in banks {
-            recovered += self.with_bank_commit(s,&bank,async |tx| {
+            recovered += crate::bank_commit!(self, s,&bank,async |tx| {
                 let (count,pending,parents): (i64,bool,Vec<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH recovered AS (UPDATE {table} SET status=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN 'failed' ELSE 'pending' END,
                     retry_count=CASE WHEN $3::bigint IS NOT NULL AND retry_count < $3 THEN retry_count+1 ELSE retry_count END,
                     error_message=CASE WHEN $3::bigint IS NOT NULL AND retry_count >= $3 THEN 'Worker recovery exhausted retries' ELSE error_message END,

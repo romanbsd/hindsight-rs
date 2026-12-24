@@ -29,7 +29,7 @@ subtle = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["compression-gzip", "cors", "trace", "request-id", "limit"] }
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "trace", "request-id", "limit"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

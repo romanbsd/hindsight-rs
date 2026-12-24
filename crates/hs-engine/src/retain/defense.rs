@@ -149,10 +149,15 @@ impl MemoryEngine {
         policy: &DefensePolicy,
         decisions: &mut Decisions,
     ) -> Result<()> {
-        let mut items = groups.iter_mut().flat_map(|(id, items)| {
-            let id = id.as_str();
-            items.iter_mut().map(move |item| (id, item))
-        });
+        // Collect the references: a borrowing iterator closure held across an await is not Send.
+        let mut items = groups
+            .iter_mut()
+            .flat_map(|(id, items)| {
+                let id = id.as_str();
+                items.iter_mut().map(move |item| (id, item))
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
         loop {
             let mut window = Vec::new();
             let mut bytes = 0usize;

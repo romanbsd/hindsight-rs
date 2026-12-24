@@ -71,7 +71,7 @@ impl PgStore {
     ///
     /// Propagates PostgreSQL errors.
     pub async fn upsert_document(&self, s: &Schema<'_>, document: &Document) -> Result<Document> {
-        self.with_bank_commit(s, &document.bank_id, async |tx| {
+        crate::bank_commit!(self, s, &document.bank_id, async |tx| {
             Self::upsert_document_in(tx, s, document).await
         })
         .await
@@ -447,31 +447,30 @@ impl PgStore {
         if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument {
             self.flush_observability().await?;
         }
-        let (deleted, affected, keys) = self
-            .with_bank_commit(s, bank, async |tx| {
-                if let Some(ctx) = ctx {
-                    for id in ids {
-                        if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
-                            return Ok((0, Vec::new(), Vec::new()));
-                        }
+        let (deleted, affected, keys) = crate::bank_commit!(self, s, bank, async |tx| {
+            if let Some(ctx) = ctx {
+                for id in ids {
+                    if !Self::document_write_visible_in(tx, s, bank, id, ctx).await? {
+                        return Ok((0, Vec::new(), Vec::new()));
                     }
                 }
-                let affected = Self::affected_document_units_in(tx, s, bank, ids).await?;
-                let keys = if collect_cloud_files && !self.native_file_storage {
-                    Self::document_file_keys_in(tx, s, bank, ids).await?
-                } else {
-                    Vec::new()
-                };
-                let deleted = Self::delete_document_ids_in(tx, s, bank, ids, &affected).await?;
-                if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
-                    && deleted > 0
-                {
-                    Self::delete_document_traces_in(tx, s, bank, ids, &affected).await?;
-                }
-                Self::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
-                Ok((deleted, affected, keys))
-            })
-            .await?;
+            }
+            let affected = Self::affected_document_units_in(tx, s, bank, ids).await?;
+            let keys = if collect_cloud_files && !self.native_file_storage {
+                Self::document_file_keys_in(tx, s, bank, ids).await?
+            } else {
+                Vec::new()
+            };
+            let deleted = Self::delete_document_ids_in(tx, s, bank, ids, &affected).await?;
+            if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument
+                && deleted > 0
+            {
+                Self::delete_document_traces_in(tx, s, bank, ids, &affected).await?;
+            }
+            Self::queue_cloud_cleanup_in(tx, s, bank, &keys).await?;
+            Ok((deleted, affected, keys))
+        })
+        .await?;
         if !affected.is_empty()
             && let Err(error) = self
                 .queue_retracted_mental_models_configured(s, bank, enable_observations)
@@ -672,7 +671,7 @@ impl PgStore {
         document: &str,
         chunks: &[Chunk],
     ) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::replace_chunks_in(tx, s, bank, document, chunks).await
         })
         .await

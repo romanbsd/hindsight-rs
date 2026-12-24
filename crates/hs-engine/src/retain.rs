@@ -983,81 +983,76 @@ impl MemoryEngine {
         let new_ids = batch.ids();
         let encoded = self.store.encode_fact_batch(bank, &batch)?;
         let links = build_links(&prepared.facts, new_ids, &neighbors, within);
-        let (part, ann) = self
-            .store
-            .with_bank_commit(schema, bank, async |tx| {
-                scope.ctx.check_cancelled()?;
-                if plan.prior.is_some()
-                    && !PgStore::document_write_visible_in(tx, schema, bank, input.id, scope.ctx)
-                        .await?
-                {
-                    return Err(Error::NotFound("Document not found".into()));
-                }
-                let (version, removed_observations) =
-                    persist_document(tx, scope, plan, &window).await?;
-                let observations_removed = if scope.operation.is_some() {
-                    hs_store::ObservationIdSample::of(removed_observations)
-                } else {
-                    hs_store::ObservationIdSample::default()
-                };
-                self.commit_attachments_in(tx, schema, scope.attachments)
-                    .await?;
-                let reclassified = persist_chunks(tx, scope, plan, &window).await?;
-                let entity_ids = entities.apply(&self.store, tx, schema, bank).await?;
-                let entity_rows: Vec<_> = entity_ids.iter().map(Vec::as_slice).collect();
-                self.store
-                    .insert_encoded_fact_batch(tx, schema, encoded, &entity_rows)
-                    .await?;
-                assign_chunk_ids(
-                    &prepared.facts,
-                    new_ids,
-                    window.chunks,
-                    &mut outcome.unit_ids,
-                );
-                PgStore::insert_retain_links_in(tx, schema, bank, &links).await?;
-                let mutated = outcome.mutated
-                    || !new_ids.is_empty()
-                    || !window.remove.is_empty()
-                    || reclassified;
-                if window.final_part
-                    && mutated
-                    && input.items.iter().any(|item| {
-                        item.profile.config.enable_observations
-                            && item.profile.config.enable_auto_consolidation
-                    })
-                {
-                    PgStore::queue_retain_consolidation_in(tx, schema, bank).await?;
-                }
-                let part = PartCommit {
-                    new_ids,
-                    version,
-                    mutated,
-                    observations_removed,
-                };
-                let ann = persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
-                let removed_files = if window.final_part
-                    && (plan.prior.is_some() || !scope.attachments.is_empty())
-                {
+        let (part, ann) = hs_store::bank_commit!(self.store, schema, bank, async |tx| {
+            scope.ctx.check_cancelled()?;
+            if plan.prior.is_some()
+                && !PgStore::document_write_visible_in(tx, schema, bank, input.id, scope.ctx)
+                    .await?
+            {
+                return Err(Error::NotFound("Document not found".into()));
+            }
+            let (version, removed_observations) =
+                persist_document(tx, scope, plan, &window).await?;
+            let observations_removed = if scope.operation.is_some() {
+                hs_store::ObservationIdSample::of(removed_observations)
+            } else {
+                hs_store::ObservationIdSample::default()
+            };
+            self.commit_attachments_in(tx, schema, scope.attachments)
+                .await?;
+            let reclassified = persist_chunks(tx, scope, plan, &window).await?;
+            let entity_ids = entities.apply(&self.store, tx, schema, bank).await?;
+            let entity_rows: Vec<_> = entity_ids.iter().map(Vec::as_slice).collect();
+            self.store
+                .insert_encoded_fact_batch(tx, schema, encoded, &entity_rows)
+                .await?;
+            assign_chunk_ids(
+                &prepared.facts,
+                new_ids,
+                window.chunks,
+                &mut outcome.unit_ids,
+            );
+            PgStore::insert_retain_links_in(tx, schema, bank, &links).await?;
+            let mutated =
+                outcome.mutated || !new_ids.is_empty() || !window.remove.is_empty() || reclassified;
+            if window.final_part
+                && mutated
+                && input.items.iter().any(|item| {
+                    item.profile.config.enable_observations
+                        && item.profile.config.enable_auto_consolidation
+                })
+            {
+                PgStore::queue_retain_consolidation_in(tx, schema, bank).await?;
+            }
+            let part = PartCommit {
+                new_ids,
+                version,
+                mutated,
+                observations_removed,
+            };
+            let ann = persist_checkpoint(tx, scope, plan, &window, outcome, &part).await?;
+            let removed_files =
+                if window.final_part && (plan.prior.is_some() || !scope.attachments.is_empty()) {
                     PgStore::prune_document_attachments_in(tx, schema, bank, input.id).await?
                 } else {
                     Vec::new()
                 };
-                PgStore::queue_cloud_cleanup_in(tx, schema, bank, &removed_files).await?;
-                if window.final_part {
-                    self.store
-                        .queue_retain_events_in(
-                            tx,
-                            schema,
-                            bank,
-                            input.id,
-                            input.document_tags,
-                            scope.operation,
-                        )
-                        .await?;
-                }
-                Ok((part, ann))
-            })
-            .await?;
+            PgStore::queue_cloud_cleanup_in(tx, schema, bank, &removed_files).await?;
+            if window.final_part {
+                self.store
+                    .queue_retain_events_in(
+                        tx,
+                        schema,
+                        bank,
+                        input.id,
+                        input.document_tags,
+                        scope.operation,
+                    )
+                    .await?;
+            }
+            Ok((part, ann))
+        })
+        .await?;
         let PartCommit {
             version, mutated, ..
         } = part;
@@ -1113,23 +1108,7 @@ impl MemoryEngine {
                     .retain_semantic_links_by_id(schema, bank, batch, excluded, minimum, streaming)
                     .await?;
                 if !links.is_empty() {
-                    self.store
-                        .with_bank_commit(schema, bank, async |tx| {
-                            PgStore::require_worker_claim_in(
-                                tx,
-                                schema,
-                                bank,
-                                request.ctx.worker_claim.as_ref(),
-                            )
-                            .await?;
-                            PgStore::insert_retain_links_in(tx, schema, bank, &links).await
-                        })
-                        .await?;
-                }
-            }
-            if let Some(operation) = request.operation {
-                self.store
-                    .with_bank_commit(schema, bank, async |tx| {
+                    hs_store::bank_commit!(self.store, schema, bank, async |tx| {
                         PgStore::require_worker_claim_in(
                             tx,
                             schema,
@@ -1137,9 +1116,23 @@ impl MemoryEngine {
                             request.ctx.worker_claim.as_ref(),
                         )
                         .await?;
-                        PgStore::complete_retain_ann_in(tx, schema, bank, operation, document).await
+                        PgStore::insert_retain_links_in(tx, schema, bank, &links).await
                     })
                     .await?;
+                }
+            }
+            if let Some(operation) = request.operation {
+                hs_store::bank_commit!(self.store, schema, bank, async |tx| {
+                    PgStore::require_worker_claim_in(
+                        tx,
+                        schema,
+                        bank,
+                        request.ctx.worker_claim.as_ref(),
+                    )
+                    .await?;
+                    PgStore::complete_retain_ann_in(tx, schema, bank, operation, document).await
+                })
+                .await?;
             }
             Ok(())
         }
@@ -1189,21 +1182,19 @@ impl MemoryEngine {
         }
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
-        let (ids, created) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
-                scoped.check_cancelled()?;
-                let (row, new) = self
-                    .store
-                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?;
-                for data in attachments.values() {
-                    self.commit_attachments_in(tx, &schema, data).await?;
-                }
-                let ids = PgStore::insert_operations_in(tx, &schema, bank, &work).await?;
-                Ok((ids, new.then_some(row.internal_id)))
-            })
-            .await?;
+        let (ids, created) = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            scoped.check_cancelled()?;
+            let (row, new) = self
+                .store
+                .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                .await?;
+            for data in attachments.values() {
+                self.commit_attachments_in(tx, &schema, data).await?;
+            }
+            let ids = PgStore::insert_operations_in(tx, &schema, bank, &work).await?;
+            Ok((ids, new.then_some(row.internal_id)))
+        })
+        .await?;
         self.apply_default_bank_resources(bank, created, &scoped)
             .await;
         Ok(ids)
@@ -1283,26 +1274,23 @@ impl MemoryEngine {
         }
         let scoped = self.context(ctx);
         let schema = self.schema(&scoped)?;
-        let (count, created) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
-                scoped.check_cancelled()?;
-                let (row, new) = self
-                    .store
-                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?;
-                let count =
-                    PgStore::insert_batch_retain_receipt_in(tx, &schema, bank, parent, &work)
-                        .await?;
-                // A parent replay does not accept fresh children or attachments.
-                if PgStore::operation_exists_in(tx, &schema, bank, work[0].id).await? {
-                    for data in attachments.values() {
-                        self.commit_attachments_in(tx, &schema, data).await?;
-                    }
+        let (count, created) = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            scoped.check_cancelled()?;
+            let (row, new) = self
+                .store
+                .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                .await?;
+            let count =
+                PgStore::insert_batch_retain_receipt_in(tx, &schema, bank, parent, &work).await?;
+            // A parent replay does not accept fresh children or attachments.
+            if PgStore::operation_exists_in(tx, &schema, bank, work[0].id).await? {
+                for data in attachments.values() {
+                    self.commit_attachments_in(tx, &schema, data).await?;
                 }
-                Ok((count, new.then_some(row.internal_id)))
-            })
-            .await?;
+            }
+            Ok((count, new.then_some(row.internal_id)))
+        })
+        .await?;
         self.apply_default_bank_resources(bank, created, &scoped)
             .await;
         Ok((parent, count))
@@ -1889,7 +1877,10 @@ async fn extract_window<'a>(
     extractor: &Extractor<'a>,
     concurrency: usize,
 ) -> Result<Vec<ExtractedChunk<'a>>> {
-    let mut results = stream::iter(plan.chunks[range].iter().filter(|chunk| !chunk.kept()))
+    // Collect the lazy futures: a borrowing closure inside the stream would make it non-Send.
+    let jobs: Vec<_> = plan.chunks[range]
+        .iter()
+        .filter(|chunk| !chunk.kept())
         .map(|chunk| async move {
             scope.ctx.check_cancelled()?;
             let message = chunk_prompt(plan, chunk)?;
@@ -1903,6 +1894,8 @@ async fn extract_window<'a>(
                 reservation,
             })
         })
+        .collect();
+    let mut results = stream::iter(jobs)
         .buffer_unordered(concurrency)
         .try_collect::<Vec<_>>()
         .await?;

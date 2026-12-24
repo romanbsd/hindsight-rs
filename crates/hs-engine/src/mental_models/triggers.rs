@@ -70,52 +70,49 @@ impl MemoryEngine {
             let config = self.resolver.resolve(&bank, &scoped_ctx).await?;
             for chunk in ids.chunks(128) {
                 ctx.check_cancelled()?;
-                let enqueued = self
-                    .store
-                    .with_bank_commit(&s, &bank, async |tx| {
-                        let candidates =
-                            PgStore::cron_refresh_candidates_in(tx, &s, &bank, chunk).await?;
-                        let mut due = Vec::new();
-                        let mut regular = Vec::new();
-                        for model in &candidates {
-                            match due_schedule(
-                                model.trigger.refresh_cron.as_deref(),
-                                model.trigger.full_refresh_cron.as_deref(),
-                                Some(model.last_refreshed_at()),
-                                model.last_full_refreshed_at,
-                                now,
-                                &mut fires,
-                            ) {
-                                Some(DueSchedule::Full) => {
-                                    due.push((model, Some(RefreshMode::Full)));
-                                }
-                                Some(DueSchedule::Regular) => regular.push(model),
-                                None => {}
+                let enqueued = hs_store::bank_commit!(self.store, &s, &bank, async |tx| {
+                    let candidates =
+                        PgStore::cron_refresh_candidates_in(tx, &s, &bank, chunk).await?;
+                    let mut due = Vec::new();
+                    let mut regular = Vec::new();
+                    for model in &candidates {
+                        match due_schedule(
+                            model.trigger.refresh_cron.as_deref(),
+                            model.trigger.full_refresh_cron.as_deref(),
+                            Some(model.last_refreshed_at()),
+                            model.last_full_refreshed_at,
+                            now,
+                            &mut fires,
+                        ) {
+                            Some(DueSchedule::Full) => {
+                                due.push((model, Some(RefreshMode::Full)));
                             }
+                            Some(DueSchedule::Regular) => regular.push(model),
+                            None => {}
                         }
-                        let stale =
-                            PgStore::stale_cron_candidates_in(tx, &s, &bank, &regular).await?;
-                        due.extend(
-                            regular
-                                .iter()
-                                .filter(|model| stale.contains(model.id()))
-                                .map(|model| (*model, None)),
-                        );
-                        let requests = due
-                            .into_iter()
-                            .map(|(model, mode)| {
-                                let at = refresh_not_before(
-                                    model.last_refreshed_at(),
-                                    model.trigger.min_refresh_interval_seconds,
-                                    &config,
-                                )?
-                                .filter(|at| *at > now);
-                                Ok((model.id(), mode, at))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        PgStore::enqueue_cron_batch_in(tx, &s, &bank, &requests).await
-                    })
-                    .await;
+                    }
+                    let stale = PgStore::stale_cron_candidates_in(tx, &s, &bank, &regular).await?;
+                    due.extend(
+                        regular
+                            .iter()
+                            .filter(|model| stale.contains(model.id()))
+                            .map(|model| (*model, None)),
+                    );
+                    let requests = due
+                        .into_iter()
+                        .map(|(model, mode)| {
+                            let at = refresh_not_before(
+                                model.last_refreshed_at(),
+                                model.trigger.min_refresh_interval_seconds,
+                                &config,
+                            )?
+                            .filter(|at| *at > now);
+                            Ok((model.id(), mode, at))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    PgStore::enqueue_cron_batch_in(tx, &s, &bank, &requests).await
+                })
+                .await;
                 match enqueued {
                     Ok(count) => scheduled += count,
                     Err(Error::NotFound(_)) => {}

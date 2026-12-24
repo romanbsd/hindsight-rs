@@ -263,7 +263,7 @@ const TRANSFER_ATTACHMENTS: [(&str, &[u8]); 2] = [
 ];
 
 async fn seed_carried_data(f: &common::Fixture, s: &Schema<'_>, bank: &str) {
-    f.store.with_bank_commit(s, bank, async |tx| {
+    hs_store::bank_commit!(f.store, s, bank, async |tx| {
         let records: Vec<_> = TRANSFER_ATTACHMENTS.iter().map(|(hash, bytes)| hs_store::StoredAttachment {
             bank_id: bank.into(), document_id: "from_python".into(), attachment_hash: (*hash).into(),
             short_id: hash[..12].into(), storage_key: hs_engine::files::attachment_key(s,bank,"from_python",hash),
@@ -783,23 +783,22 @@ async fn carried_rows_preserve_defaults_and_first_conflicting_row() {
         json!({"id":Uuid::new_v4(),"name":"third","content":"explicit","priority":8}),
         json!({"id":Uuid::new_v4(),"name":"fourth","content":"default"}),
     ];
-    f.store
-        .with_bank_commit(&schema, bank, async |tx| {
-            assert_eq!(
-                hs_store::PgStore::restore_transfer_rows_in(
-                    tx,
-                    &schema,
-                    bank,
-                    RestoreSection::Directive,
-                    rows
-                )
-                .await?,
-                3
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(f.store, &schema, bank, async |tx| {
+        assert_eq!(
+            hs_store::PgStore::restore_transfer_rows_in(
+                tx,
+                &schema,
+                bank,
+                RestoreSection::Directive,
+                rows
+            )
+            .await?,
+            3
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
     let actual: Vec<(String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name,priority FROM {} WHERE bank_id=$1 ORDER BY name",
         schema.qualify("directives")

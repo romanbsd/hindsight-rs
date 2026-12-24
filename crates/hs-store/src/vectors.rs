@@ -178,7 +178,7 @@ impl PgStore {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for bank in banks {
-            self.with_bank_commit(s, &bank, async |tx| {
+            crate::bank_commit!(self, s, &bank, async |tx| {
                 self.enqueue_vector_maintenance_in(tx, s, &bank, &FACT_TYPES, true)
                     .await
             })

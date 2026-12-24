@@ -333,22 +333,21 @@ impl MemoryEngine {
             payload,
             serialization_key: Some("transfer".into()),
         };
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                if matches!(job, TransferJob::ImportDocuments { .. }) {
-                    self.store
-                        .ensure_transfer_bank_in(tx, &schema, bank, false)
-                        .await?;
-                } else {
-                    PgStore::require_transfer_bank_in(tx, &schema, bank).await?;
-                }
-                if let Some((key, bytes)) = native_upload {
-                    PgStore::put_file_in(tx, &schema, key, bytes).await?;
-                }
-                PgStore::insert_operation_in(tx, &schema, bank, &operation).await?;
-                Ok(id)
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            if matches!(job, TransferJob::ImportDocuments { .. }) {
+                self.store
+                    .ensure_transfer_bank_in(tx, &schema, bank, false)
+                    .await?;
+            } else {
+                PgStore::require_transfer_bank_in(tx, &schema, bank).await?;
+            }
+            if let Some((key, bytes)) = native_upload {
+                PgStore::put_file_in(tx, &schema, key, bytes).await?;
+            }
+            PgStore::insert_operation_in(tx, &schema, bank, &operation).await?;
+            Ok(id)
+        })
+        .await
     }
 
     /// Submit a bank or document ZIP export.

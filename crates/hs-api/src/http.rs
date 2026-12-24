@@ -1,5 +1,3 @@
-use crate::local::LocalExecutor;
-pub(crate) use crate::local::local;
 use crate::metrics::HttpMetrics;
 use crate::{
     ApiError, ApiResult,
@@ -28,6 +26,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use tower_http::{
+    catch_panic::CatchPanicLayer,
     compression::{CompressionLayer, predicate::Predicate},
     cors::{AllowOrigin, CorsLayer},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
@@ -42,7 +41,6 @@ pub struct AppState {
     started: Instant,
     admission: Admission,
     metrics: HttpMetrics,
-    pub(crate) local_executor: LocalExecutor,
     worker_status: Option<Arc<hs_engine::worker::WorkerStatus>>,
     timeout: Option<Duration>,
     body_limit: usize,
@@ -132,7 +130,6 @@ impl AppState {
             started: Instant::now(),
             admission,
             metrics,
-            local_executor: LocalExecutor::new()?,
             worker_status: None,
             timeout,
             body_limit,
@@ -149,15 +146,13 @@ impl AppState {
         self
     }
 
-    /// Shut down the local handler executor after the HTTP server has drained.
+    /// Drain extensions and flush observability after the HTTP server has drained.
     /// # Errors
-    /// Propagates a failure of the executor thread.
+    /// Propagates an observability writer failure.
     pub async fn shutdown(&self) -> hs_core::Result<()> {
         self.stop_mcp();
-        let result = self.local_executor.stop().await;
         self.engine.drain_extensions().await;
-        let telemetry = self.store.shutdown_observability().await;
-        result.and(telemetry)
+        self.store.shutdown_observability().await
     }
 
     /// Close MCP streams before the HTTP server begins draining.
@@ -299,14 +294,7 @@ impl AppState {
     pub(crate) async fn authenticate(&self, mut ctx: RequestContext) -> ApiResult<RequestContext> {
         self.engine.authenticate_identity(&mut ctx).await?;
         if !self.engine.tenant_ready(&ctx) {
-            let engine = self.engine.clone();
-            ctx = self
-                .local_executor
-                .execute(move || async move {
-                    engine.provision_context(&ctx).await?;
-                    Ok::<_, Error>(ctx)
-                })
-                .await??;
+            self.engine.provision_context(&ctx).await?;
         }
         Ok(ctx)
     }
@@ -494,6 +482,12 @@ pub fn router(state: Arc<AppState>) -> hs_core::Result<Router> {
     }
 }
 
+// Answer with a plain 500 instead of dropping the connection. The panic hook has
+// already logged the message, which is not sent to the client.
+fn panic_response(_: Box<dyn std::any::Any + Send>) -> Response {
+    ApiError(Error::Other(anyhow::anyhow!("HTTP handler panicked"))).into_response()
+}
+
 // Register the HTTP endpoints and common request middleware.
 pub(crate) fn endpoint_router(state: Arc<AppState>, body_limit: usize) -> Router {
     let registered = routes();
@@ -514,6 +508,7 @@ pub(crate) fn endpoint_router(state: Arc<AppState>, body_limit: usize) -> Router
                 Json(json!({"detail":"Method Not Allowed"})),
             )
         })
+        .layer(CatchPanicLayer::custom(panic_response))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(
             middleware_state,
@@ -813,5 +808,29 @@ mod auth_tests {
         assert_eq!(bearer_token("Bearer"), None);
         assert_eq!(bearer_token("secret"), None);
         assert_eq!(bearer_token("✦✦✦abc"), None);
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn handler_panic_becomes_an_opaque_server_error() {
+        async fn fail() -> StatusCode {
+            panic!("private detail")
+        }
+        let response = Router::new()
+            .route("/", axum::routing::get(fail))
+            .layer(CatchPanicLayer::custom(panic_response))
+            .oneshot(axum::http::Request::new(axum::body::Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("private detail"));
     }
 }

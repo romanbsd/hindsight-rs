@@ -23,7 +23,6 @@ use crate::{
     contract::Routes,
     error::{missing, validation},
     extract::{ApiJson, ApiQuery, BankPath},
-    http::local,
 };
 
 type Reply = ApiResult<Json<Value>>;
@@ -36,21 +35,18 @@ pub(crate) fn register(routes: &mut Routes) {
     routes.endpoint(&crate::contract::endpoints::GET_OPERATION, get_operation);
     routes.endpoint(
         &crate::contract::endpoints::CANCEL_OPERATION,
-        local(cancel_operation),
+        cancel_operation,
     );
     routes.post(
         "/v1/default/banks/{bank_id}/operations/{operation_id}/retry",
-        local(retry_operation),
+        retry_operation,
     );
     routes.delete(
         "/v1/default/banks/{bank_id}/operations/{operation_id}/delete",
-        local(delete_operation),
+        delete_operation,
     );
     routes.get("/v1/default/banks/{bank_id}/webhooks", list_webhooks);
-    routes.post(
-        "/v1/default/banks/{bank_id}/webhooks",
-        local(create_webhook),
-    );
+    routes.post("/v1/default/banks/{bank_id}/webhooks", create_webhook);
     routes.delete(
         "/v1/default/banks/{bank_id}/webhooks/{webhook_id}",
         delete_webhook,
@@ -65,7 +61,7 @@ pub(crate) fn register(routes: &mut Routes) {
     );
     routes.delete(
         "/v1/default/banks/{bank_id}/observations",
-        local(clear_observations),
+        clear_observations,
     );
     routes.get(
         "/v1/default/banks/{bank_id}/observations/scopes",
@@ -75,21 +71,18 @@ pub(crate) fn register(routes: &mut Routes) {
         "/v1/default/banks/{bank_id}/observations/tree",
         observation_tree,
     );
-    routes.post(
-        "/v1/default/banks/{bank_id}/consolidate",
-        local(consolidate),
-    );
+    routes.post("/v1/default/banks/{bank_id}/consolidate", consolidate);
     routes.post(
         "/v1/default/banks/{bank_id}/consolidation-strategies/preview",
         preview_strategies,
     );
     routes.post(
         "/v1/default/banks/{bank_id}/consolidation/recover",
-        local(recover_consolidation),
+        recover_consolidation,
     );
     routes.delete(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/observations",
-        local(clear_source_observations),
+        clear_source_observations,
     );
 }
 

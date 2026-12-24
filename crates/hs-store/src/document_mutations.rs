@@ -730,7 +730,7 @@ impl PgStore {
         if self.llm_trace_delete_with_document == crate::pool::TraceDeletion::WithDocument {
             self.flush_observability().await?;
         }
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             require_delete_operation(tx, s, bank, operation, ctx).await?;
             let (ids, initialized) =
                 if let Some(ids) = pending_delete_targets(tx, s, operation, limit).await? {
@@ -803,7 +803,7 @@ impl PgStore {
         auto_consolidate: bool,
         ctx: &RequestContext,
     ) -> Result<DocumentDeleteProgress> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             require_delete_operation(tx, s, bank, operation, ctx).await?;
             let mut progress = read_delete_progress(tx, s, operation).await?;
             if progress.pending {
@@ -870,7 +870,7 @@ impl PgStore {
         set_based_metadata: bool,
     ) -> Result<bool> {
         patch.validate()?;
-        let result=self.with_bank_commit(s,bank,async |tx| {
+        let result=crate::bank_commit!(self, s,bank,async |tx| {
             if !Self::document_write_visible_in(tx,s,bank,document,ctx).await? { return Ok(None); }
             let docs=s.qualify("documents");let units=s.qualify("memory_units");
             let Some((old_tags,params))=sqlx::query_as::<_,(Vec<String>,Option<Value>)>(sqlx::AssertSqlSafe(format!("SELECT tags,retain_params FROM {docs} WHERE bank_id=$1 AND id=$2")))

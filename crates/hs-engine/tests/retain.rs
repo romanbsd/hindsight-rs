@@ -218,17 +218,16 @@ async fn chunks_delta_and_concurrent_append_keep_unchanged_facts() {
 }
 
 async fn seed_observation(store: &PgStore, schema: &Schema<'_>, source: Uuid) -> Uuid {
-    store
-        .with_bank_commit(schema, "bank", async |tx| {
-            let mut observation = NewUnit::new("Private observation".into(), FactType::Observation);
-            observation.source_memory_ids = vec![source];
-            observation.tags = vec!["old".into()];
-            store
-                .insert_observation(tx, schema, "bank", &observation)
-                .await
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(store, schema, "bank", async |tx| {
+        let mut observation = NewUnit::new("Private observation".into(), FactType::Observation);
+        observation.source_memory_ids = vec![source];
+        observation.tags = vec!["old".into()];
+        store
+            .insert_observation(tx, schema, "bank", &observation)
+            .await
+    })
+    .await
+    .unwrap()
 }
 
 fn completion(facts: &str, finish: &str) -> ResponseTemplate {
@@ -393,12 +392,11 @@ async fn streaming_resume(multiple: bool, change: RecoveryChange) {
     embedder.fail_on_retry_text.store(false, Ordering::Relaxed);
     if change == RecoveryChange::Version {
         // A separate committed version invalidates the old operation's prefix.
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                PgStore::touch_retain_document_in(tx, &schema, "bank", "streamed").await
-            })
-            .await
-            .unwrap();
+        hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+            PgStore::touch_retain_document_in(tx, &schema, "bank", "streamed").await
+        })
+        .await
+        .unwrap();
     }
     let mut retry = store
         .get_operation(&schema, "bank", id)
@@ -474,27 +472,26 @@ async fn assert_completed_ann_replay(
     assert_completed_replay_without_source(engine, ctx, &stored, result).await;
     // Simulate a crash between the final fact checkpoint and ANN. A completed
     // replay refreshes its saved seeds idempotently without extracting again.
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            PgStore::checkpoint_retain_in(
-                tx,
-                &schema,
-                "bank",
-                id,
-                "streamed",
-                &RetainCompleted {
-                    unit_ids: &result.unit_ids,
-                    written: 4,
-                    ann: RetainAnnCheckpoint {
-                        atomic_seeds: None,
-                        minimum: None,
-                    },
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        PgStore::checkpoint_retain_in(
+            tx,
+            &schema,
+            "bank",
+            id,
+            "streamed",
+            &RetainCompleted {
+                unit_ids: &result.unit_ids,
+                written: 4,
+                ann: RetainAnnCheckpoint {
+                    atomic_seeds: None,
+                    minimum: None,
                 },
-            )
-            .await
-        })
+            },
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(
         engine
             .run_queued_retain("bank", &stored, ctx)
@@ -627,26 +624,25 @@ async fn exact_unicode_entities_follow_database_identity() {
         .await
         .unwrap();
     assert_eq!(edges[0].cooccurrence_count, 4);
-    store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            let ids = store
-                .insert_entities(
-                    tx,
-                    &schema,
-                    "bank",
-                    &[NewEntity {
-                        canonical_name: "Unrelated partner".into(),
-                        metadata: serde_json::Map::new(),
-                        label: false,
-                    }],
-                )
-                .await?;
-            store
-                .upsert_cooccurrences(tx, &schema, "bank", &[(ids[0], rust.id)])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        let ids = store
+            .insert_entities(
+                tx,
+                &schema,
+                "bank",
+                &[NewEntity {
+                    canonical_name: "Unrelated partner".into(),
+                    metadata: serde_json::Map::new(),
+                    label: false,
+                }],
+            )
+            .await?;
+        store
+            .upsert_cooccurrences(tx, &schema, "bank", &[(ids[0], rust.id)])
+            .await
+    })
+    .await
+    .unwrap();
     let neighbors = store
         .retain_context_neighbors(
             &schema,
@@ -686,12 +682,11 @@ async fn temporal_neighbors_preserve_date_precedence() {
         unit.event_date = event;
         units.push(unit);
     }
-    let ids = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store.insert_facts_batch(tx, &schema, "bank", &units).await
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store.insert_facts_batch(tx, &schema, "bank", &units).await
+    })
+    .await
+    .unwrap();
     let embedding = Vector::from(vec![1.0, 0.0, 0.0]);
     let probes = [
         RetainProbe {
@@ -1944,12 +1939,11 @@ async fn directional_temporal_top_k_matches_range_sort_with_ties_and_exclusions(
             unit
         })
         .collect();
-    let ids = store
-        .with_bank_commit(&schema, "bank", async |tx| {
-            store.insert_facts_batch(tx, &schema, "bank", &units).await
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &schema, "bank", async |tx| {
+        store.insert_facts_batch(tx, &schema, "bank", &units).await
+    })
+    .await
+    .unwrap();
     let excluded = &ids[..20];
     let vector = Vector::from(vec![1.0, 0.0, 0.0]);
     let probes: Vec<_> = (0..205)

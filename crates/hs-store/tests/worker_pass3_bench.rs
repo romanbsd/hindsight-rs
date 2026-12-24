@@ -379,7 +379,7 @@ async fn bench_graph_job(store: &PgStore, s: &Schema<'_>) {
                     sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(bank_id,operation_type,task_payload,serialization_key) VALUES('bank','graph_maintenance','{{}}','graph_maintenance')"))).execute(store.pool()).await.unwrap();
                 }
                 let start = Instant::now();
-                let inserted=store.with_bank_commit(s,"bank",async |tx|{
+                let inserted=hs_store::bank_commit!(store, s,"bank",async |tx|{
                     if baseline{
                         let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE bank_id=$1 AND operation_type='graph_maintenance' AND status IN ('pending','processing'))"))).bind("bank").fetch_one(&mut **tx).await.unwrap();
                         if exists{return Ok(false);}

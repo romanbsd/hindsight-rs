@@ -6,7 +6,7 @@ use opentelemetry::{Context, propagation::TextMapPropagator, trace::TraceContext
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, future::Future, sync::Arc, time::Instant};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Instant};
 use tracing::{Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
@@ -316,12 +316,14 @@ impl OperationTrace {
         ACTIVE.scope(Arc::new(self), future).await
     }
     /// Keep all nested model calls attributable while measuring terminal outcome.
+    /// The erased future bounds type nesting at each engine operation, so callers can
+    /// spawn deeply composed operations within the default recursion limit.
     /// # Errors
     /// Propagates the operation result unchanged.
     pub async fn run<T>(
         mut self,
         ctx: &RequestContext,
-        future: impl Future<Output = Result<T>>,
+        future: Pin<Box<dyn Future<Output = Result<T>> + Send + '_>>,
     ) -> Result<T> {
         let mut labels = self.telemetry.operation_labels(&self.bank, ctx);
         labels.push(Label::new("operation", self.operation));
@@ -671,29 +673,32 @@ mod tests {
             parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-00").is_none()
         );
         OperationTrace::new(telemetry.clone(), sink.clone(), "bank", "retain", &ctx)
-            .run(&ctx, async {
-                OperationTrace::document(Some("doc"), async {
-                    let mut call =
-                        ModelCall::start("embedding_document", "openai", "test", Some(2));
-                    call.capture_input(|_| panic!("metadata must not capture input"));
-                    call.info("request", || panic!("metadata must not capture request"));
-                    call.finish(
-                        true,
-                        ModelUsage {
-                            input: Some(13),
-                            ..Default::default()
-                        },
-                        |_| panic!("metadata must not capture output"),
-                    );
-                    let mut excluded =
-                        ModelCall::start("decision_question", "openai", "test", None);
-                    excluded.finish(true, ModelUsage::default(), |_| {
-                        panic!("excluded scope must not capture content")
-                    });
-                })
-                .await;
-                Ok(())
-            })
+            .run(
+                &ctx,
+                Box::pin(async {
+                    OperationTrace::document(Some("doc"), async {
+                        let mut call =
+                            ModelCall::start("embedding_document", "openai", "test", Some(2));
+                        call.capture_input(|_| panic!("metadata must not capture input"));
+                        call.info("request", || panic!("metadata must not capture request"));
+                        call.finish(
+                            true,
+                            ModelUsage {
+                                input: Some(13),
+                                ..Default::default()
+                            },
+                            |_| panic!("metadata must not capture output"),
+                        );
+                        let mut excluded =
+                            ModelCall::start("decision_question", "openai", "test", None);
+                        excluded.finish(true, ModelUsage::default(), |_| {
+                            panic!("excluded scope must not capture content")
+                        });
+                    })
+                    .await;
+                    Ok(())
+                }),
+            )
             .await
             .unwrap();
         let rows = sink.0.lock().unwrap();
@@ -724,17 +729,31 @@ mod tests {
             let trace = OperationTrace::new(telemetry.clone(), sink.clone(), "bank", label, &ctx)
                 .with_identity(bank_identity);
             trace
-                .run(&ctx, async {
-                    let mut outer = ModelCall::start("embedding_document", "fixture", "test", None);
-                    outer.finish(true, ModelUsage::default(), |_| Value::Null);
-                    OperationTrace::new(telemetry.clone(), sink.clone(), "bank", "reflect", &ctx)
-                        .run(&ctx, async {
-                            let mut inner = ModelCall::start("reflect", "fixture", "test", None);
-                            inner.finish(true, ModelUsage::default(), |_| Value::Null);
-                            Ok(())
-                        })
+                .run(
+                    &ctx,
+                    Box::pin(async {
+                        let mut outer =
+                            ModelCall::start("embedding_document", "fixture", "test", None);
+                        outer.finish(true, ModelUsage::default(), |_| Value::Null);
+                        OperationTrace::new(
+                            telemetry.clone(),
+                            sink.clone(),
+                            "bank",
+                            "reflect",
+                            &ctx,
+                        )
+                        .run(
+                            &ctx,
+                            Box::pin(async {
+                                let mut inner =
+                                    ModelCall::start("reflect", "fixture", "test", None);
+                                inner.finish(true, ModelUsage::default(), |_| Value::Null);
+                                Ok(())
+                            }),
+                        )
                         .await
-                })
+                    }),
+                )
                 .await
                 .unwrap();
         }

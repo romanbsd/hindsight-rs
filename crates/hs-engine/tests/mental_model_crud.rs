@@ -121,14 +121,13 @@ async fn reflect_page_freshness_uses_the_stored_scope_and_evidence() {
     beta_world.tags = vec!["beta".into()];
     let mut alpha_experience = NewUnit::new("Different type".into(), FactType::Experience);
     alpha_experience.tags = vec!["alpha".into()];
-    store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store
-                .insert_facts_batch(tx, &s, "bank", &[beta_world, alpha_experience])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store
+            .insert_facts_batch(tx, &s, "bank", &[beta_world, alpha_experience])
+            .await
+    })
+    .await
+    .unwrap();
     let freshness = store
         .reflect_page_staleness(&s, "bank", &["status", "status", "missing"], &alpha)
         .await
@@ -145,14 +144,13 @@ async fn reflect_page_freshness_uses_the_stored_scope_and_evidence() {
 
     let mut alpha_world = NewUnit::new("A relevant fact".into(), FactType::World);
     alpha_world.tags = vec!["alpha".into()];
-    store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store
-                .insert_facts_batch(tx, &s, "bank", &[alpha_world])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store
+            .insert_facts_batch(tx, &s, "bank", &[alpha_world])
+            .await
+    })
+    .await
+    .unwrap();
     assert!(
         store
             .reflect_page_staleness(&s, "bank", &["status"], &alpha)
@@ -733,7 +731,7 @@ async fn benchmark_batched_page_freshness() {
         units.push(unit);
     }
     let ids: Vec<_> = (0..160).map(|i| format!("page-{i}")).collect();
-    store.with_bank_commit(&s,"bench",async |tx| {
+    hs_store::bank_commit!(store, &s,"bench",async |tx| {
         store.insert_facts_batch(tx,&s,"bench",&units).await?;
         for (i,id) in ids.iter().enumerate(){
             let mut model=template.clone();
@@ -919,12 +917,11 @@ async fn refresh_cutoff_still_respects_open_client_transactions() {
         .unwrap();
     let mut unit = NewUnit::new("A fact retained before refresh".into(), FactType::World);
     unit.tags = vec!["alpha".into()];
-    store
-        .with_bank_commit(&s, "cutoff", async |tx| {
-            store.insert_facts_batch(tx, &s, "cutoff", &[unit]).await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, &s, "cutoff", async |tx| {
+        store.insert_facts_batch(tx, &s, "cutoff", &[unit]).await
+    })
+    .await
+    .unwrap();
     let filter = scope("alpha");
     let plan = store
         .get_model_plan(&s, "cutoff", &model.id, true)
@@ -1022,7 +1019,7 @@ async fn benchmark_doc09_page_payloads() {
         "Detailed supporting evidence café 中文 🌍. Each paragraph records a unique topic. "
             .repeat(420);
     let moment = hs_core::time::utc_now();
-    store.with_bank_commit(&s,"payloads",async |tx| {
+    hs_store::bank_commit!(store, &s,"payloads",async |tx| {
         for (i,id) in ids.iter().enumerate() {
             let mut model=template.clone();
             model.id.clone_from(id);
@@ -1198,49 +1195,47 @@ async fn benchmark_noop_payloads(store: &PgStore, s: &Schema<'_>, plans: &[hs_st
                     .collect::<serde_json::Map<_, _>>()
             });
         let response = json!({"based_on":based_on,"outcome":"content_preserved_no_new_facts"});
-        store
-            .with_bank_commit(s, bank, async |tx| {
-                PgStore::mutate_mental_model_in(
-                    tx,
-                    s,
-                    plan,
-                    ModelMutation {
-                        reflect_response: Some(ModelResponseMutation::Replace(Some(response))),
-                        ..Default::default()
-                    },
-                    false,
-                    false,
-                )
-                .await?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        hs_store::bank_commit!(store, s, bank, async |tx| {
+            PgStore::mutate_mental_model_in(
+                tx,
+                s,
+                plan,
+                ModelMutation {
+                    reflect_response: Some(ModelResponseMutation::Replace(Some(response))),
+                    ..Default::default()
+                },
+                false,
+                false,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
     let old = start.elapsed();
     let start = Instant::now();
     for plan in plans {
         let response = json!({"outcome":"content_preserved_no_new_facts"});
-        store
-            .with_bank_commit(s, bank, async |tx| {
-                PgStore::mutate_mental_model_in(
-                    tx,
-                    s,
-                    plan,
-                    ModelMutation {
-                        reflect_response: Some(ModelResponseMutation::ReplaceKeepingGrounding(
-                            response,
-                        )),
-                        ..Default::default()
-                    },
-                    false,
-                    false,
-                )
-                .await?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        hs_store::bank_commit!(store, s, bank, async |tx| {
+            PgStore::mutate_mental_model_in(
+                tx,
+                s,
+                plan,
+                ModelMutation {
+                    reflect_response: Some(ModelResponseMutation::ReplaceKeepingGrounding(
+                        response,
+                    )),
+                    ..Default::default()
+                },
+                false,
+                false,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
     let patched = start.elapsed();
     for plan in plans {
@@ -1274,37 +1269,36 @@ async fn cron_batches_regular_and_full_refreshes_with_legacy_deduplication() {
     let mut template = created.model;
     template.last_refreshed_at = "2024-01-01T00:00:00Z".parse().unwrap();
     template.trigger = json!({"refresh_cron":"* * * * *","fact_types":["world"]});
-    store
-        .with_bank_commit(&s, "cron-batch", async |tx| {
-            PgStore::upsert_mental_model_in(tx, &s, &template, false).await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE {} SET serialization_key=NULL WHERE operation_id=$1",
-                s.qualify("async_operations")
-            )))
-            .bind(created.operation_id)
-            .execute(&mut **tx)
-            .await
-            .unwrap();
-            for n in 0..132 {
-                let mut model = template.clone();
-                model.id = format!("cron-{n:03}");
-                if n == 0 {
-                    model.trigger["full_refresh_cron"] = json!("* * * * *");
-                }
-                if n == 131 {
-                    model.tags = Some(vec!["beta".into()]);
-                }
-                PgStore::upsert_mental_model_in(tx, &s, &model, false).await?;
-            }
-            let mut unit = NewUnit::new("New in-scope fact".into(), FactType::World);
-            unit.tags = vec!["alpha".into()];
-            store
-                .insert_facts_batch(tx, &s, "cron-batch", &[unit])
-                .await?;
-            Ok(())
-        })
+    hs_store::bank_commit!(store, &s, "cron-batch", async |tx| {
+        PgStore::upsert_mental_model_in(tx, &s, &template, false).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET serialization_key=NULL WHERE operation_id=$1",
+            s.qualify("async_operations")
+        )))
+        .bind(created.operation_id)
+        .execute(&mut **tx)
         .await
         .unwrap();
+        for n in 0..132 {
+            let mut model = template.clone();
+            model.id = format!("cron-{n:03}");
+            if n == 0 {
+                model.trigger["full_refresh_cron"] = json!("* * * * *");
+            }
+            if n == 131 {
+                model.tags = Some(vec!["beta".into()]);
+            }
+            PgStore::upsert_mental_model_in(tx, &s, &model, false).await?;
+        }
+        let mut unit = NewUnit::new("New in-scope fact".into(), FactType::World);
+        unit.tags = vec!["alpha".into()];
+        store
+            .insert_facts_batch(tx, &s, "cron-batch", &[unit])
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let manual = engine
         .submit_mental_model_refresh(
             "cron-batch",
@@ -1365,46 +1359,38 @@ async fn cron_batches_regular_and_full_refreshes_with_legacy_deduplication() {
     assert!(!global.iter().any(|row| row.bank.schema_name == s.as_str()));
     tx.rollback().await.unwrap();
     drop(conn);
-    store
-        .with_bank_commit(&s, "cron-batch", async |tx| {
-            assert!(matches!(
-                PgStore::enqueue_mental_model_refresh_in(
-                    tx,
-                    &s,
-                    "cron-batch",
-                    &template.id,
-                    Some("invalid"),
-                    true
-                )
-                .await,
-                Err(Error::BadRequest(_))
-            ));
-            assert!(matches!(
-                PgStore::enqueue_mental_model_refresh_in(
-                    tx,
-                    &s,
-                    "cron-batch",
-                    "missing",
-                    None,
-                    true
-                )
-                .await,
-                Err(Error::NotFound(_))
-            ));
-            let operation = PgStore::enqueue_mental_model_refresh_in(
+    hs_store::bank_commit!(store, &s, "cron-batch", async |tx| {
+        assert!(matches!(
+            PgStore::enqueue_mental_model_refresh_in(
                 tx,
                 &s,
                 "cron-batch",
                 &template.id,
-                Some("delta"),
-                true,
+                Some("invalid"),
+                true
             )
-            .await?;
-            assert_eq!(operation, manual);
-            Ok(())
-        })
-        .await
-        .unwrap();
+            .await,
+            Err(Error::BadRequest(_))
+        ));
+        assert!(matches!(
+            PgStore::enqueue_mental_model_refresh_in(tx, &s, "cron-batch", "missing", None, true)
+                .await,
+            Err(Error::NotFound(_))
+        ));
+        let operation = PgStore::enqueue_mental_model_refresh_in(
+            tx,
+            &s,
+            "cron-batch",
+            &template.id,
+            Some("delta"),
+            true,
+        )
+        .await?;
+        assert_eq!(operation, manual);
+        Ok(())
+    })
+    .await
+    .unwrap();
     clean(&store, &ctx).await;
 }
 
@@ -1599,20 +1585,12 @@ async fn queued_model_refresh_keeps_caller_scope_and_coalesces_equivalent_reques
         .await
         .unwrap();
     assert_ne!(other_id, created.operation_id);
-    let automatic = store
-        .with_bank_commit(&s, "scoped", async |tx| {
-            PgStore::enqueue_mental_model_refresh_in(
-                tx,
-                &s,
-                "scoped",
-                &created.model.id,
-                None,
-                false,
-            )
+    let automatic = hs_store::bank_commit!(store, &s, "scoped", async |tx| {
+        PgStore::enqueue_mental_model_refresh_in(tx, &s, "scoped", &created.model.id, None, false)
             .await
-        })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_ne!(automatic, created.operation_id);
     assert_ne!(automatic, other_id);
     let first = store

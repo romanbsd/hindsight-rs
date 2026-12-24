@@ -17,7 +17,7 @@ uses the captured Python tool definitions and lazily compiled JSON Schema
 validators for the supported tools. A typed tool ID selects the shared HTTP
 handler or engine operation directly (D-099, D-053). HTTP and MCP share body
 and query validation, admission lanes, request timeout, cancellation and route
-metrics. The local executor returns typed results for transaction handlers.
+metrics.
 Mount the streamable-HTTP service into axum under the prefix (`/mcp` default,
 `HINDSIGHT_API_MCP_PREFIX`). `mcp_stateless` config selects stateless mode
 with no session ID. The legacy 2025 protocol versions match the pinned Python SDK.

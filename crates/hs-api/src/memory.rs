@@ -24,7 +24,6 @@ use crate::{
     contract::Routes,
     error::{missing, validation},
     extract::{ApiJson, ApiQuery, BankPath},
-    http::local,
     query::{Paging, TagQuery},
 };
 
@@ -34,17 +33,14 @@ pub(crate) mod wire;
 use wire::{HttpRecall, HttpReflect};
 
 pub(crate) fn register(routes: &mut Routes) {
-    routes.endpoint(&crate::contract::endpoints::RETAIN, local(retain));
+    routes.endpoint(&crate::contract::endpoints::RETAIN, retain);
     routes.endpoint(&crate::contract::endpoints::CLEAR_MEMORIES, clear);
     routes.endpoint(&crate::contract::endpoints::RECALL, recall);
-    routes.endpoint(&crate::contract::endpoints::REFLECT, local(reflect));
+    routes.endpoint(&crate::contract::endpoints::REFLECT, reflect);
     routes.endpoint(&crate::contract::endpoints::LIST_MEMORIES, list_memories);
     routes.post("/v1/default/banks/{bank_id}/memories/get", get_memories);
     routes.endpoint(&crate::contract::endpoints::GET_MEMORY, get_memory);
-    routes.endpoint(
-        &crate::contract::endpoints::UPDATE_MEMORY,
-        local(update_memory),
-    );
+    routes.endpoint(&crate::contract::endpoints::UPDATE_MEMORY, update_memory);
     routes.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/history",
         history,

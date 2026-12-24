@@ -692,7 +692,7 @@ impl PgStore {
         bank: &str,
         ids: &[MemoryId],
     ) -> Result<u64> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             consolidation_state(tx, s, bank, ids, false).await
         })
         .await
@@ -841,7 +841,7 @@ impl PgStore {
     /// # Errors
     /// Propagates database errors.
     pub async fn clear_observation_bank(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
-        self.with_bank_commit(s,bank,async |tx|{
+        crate::bank_commit!(self, s,bank,async |tx|{
             let units=s.qualify("memory_units");
             let history=s.qualify("observation_history");
             let banks=s.qualify("banks");
@@ -881,7 +881,7 @@ impl PgStore {
         id: MemoryId,
         ctx: &hs_core::RequestContext,
     ) -> Result<u64> {
-        self.with_bank_commit(s,bank,async |tx|{
+        crate::bank_commit!(self, s,bank,async |tx|{
             if ctx.has_tag_scope() {
                 let tags: Option<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT coalesce(tags,ARRAY[]::varchar[]) FROM {} WHERE bank_id=$1 AND id=$2",s.qualify("memory_units")))).bind(bank).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
                 let tags = tags.filter(|tags|crate::tags::TagFilter::matches_groups(&ctx.tag_scope,Some(tags))).ok_or_else(|| Error::NotFound("Memory unit not found".into()))?;
@@ -900,7 +900,7 @@ impl PgStore {
     /// # Errors
     /// Propagates database errors.
     pub async fn recover_consolidation(&self, s: &Schema<'_>, bank: &str) -> Result<u64> {
-        self.with_bank_commit(s,bank,async |tx|{
+        crate::bank_commit!(self, s,bank,async |tx|{
             Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET consolidated_at=NULL,consolidation_failed_at=NULL,consolidation_outage_at=NULL,consolidation_outage_failures=NULL WHERE bank_id=$1 AND fact_type IN ('world','experience') AND consolidation_failed_at IS NOT NULL",s.qualify("memory_units"))))
                 .bind(bank).execute(&mut **tx).await.map_err(db)?.rows_affected())
         }).await

@@ -254,10 +254,12 @@ async fn load_cloud_files(
     ctx: &RequestContext,
 ) -> Result<Vec<Bytes>> {
     use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-    let read = stream::iter(requests)
+    // Collect the lazy futures: a borrowing closure inside the stream would make it non-Send.
+    let reads: Vec<_> = requests
+        .iter()
         .map(|(key, expected)| read_cloud_file(cloud, key, *expected, ctx))
-        .buffered(4)
-        .try_collect();
+        .collect();
+    let read = stream::iter(reads).buffered(4).try_collect();
     tokio::select! {()=ctx.cancel.cancelled()=>Err(Error::Cancelled),result=read=>result}
 }
 
@@ -269,7 +271,8 @@ pub(crate) async fn put_cloud_files(
     ctx: &RequestContext,
 ) -> Result<()> {
     use futures_util::{StreamExt as _, stream};
-    let mut writes = stream::iter(files)
+    let writes: Vec<_> = files
+        .iter()
         .map(|(key, data)| async move {
             ctx.check_cancelled()?;
             cloud
@@ -278,7 +281,8 @@ pub(crate) async fn put_cloud_files(
                 .map_err(storage_error)?;
             Ok::<_, Error>(())
         })
-        .buffered(4);
+        .collect();
+    let mut writes = stream::iter(writes).buffered(4);
     let mut error = None;
     while let Some(result) = writes.next().await {
         if let Err(err) = result {
@@ -290,14 +294,16 @@ pub(crate) async fn put_cloud_files(
 
 pub(crate) async fn delete_cloud_files(cloud: &dyn ObjectStore, keys: &[String]) -> Result<()> {
     use futures_util::{StreamExt as _, stream};
-    let mut deletes = stream::iter(keys)
+    let deletes: Vec<_> = keys
+        .iter()
         .map(|key| async move {
             match cloud.delete(&Path::from(key.as_str())).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                 Err(error) => Err(storage_error(error)),
             }
         })
-        .buffered(4);
+        .collect();
+    let mut deletes = stream::iter(deletes).buffered(4);
     let mut error = None;
     while let Some(result) = deletes.next().await {
         if let Err(err) = result {
@@ -537,11 +543,10 @@ impl MemoryEngine {
             let schema = self.schema(ctx)?;
             // Unpublished staging keys can also come here after a failed prepare.
             // Reference-delete paths already queued their keys atomically.
-            self.store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    PgStore::queue_cloud_cleanup_in(tx, &schema, bank, keys).await
-                })
-                .await
+            hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                PgStore::queue_cloud_cleanup_in(tx, &schema, bank, keys).await
+            })
+            .await
         }
         .await;
         if let Err(error) = cleanup {
@@ -562,10 +567,10 @@ impl MemoryEngine {
             .await?
             .ok_or_else(|| Error::Upstream("Cloud storage unavailable".into()))?;
         self.store
-            .process_cloud_cleanup(schema, bank, keys, async |safe| {
+            .process_cloud_cleanup(schema, bank, keys, async |safe: Vec<String>| {
                 ctx.check_cancelled()?;
                 // Finish every started remote deletion before releasing the bank lock.
-                delete_cloud_files(cloud.as_ref(), safe).await
+                delete_cloud_files(cloud.as_ref(), &safe).await
             })
             .await
     }
@@ -660,35 +665,35 @@ impl MemoryEngine {
             .iter()
             .map(|job| job.operation.clone())
             .collect::<Vec<_>>();
-        let result =
-            self.store
-                .with_bank_commit(&s, bank, async |tx| {
-                    ctx.check_cancelled()?;
-                    let (bank_row, created) = self
-                        .store
-                        .ensure_bank_in(tx, &s, bank, &BankDefaults::default())
-                        .await?;
-                    for job in &jobs {
-                        let id = job.operation.serialization_key.as_deref().ok_or_else(|| {
-                            Error::BadRequest("Missing upload document ID".into())
-                        })?;
-                        if !PgStore::document_write_visible_in(tx, &s, bank, id, &ctx).await?
-                            && PgStore::document_exists_in(tx, &s, bank, id).await?
-                        {
-                            return Err(Error::NotFound("Document not found".into()));
-                        }
-                    }
-                    if cloud.is_none() {
-                        let files = jobs
-                            .iter()
-                            .map(|job| (job.key.as_str(), job.data.as_ref()))
-                            .collect::<Vec<_>>();
-                        PgStore::put_files_in(tx, &s, &files).await?;
-                    }
-                    let ids = PgStore::insert_operations_in(tx, &s, bank, &work).await?;
-                    Ok((ids, created.then_some(bank_row.internal_id)))
-                })
-                .await;
+        let result = hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let (bank_row, created) = self
+                .store
+                .ensure_bank_in(tx, &s, bank, &BankDefaults::default())
+                .await?;
+            for job in &jobs {
+                let id = job
+                    .operation
+                    .serialization_key
+                    .as_deref()
+                    .ok_or_else(|| Error::BadRequest("Missing upload document ID".into()))?;
+                if !PgStore::document_write_visible_in(tx, &s, bank, id, &ctx).await?
+                    && PgStore::document_exists_in(tx, &s, bank, id).await?
+                {
+                    return Err(Error::NotFound("Document not found".into()));
+                }
+            }
+            if cloud.is_none() {
+                let files = jobs
+                    .iter()
+                    .map(|job| (job.key.as_str(), job.data.as_ref()))
+                    .collect::<Vec<_>>();
+                PgStore::put_files_in(tx, &s, &files).await?;
+            }
+            let ids = PgStore::insert_operations_in(tx, &s, bank, &work).await?;
+            Ok((ids, created.then_some(bank_row.internal_id)))
+        })
+        .await;
         if result.is_err()
             && let Some(cloud) = cloud
             && let Err(error) = delete_cloud_files(cloud.as_ref(), &keys).await

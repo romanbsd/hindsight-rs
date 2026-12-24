@@ -73,7 +73,7 @@ pub(super) async fn run(
         let engine = engine.clone();
         let schemas = schemas.clone();
         let stop = stop.child_token();
-        tasks.spawn_local(async move{
+        tasks.spawn(async move{
             let jitter_max=u64::try_from(engine.config.maintenance_start_jitter_seconds).unwrap_or_default();
             let initial=jitter(jitter_max/2).min(Duration::from_secs(jitter_max));
             tokio::select!{()=stop.cancelled()=>return,()=tokio::time::sleep(initial)=>{}}

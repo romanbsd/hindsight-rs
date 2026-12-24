@@ -276,7 +276,7 @@ query-time ANN from seeds. Until then, write both exactly as above.
   locks. Atomic retains also probe semantic neighbours in Phase 1. Streaming
   skips both Phase 1 ANN and within-part cosine matrices, deferring semantic
   links to the final document-wide pass (D-067). Phase 2 (document/chunk upsert, units, unit_entities, links, entity stats)
-  runs inside `PgStore::with_bank_commit` (doc 02 §5) — one committer per bank at a time,
+  runs inside `hs_store::bank_commit!` (doc 02 §5) — one committer per bank at a time,
   across processes. Inside it, re-read the document's `content_hash` and
   `updated_at` together under a row lock; if either moved, return `Error::Replan` and re-plan (≤ 3 times, then fail the
   operation as retryable). Fact deletions and independent chunk replacements

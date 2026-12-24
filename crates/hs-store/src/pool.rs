@@ -444,24 +444,15 @@ impl PgStore {
         unreachable!("unbounded retry loop returns on its last attempt")
     }
 
-    /// Run a short bank write transaction under the D-030 advisory lock.
+    /// Begin a short bank write transaction under the D-030 advisory lock.
+    ///
+    /// Dropping the transaction rolls it back. Prefer [`bank_commit!`](crate::bank_commit),
+    /// which cannot forget the commit; otherwise end with [`Self::finish_bank_commit`].
     ///
     /// # Errors
     ///
-    /// Propagates storage failures and closure errors, including `Error::Replan`.
-    pub async fn with_bank_commit<T>(
-        &self,
-        schema: &Schema<'_>,
-        bank: &str,
-        write: impl for<'t> AsyncFnOnce(&'t mut PgTx) -> Result<T>,
-    ) -> Result<T> {
-        let mut tx = self.begin_bank_commit(schema, bank).await?;
-        let value = write(&mut tx).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(value)
-    }
-
-    pub(crate) async fn begin_bank_commit(&self, schema: &Schema<'_>, bank: &str) -> Result<PgTx> {
+    /// Propagates storage failures.
+    pub async fn begin_bank_commit(&self, schema: &Schema<'_>, bank: &str) -> Result<PgTx> {
         let connection = self.acquire().await?;
         let mut tx = Transaction::begin(connection, None).await.map_err(db)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bank:' || $1 || ':' || $2))")
@@ -472,6 +463,40 @@ impl PgStore {
             .map_err(db)?;
         Ok(tx)
     }
+
+    /// Commit when `result` is successful, otherwise roll back and return its error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the write error, including `Error::Replan`, or a commit failure.
+    pub async fn finish_bank_commit<T>(tx: PgTx, result: Result<T>) -> Result<T> {
+        let value = result?;
+        tx.commit().await.map_err(db)?;
+        Ok(value)
+    }
+}
+
+/// Run a short write in one bank transaction holding the D-030 advisory lock.
+///
+/// `bank_commit!(store, schema, bank, async |tx| { ... }).await` commits when the body
+/// yields `Ok` (including through an early `return`) and rolls back when it yields `Err`
+/// or is dropped. Keep the body short: no LLM, embedding or HTTP calls.
+///
+/// This is a macro because stable Rust cannot require a `Send` future from a callback
+/// that borrows the transaction; an expanded `async` block is `Send` by inference.
+#[macro_export]
+macro_rules! bank_commit {
+    ($store:expr, $schema:expr, $bank:expr, async |$tx:pat_param| $body:expr $(,)?) => {
+        async {
+            let mut guard = $store.begin_bank_commit($schema, $bank).await?;
+            let result = async {
+                let $tx = &mut guard;
+                $body
+            }
+            .await;
+            $crate::PgStore::finish_bank_commit(guard, result).await
+        }
+    };
 }
 
 fn ann_scan_tuples(config: &HindsightConfig) -> Result<Option<i32>> {

@@ -473,9 +473,8 @@ impl MemoryEngine {
                 self.build_mental_model(bank, request, scope, &config, false),
             ))
             .await?;
-        let (created, identity, new_bank) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
+        let (created, identity, new_bank) =
+            hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
                 ctx.check_cancelled()?;
                 let (row, new_bank) = self
                     .store
@@ -639,24 +638,22 @@ impl MemoryEngine {
                     Box::pin(self.plan_model_patch(&current, patch, scope, clear)),
                 )
                 .await?;
-            let result = self
-                .store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    ctx.check_cancelled()?;
-                    if !PgStore::validate_model_plan_in(tx, &schema, &current).await? {
-                        return Ok(None);
-                    }
-                    PgStore::mutate_mental_model_in(
-                        tx,
-                        &schema,
-                        &current,
-                        model,
-                        config.enable_mental_model_history && !clear && patch.content.is_some(),
-                        true,
-                    )
-                    .await
-                })
-                .await;
+            let result = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                ctx.check_cancelled()?;
+                if !PgStore::validate_model_plan_in(tx, &schema, &current).await? {
+                    return Ok(None);
+                }
+                PgStore::mutate_mental_model_in(
+                    tx,
+                    &schema,
+                    &current,
+                    model,
+                    config.enable_mental_model_history && !clear && patch.content.is_some(),
+                    true,
+                )
+                .await
+            })
+            .await;
             if !matches!(result, Err(Error::Replan)) {
                 return result;
             }
@@ -678,19 +675,18 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         validate_scope(scope)?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                let Some(tags) = PgStore::mental_model_tags_in(tx, &schema, bank, id)
-                    .await?
-                    .filter(|tags| scope.matches(tags.as_deref()))
-                else {
-                    return Ok(false);
-                };
-                crate::ext::check_write_tags(&ctx, tags.as_deref().unwrap_or_default())?;
-                PgStore::delete_mental_model_in(tx, &schema, bank, id).await
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let Some(tags) = PgStore::mental_model_tags_in(tx, &schema, bank, id)
+                .await?
+                .filter(|tags| scope.matches(tags.as_deref()))
+            else {
+                return Ok(false);
+            };
+            crate::ext::check_write_tags(&ctx, tags.as_deref().unwrap_or_default())?;
+            PgStore::delete_mental_model_in(tx, &schema, bank, id).await
+        })
+        .await
     }
 
     /// Search visible models using the shared semantic and lexical ranker.
@@ -1074,24 +1070,22 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         let node = new_node(bank, request.name, request.parent_id, request.managed, None);
-        let (node, bank_receipt) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                let (row, created) = self
-                    .store
-                    .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
-                    .await?;
-                if let Some(parent) = node.parent_id.as_deref() {
-                    let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[parent]).await?;
-                    PageTreeIndex::new(&tree, scope).validate_parent(Some(parent))?;
-                }
-                Ok((
-                    PgStore::upsert_page_in(tx, &schema, &node).await?,
-                    created.then_some(row.internal_id),
-                ))
-            })
-            .await?;
+        let (node, bank_receipt) = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let (row, created) = self
+                .store
+                .ensure_bank_in(tx, &schema, bank, &BankDefaults::default())
+                .await?;
+            if let Some(parent) = node.parent_id.as_deref() {
+                let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[parent]).await?;
+                PageTreeIndex::new(&tree, scope).validate_parent(Some(parent))?;
+            }
+            Ok((
+                PgStore::upsert_page_in(tx, &schema, &node).await?,
+                created.then_some(row.internal_id),
+            ))
+        })
+        .await?;
         self.apply_default_bank_resources(bank, bank_receipt, &ctx)
             .await;
         Ok(node)
@@ -1132,9 +1126,8 @@ impl MemoryEngine {
             request.managed,
             Some(model.id.clone()),
         );
-        let (created, identity, new_bank) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
+        let (created, identity, new_bank) =
+            hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
                 ctx.check_cancelled()?;
                 let (row, new_bank) = self
                     .store
@@ -1230,33 +1223,28 @@ impl MemoryEngine {
                 .await?
                 .is_some_and(|node| node.kind == KnowledgePageKind::Folder)
         {
-            let result = self
-                .store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    ctx.check_cancelled()?;
-                    let tree = PgStore::page_subtrees_in(tx, &schema, bank, &roots).await?;
-                    let index = PageTreeIndex::new(&tree, scope);
-                    let Some(entry) = index.visible_node(id) else {
-                        return Ok(None);
-                    };
-                    if entry.node.kind != KnowledgePageKind::Folder {
-                        return Err(Error::Replan);
-                    }
-                    for node in index.writable_subtree(id)? {
-                        crate::ext::check_write_tags(
-                            &ctx,
-                            node.tags.as_deref().unwrap_or_default(),
-                        )?;
-                    }
-                    let mut node = entry.node.clone();
-                    if let Some(name) = &patch.model.name {
-                        node.name.clone_from(name);
-                    }
-                    changed_parent(&mut node, &patch.parent);
-                    index.authorize_move(&node, &patch.parent)?;
-                    Ok(Some(PgStore::upsert_page_in(tx, &schema, &node).await?))
-                })
-                .await;
+            let result = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                ctx.check_cancelled()?;
+                let tree = PgStore::page_subtrees_in(tx, &schema, bank, &roots).await?;
+                let index = PageTreeIndex::new(&tree, scope);
+                let Some(entry) = index.visible_node(id) else {
+                    return Ok(None);
+                };
+                if entry.node.kind != KnowledgePageKind::Folder {
+                    return Err(Error::Replan);
+                }
+                for node in index.writable_subtree(id)? {
+                    crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
+                }
+                let mut node = entry.node.clone();
+                if let Some(name) = &patch.model.name {
+                    node.name.clone_from(name);
+                }
+                changed_parent(&mut node, &patch.parent);
+                index.authorize_move(&node, &patch.parent)?;
+                Ok(Some(PgStore::upsert_page_in(tx, &schema, &node).await?))
+            })
+            .await;
             if !matches!(result, Err(Error::Replan)) {
                 return result;
             }
@@ -1313,54 +1301,49 @@ impl MemoryEngine {
                 }
                 None
             };
-            let result = self
-                .store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    ctx.check_cancelled()?;
-                    let tree = PgStore::page_subtrees_in(tx, &schema, bank, &roots).await?;
-                    let index = PageTreeIndex::new(&tree, scope);
-                    let Some(locked) = index.visible_node(id) else {
+            let result = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                ctx.check_cancelled()?;
+                let tree = PgStore::page_subtrees_in(tx, &schema, bank, &roots).await?;
+                let index = PageTreeIndex::new(&tree, scope);
+                let Some(locked) = index.visible_node(id) else {
+                    return Ok(None);
+                };
+                if locked.node != current_node {
+                    return Err(Error::Replan);
+                }
+                for node in index.writable_subtree(id)? {
+                    crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
+                }
+                index.authorize_move(&node, &patch.parent)?;
+                if let Some((current, updated)) = model_pair {
+                    if !PgStore::validate_model_plan_in(tx, &schema, &current).await? {
                         return Ok(None);
-                    };
-                    if locked.node != current_node {
-                        return Err(Error::Replan);
                     }
-                    for node in index.writable_subtree(id)? {
-                        crate::ext::check_write_tags(
-                            &ctx,
-                            node.tags.as_deref().unwrap_or_default(),
-                        )?;
-                    }
-                    index.authorize_move(&node, &patch.parent)?;
-                    if let Some((current, updated)) = model_pair {
-                        if !PgStore::validate_model_plan_in(tx, &schema, &current).await? {
-                            return Ok(None);
-                        }
-                        let changed_query = updated.source_query.is_some();
-                        PgStore::mutate_mental_model_in(
+                    let changed_query = updated.source_query.is_some();
+                    PgStore::mutate_mental_model_in(
+                        tx,
+                        &schema,
+                        &current,
+                        updated,
+                        config.enable_mental_model_history && patch.model.content.is_some(),
+                        false,
+                    )
+                    .await?;
+                    if changed_query {
+                        PgStore::enqueue_authorized_mental_model_refresh_in(
                             tx,
                             &schema,
-                            &current,
-                            updated,
-                            config.enable_mental_model_history && patch.model.content.is_some(),
-                            false,
+                            bank,
+                            &current.id,
+                            None,
+                            &ctx,
                         )
                         .await?;
-                        if changed_query {
-                            PgStore::enqueue_authorized_mental_model_refresh_in(
-                                tx,
-                                &schema,
-                                bank,
-                                &current.id,
-                                None,
-                                &ctx,
-                            )
-                            .await?;
-                        }
                     }
-                    Ok(Some(PgStore::upsert_page_in(tx, &schema, &node).await?))
-                })
-                .await;
+                }
+                Ok(Some(PgStore::upsert_page_in(tx, &schema, &node).await?))
+            })
+            .await;
             if !matches!(result, Err(Error::Replan)) {
                 return result;
             }
@@ -1382,27 +1365,26 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         validate_scope(scope)?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[id]).await?;
-                let index = PageTreeIndex::new(&tree, scope);
-                if index.visible_node(id).is_none() {
-                    return Ok(false);
-                }
-                let subtree = index.writable_subtree(id)?;
-                for node in &subtree {
-                    crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
-                }
-                let models: Vec<_> = subtree
-                    .iter()
-                    .filter_map(|node| node.node.mental_model_id.clone())
-                    .collect();
-                PgStore::delete_page_models_in(tx, &schema, bank, &models).await?;
-                PgStore::delete_page_in(tx, &schema, bank, id).await?;
-                Ok(true)
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let tree = PgStore::page_subtrees_in(tx, &schema, bank, &[id]).await?;
+            let index = PageTreeIndex::new(&tree, scope);
+            if index.visible_node(id).is_none() {
+                return Ok(false);
+            }
+            let subtree = index.writable_subtree(id)?;
+            for node in &subtree {
+                crate::ext::check_write_tags(&ctx, node.tags.as_deref().unwrap_or_default())?;
+            }
+            let models: Vec<_> = subtree
+                .iter()
+                .filter_map(|node| node.node.mental_model_id.clone())
+                .collect();
+            PgStore::delete_page_models_in(tx, &schema, bank, &models).await?;
+            PgStore::delete_page_in(tx, &schema, bank, id).await?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Search only documents that are part of the knowledge page tree.
@@ -1525,9 +1507,8 @@ impl MemoryEngine {
             created_at: now,
             updated_at: now,
         };
-        let (directive, bank_receipt) = self
-            .store
-            .with_bank_commit(&schema, bank, async |tx| {
+        let (directive, bank_receipt) =
+            hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
                 ctx.check_cancelled()?;
                 let (row, created) = self
                     .store
@@ -1606,40 +1587,39 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         validate_scope(scope)?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                let Some(mut directive) = PgStore::get_directive_in(tx, &schema, bank, id, true)
-                    .await?
-                    .filter(|directive| directive_visible(directive, scope))
-                else {
-                    return Ok(None);
-                };
-                scoped_tags(scope, directive.tags.as_deref())?;
-                crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
-                if let Some(name) = patch.name {
-                    validate_name(&name)?;
-                    directive.name = name;
-                }
-                if let Some(content) = patch.content {
-                    directive.content = content;
-                }
-                if let Some(priority) = patch.priority {
-                    directive.priority = priority;
-                }
-                if let Some(active) = patch.is_active {
-                    directive.is_active = active;
-                }
-                if let Some(tags) = patch.tags {
-                    scoped_tags(scope, Some(&tags))?;
-                    crate::ext::check_write_tags(&ctx, &tags)?;
-                    directive.tags = Some(tags);
-                }
-                Ok(Some(
-                    PgStore::upsert_directive_in(tx, &schema, &directive).await?,
-                ))
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let Some(mut directive) = PgStore::get_directive_in(tx, &schema, bank, id, true)
+                .await?
+                .filter(|directive| directive_visible(directive, scope))
+            else {
+                return Ok(None);
+            };
+            scoped_tags(scope, directive.tags.as_deref())?;
+            crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
+            if let Some(name) = patch.name {
+                validate_name(&name)?;
+                directive.name = name;
+            }
+            if let Some(content) = patch.content {
+                directive.content = content;
+            }
+            if let Some(priority) = patch.priority {
+                directive.priority = priority;
+            }
+            if let Some(active) = patch.is_active {
+                directive.is_active = active;
+            }
+            if let Some(tags) = patch.tags {
+                scoped_tags(scope, Some(&tags))?;
+                crate::ext::check_write_tags(&ctx, &tags)?;
+                directive.tags = Some(tags);
+            }
+            Ok(Some(
+                PgStore::upsert_directive_in(tx, &schema, &directive).await?,
+            ))
+        })
+        .await
     }
 
     /// Remove a visible and writable directive.
@@ -1656,20 +1636,19 @@ impl MemoryEngine {
         let ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         validate_scope(scope)?;
-        self.store
-            .with_bank_commit(&schema, bank, async |tx| {
-                ctx.check_cancelled()?;
-                let Some(directive) = PgStore::get_directive_in(tx, &schema, bank, id, true)
-                    .await?
-                    .filter(|directive| directive_visible(directive, scope))
-                else {
-                    return Ok(false);
-                };
-                scoped_tags(scope, directive.tags.as_deref())?;
-                crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
-                PgStore::delete_directive_in(tx, &schema, bank, id).await
-            })
-            .await
+        hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+            ctx.check_cancelled()?;
+            let Some(directive) = PgStore::get_directive_in(tx, &schema, bank, id, true)
+                .await?
+                .filter(|directive| directive_visible(directive, scope))
+            else {
+                return Ok(false);
+            };
+            scoped_tags(scope, directive.tags.as_deref())?;
+            crate::ext::check_write_tags(&ctx, directive.tags.as_deref().unwrap_or_default())?;
+            PgStore::delete_directive_in(tx, &schema, bank, id).await
+        })
+        .await
     }
 }
 

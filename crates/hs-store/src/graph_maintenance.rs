@@ -88,7 +88,7 @@ impl PgStore {
         let mut count = 0;
         for bank in banks {
             count += usize::from(
-                self.with_bank_commit(s, &bank, async |tx| queue_job(tx, s, &bank).await)
+                crate::bank_commit!(self, s, &bank, async |tx| queue_job(tx, s, &bank).await)
                     .await?,
             );
         }
@@ -108,7 +108,7 @@ impl PgStore {
     ) -> Result<GraphMaintenanceBatch> {
         let graph = s.qualify("graph_maintenance_queue");
         let units = s.qualify("memory_units");
-        let work = self.with_bank_commit(s,bank,async |tx|{
+        let work = crate::bank_commit!(self, s,bank,async |tx|{
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             let seeds: Vec<(MemoryId, time::OffsetDateTime, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("WITH selected AS (SELECT unit_id FROM {graph} WHERE bank_id=$1 ORDER BY enqueued_at,unit_id LIMIT 128 FOR UPDATE), stamp AS MATERIALIZED(SELECT clock_timestamp() AS at), claimed AS (UPDATE {graph} q SET claimed_at=stamp.at FROM selected,stamp WHERE q.bank_id=$1 AND q.unit_id=selected.unit_id RETURNING q.unit_id,q.claimed_at) SELECT c.unit_id,c.claimed_at,u.fact_type FROM claimed c LEFT JOIN {units} u ON u.bank_id=$1 AND u.id=c.unit_id")))
                 .bind(bank).fetch_all(&mut **tx).await.map_err(db)?;
@@ -128,7 +128,7 @@ impl PgStore {
         let links = self
             .retain_semantic_links_for_types(s, bank, &ids, &[], minimum, true, &facts)
             .await?;
-        self.with_bank_commit(s,bank,async |tx|{
+        crate::bank_commit!(self, s,bank,async |tx|{
             Self::require_worker_claim_in(tx,s,bank,claim).await?;
             // Only publish links originating from a still-claimed victim. A fresh
             // deletion can invalidate the read without losing the new queue row.

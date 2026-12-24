@@ -18,10 +18,10 @@ pub(crate) fn register(routes: &mut Routes) {
     const SESSIONS: &str = "/v1/default/banks/{bank_id}/sessions";
     const SESSION: &str = "/v1/default/banks/{bank_id}/sessions/{session_id}";
     routes.get(SESSIONS, list);
-    routes.post(SESSION, crate::http::local(append));
+    routes.post(SESSION, append);
     routes.get(SESSION, get);
-    routes.patch(SESSION, crate::http::local(update));
-    routes.delete(SESSION, crate::http::local(delete));
+    routes.patch(SESSION, update);
+    routes.delete(SESSION, delete);
     routes.get("/v1/default/banks/{bank_id}/sessions/search", search);
     routes.post_path(
         SESSION,

@@ -189,6 +189,15 @@ fn body<T: serde::de::DeserializeOwned>(
     ApiJson::from_value(Value::Object(args), operation, None)
 }
 
+/// Build a handler future on the heap, outside the stack frame of `dispatch`. That
+/// frame would otherwise reserve space for every tool's future at once.
+#[inline(never)]
+fn boxed<'a, F: Future + Send + 'a>(
+    build: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
+    Box::pin(build())
+}
+
 impl Server {
     async fn retain(
         &self,
@@ -211,7 +220,7 @@ impl Server {
         check_body_limit(&args, self.state.body_limit())?;
         let item: RetainItem = decode(Value::Object(args))?;
         let engine = self.state.engine.clone();
-        self.state.local_executor.execute(move || async move {
+        boxed(move || async move {
             let result: hs_core::Result<Value> = if asynchronous {
                 engine.submit_async_retain_with_config(&scope.bank.bank, vec![item], RetainOptions::default(), &scope.ctx, Some(&scope.config)).await
                     .map(|ids| json!({"status":"accepted","message":"Memory storage initiated","operation_id":ids.first()}))
@@ -220,7 +229,7 @@ impl Server {
                     .map(|outcome| json!({"status":"completed","message":"Memory stored successfully","memory_ids":outcome.unit_ids.into_iter().flatten().collect::<Vec<_>>()}))
             };
             result.map_err(ApiError)
-        }).await?
+        }).await
     }
 
     #[allow(clippy::too_many_lines)] // Explicit mapping of the reference tool contract.
@@ -282,7 +291,7 @@ impl Server {
         macro_rules! endpoint {
             ($endpoint:ident, $future:expr) => {
                 self.state
-                    .mcp_endpoint(&endpoints::$endpoint, $future)
+                    .mcp_endpoint(&endpoints::$endpoint, boxed(move || $future))
                     .await?
             };
         }
@@ -299,31 +308,19 @@ impl Server {
             }};
         }
         macro_rules! plain {
-            ($endpoint:ident, $handler:path, $path:expr) => {{ endpoint!($endpoint, $handler(State(self.state.clone()), $path)).0 }};
-        }
-        macro_rules! local_plain {
             ($endpoint:ident, $handler:path, $path:expr) => {{
                 let path = $path;
                 let state = State(self.state.clone());
-                endpoint!($endpoint, async {
-                    self.state
-                        .local_executor
-                        .execute(move || $handler(state, path))
-                        .await?
-                })
-                .0
+                endpoint!($endpoint, $handler(state, path)).0
             }};
         }
-        macro_rules! local_body {
+        macro_rules! with_body {
             ($endpoint:ident, $handler:path, $path:expr) => {{
                 let path = $path;
                 let state = State(self.state.clone());
                 endpoint!($endpoint, async move {
                     let body = body(args, Some(endpoints::$endpoint.operation()), limit)?;
-                    self.state
-                        .local_executor
-                        .execute(move || $handler(state, path, body))
-                        .await?
+                    $handler(state, path, body).await
                 })
             }};
         }
@@ -343,90 +340,84 @@ impl Server {
                 let engine = self.state.engine.clone();
                 let bank = scope.bank.bank;
                 let ctx = scope.ctx;
-                self.state
-                    .local_executor
-                    .execute(move || async move {
-                        let result = match id {
-                            ToolId::CreateKnowledgeBank => {
-                                engine.create_knowledge_bank(&bank, &ctx).await?
-                            }
-                            ToolId::ListKnowledgeBanks => {
-                                engine
-                                    .list_knowledge_banks(
-                                        args.get("q")
-                                            .or_else(|| args.get("query"))
-                                            .and_then(Value::as_str),
-                                        args.get("limit").and_then(Value::as_i64).unwrap_or(100),
-                                        args.get("offset").and_then(Value::as_i64).unwrap_or(0),
-                                        &ctx,
-                                    )
-                                    .await?
-                            }
-                            ToolId::GetKnowledgeBank => {
-                                engine.knowledge_bank_statistics(&bank, &ctx).await?
-                            }
-                            ToolId::DeleteKnowledgeBank => {
-                                engine.remove_knowledge_bank(&bank, &ctx).await?
-                            }
-                            ToolId::ListKnowledgeDocuments => {
-                                engine
-                                    .list_knowledge_documents(
-                                        &bank,
-                                        decode(Value::Object(args))?,
-                                        &ctx,
-                                    )
-                                    .await?
-                            }
-                            ToolId::GetKnowledgeDocument => {
-                                engine
-                                    .get_knowledge_document(
-                                        &bank,
-                                        &required(&args, "document_id")?,
-                                        &ctx,
-                                    )
-                                    .await?
-                            }
-                            ToolId::DeleteKnowledgeDocument => {
-                                engine
-                                    .remove_knowledge_document(
-                                        &bank,
-                                        &required(&args, "document_id")?,
-                                        &ctx,
-                                    )
-                                    .await?
-                            }
-                            ToolId::ListKnowledgeTags => {
-                                engine
-                                    .list_knowledge_tags(
-                                        &bank,
-                                        args.get("q")
-                                            .or_else(|| args.get("query"))
-                                            .and_then(Value::as_str),
-                                        args.get("limit").and_then(Value::as_i64).unwrap_or(100),
-                                        args.get("offset").and_then(Value::as_i64).unwrap_or(0),
-                                        &ctx,
-                                    )
-                                    .await?
-                            }
-                            ToolId::IngestKnowledgeText => {
-                                let item: hs_engine::knowledge::KnowledgeTextItem =
-                                    decode(Value::Object(args))?;
-                                let result = engine
-                                    .ingest_knowledge(&bank, vec![item.into()], false, &ctx)
-                                    .await?;
-                                serde_json::to_value(result)
-                                    .map_err(|error| Error::Other(error.into()))?
-                            }
-                            ToolId::SearchKnowledgeBank => {
-                                engine
-                                    .search_knowledge(&bank, decode(Value::Object(args))?, &ctx)
-                                    .await?
-                            }
-                            _ => unreachable!("knowledge tools handled above"),
-                        };
-                        Ok::<_, ApiError>(result)
-                    })
-                    .await??
+                boxed(move || async move {
+                    let result = match id {
+                        ToolId::CreateKnowledgeBank => {
+                            engine.create_knowledge_bank(&bank, &ctx).await?
+                        }
+                        ToolId::ListKnowledgeBanks => {
+                            engine
+                                .list_knowledge_banks(
+                                    args.get("q")
+                                        .or_else(|| args.get("query"))
+                                        .and_then(Value::as_str),
+                                    args.get("limit").and_then(Value::as_i64).unwrap_or(100),
+                                    args.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                                    &ctx,
+                                )
+                                .await?
+                        }
+                        ToolId::GetKnowledgeBank => {
+                            engine.knowledge_bank_statistics(&bank, &ctx).await?
+                        }
+                        ToolId::DeleteKnowledgeBank => {
+                            engine.remove_knowledge_bank(&bank, &ctx).await?
+                        }
+                        ToolId::ListKnowledgeDocuments => {
+                            engine
+                                .list_knowledge_documents(&bank, decode(Value::Object(args))?, &ctx)
+                                .await?
+                        }
+                        ToolId::GetKnowledgeDocument => {
+                            engine
+                                .get_knowledge_document(
+                                    &bank,
+                                    &required(&args, "document_id")?,
+                                    &ctx,
+                                )
+                                .await?
+                        }
+                        ToolId::DeleteKnowledgeDocument => {
+                            engine
+                                .remove_knowledge_document(
+                                    &bank,
+                                    &required(&args, "document_id")?,
+                                    &ctx,
+                                )
+                                .await?
+                        }
+                        ToolId::ListKnowledgeTags => {
+                            engine
+                                .list_knowledge_tags(
+                                    &bank,
+                                    args.get("q")
+                                        .or_else(|| args.get("query"))
+                                        .and_then(Value::as_str),
+                                    args.get("limit").and_then(Value::as_i64).unwrap_or(100),
+                                    args.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                                    &ctx,
+                                )
+                                .await?
+                        }
+                        ToolId::IngestKnowledgeText => {
+                            let item: hs_engine::knowledge::KnowledgeTextItem =
+                                decode(Value::Object(args))?;
+                            let result = engine
+                                .ingest_knowledge(&bank, vec![item.into()], false, &ctx)
+                                .await?;
+                            serde_json::to_value(result)
+                                .map_err(|error| Error::Other(error.into()))?
+                        }
+                        ToolId::SearchKnowledgeBank => {
+                            engine
+                                .search_knowledge(&bank, decode(Value::Object(args))?, &ctx)
+                                .await?
+                        }
+                        _ => unreachable!("knowledge tools handled above"),
+                    };
+                    Ok::<_, ApiError>(result)
+                })
+                .await?
             }
             ToolId::ListSessions | ToolId::GetSession | ToolId::SearchSessions => {
                 check_body_limit(&args, limit)?;
@@ -471,7 +462,8 @@ impl Server {
             }
             ToolId::Recall => {
                 recall_arguments(&mut args);
-                let result = endpoint!(RECALL, async {
+                let config = scope.config.clone();
+                let result = endpoint!(RECALL, async move {
                     if scope.bank.identity.is_none() {
                         return Err(Error::NotFound("Bank not found".into()).into());
                     }
@@ -483,7 +475,6 @@ impl Server {
                         .map_err(ApiError)
                 });
                 let bytes = super::wire::recall_work_bytes(&result);
-                let config = scope.config;
                 return self
                     .state
                     .engine
@@ -494,28 +485,20 @@ impl Server {
             }
             ToolId::Reflect => {
                 let (based_on, trace) = reflect_arguments(&mut args);
-                let result = endpoint!(REFLECT, async {
+                let result = endpoint!(REFLECT, async move {
                     let input: ApiJson<hs_engine::reflect::ReflectRequest> =
                         body(args, Some(endpoints::REFLECT.operation()), limit)?;
                     let engine = self.state.engine.clone();
                     let config = scope.config;
                     let bank = scope.bank.bank;
                     let ctx = scope.ctx;
-                    self.state
-                        .local_executor
-                        .execute(move || async move {
-                            engine
-                                .reflect_with_config(
-                                    &bank,
-                                    input.0,
-                                    &ctx,
-                                    &config,
-                                    trace && !based_on,
-                                )
-                                .await
-                                .map_err(ApiError)
-                        })
-                        .await?
+                    async move {
+                        engine
+                            .reflect_with_config(&bank, input.0, &ctx, &config, trace && !based_on)
+                            .await
+                            .map_err(ApiError)
+                    }
+                    .await
                 });
                 let bytes = super::wire::reflect_work_bytes(&result, based_on, trace);
                 return self
@@ -527,7 +510,7 @@ impl Server {
                     .await?;
             }
             ToolId::ListBanks => {
-                let page = endpoint!(LIST_BANKS, async {
+                let page = endpoint!(LIST_BANKS, async move {
                     banks::list_banks(
                         State(self.state.clone()),
                         Extension(scope.ctx),
@@ -539,7 +522,7 @@ impl Server {
                 return ToolOutput::serialize(&page, structured);
             }
             ToolId::CreateBank | ToolId::UpdateBank => {
-                endpoint!(PUT_BANK, self.write_bank(&scope, args))
+                endpoint!(PUT_BANK, async move { self.write_bank(&scope, args).await })
             }
             ToolId::GetBank => {
                 // There is no live HTTP GET profile endpoint to label this read.
@@ -563,14 +546,14 @@ impl Server {
             ToolId::GetBankStats => query!(BANK_STATS, banks::stats, path!()),
             ToolId::DeleteBank => {
                 let bank_id = scope.bank.bank.clone();
-                let mut value = local_plain!(DELETE_BANK, banks::delete_bank, path!());
+                let mut value = plain!(DELETE_BANK, banks::delete_bank, path!());
                 value["status"] = json!("deleted");
                 value["bank_id"] = json!(bank_id);
                 value
             }
             ToolId::ClearMemories => {
                 let bank_id = scope.bank.bank.clone();
-                let mut value = endpoint!(CLEAR_MEMORIES, async {
+                let mut value = endpoint!(CLEAR_MEMORIES, async move {
                     let state = State(self.state.clone());
                     let path = path!();
                     let query =
@@ -605,7 +588,7 @@ impl Server {
                         json!(if restore { "valid" } else { "invalidated" }),
                     );
                 }
-                local_body!(
+                with_body!(
                     UPDATE_MEMORY,
                     memory::update_memory,
                     path!("memory_id", resource)
@@ -614,7 +597,7 @@ impl Server {
             }
             ToolId::UpdateDocument => {
                 let resource = take_id(&mut args, "document_id")?;
-                let _ = local_body!(
+                let _ = with_body!(
                     UPDATE_DOCUMENT,
                     documents::update,
                     path!("document_id", resource.clone())
@@ -634,7 +617,7 @@ impl Server {
             ),
             ToolId::DeleteDocument => {
                 let resource = take_id(&mut args, "document_id")?;
-                let mut value = local_plain!(
+                let mut value = plain!(
                     DELETE_DOCUMENT,
                     documents::delete,
                     path!("document_id", resource.clone())
@@ -645,7 +628,7 @@ impl Server {
             }
             ToolId::ListOperations => {
                 let path = path!();
-                return Ok(endpoint!(LIST_OPERATIONS, async {
+                return Ok(endpoint!(LIST_OPERATIONS, async move {
                     let query =
                         ApiQuery::from_values(args, Some(endpoints::LIST_OPERATIONS.operation()))?;
                     operations::list_operations_with(
@@ -659,7 +642,7 @@ impl Server {
             }
             ToolId::GetOperation => {
                 let path = path!("operation_id", take_id(&mut args, "operation_id")?);
-                return Ok(endpoint!(GET_OPERATION, async {
+                return Ok(endpoint!(GET_OPERATION, async move {
                     let query =
                         ApiQuery::from_values(args, Some(endpoints::GET_OPERATION.operation()))?;
                     operations::get_operation_with(
@@ -674,7 +657,7 @@ impl Server {
                     .await
                 }));
             }
-            ToolId::CancelOperation => local_plain!(
+            ToolId::CancelOperation => plain!(
                 CANCEL_OPERATION,
                 operations::cancel_operation,
                 path!("operation_id", take_id(&mut args, "operation_id")?)
@@ -692,7 +675,7 @@ impl Server {
             ToolId::SearchMentalModels => {
                 let config = scope.config.clone();
                 let path = path!();
-                let page = endpoint!(SEARCH_MODELS, async {
+                let page = endpoint!(SEARCH_MODELS, async move {
                     let ApiQuery(query) =
                         ApiQuery::from_values(args, Some(endpoints::SEARCH_MODELS.operation()))?;
                     models::query_search(&self.state, &path, query, false, Some(&config)).await
@@ -716,14 +699,14 @@ impl Server {
                     args.insert("id".into(), value);
                 }
                 trigger_patch(&mut args, TriggerTarget::NewModel)?;
-                let Json(mut value) = local_body!(CREATE_MODEL, models::create_model, path!());
+                let Json(mut value) = with_body!(CREATE_MODEL, models::create_model, path!());
                 created(&mut value, "Mental model", &name);
                 value
             }
             ToolId::UpdateMentalModel => {
                 trigger_patch(&mut args, TriggerTarget::Model)?;
                 return ToolOutput::serialize(
-                    &local_body!(
+                    &with_body!(
                         UPDATE_MODEL,
                         models::update_model,
                         path!("mental_model_id", take_id(&mut args, "mental_model_id")?)
@@ -734,7 +717,7 @@ impl Server {
             }
             ToolId::DeleteMentalModel => {
                 let resource = take_id(&mut args, "mental_model_id")?;
-                local_plain!(
+                plain!(
                     DELETE_MODEL,
                     models::delete_model,
                     path!("mental_model_id", resource.clone())
@@ -743,7 +726,7 @@ impl Server {
             }
             ToolId::RefreshMentalModel => {
                 let resource = take_id(&mut args, "mental_model_id")?;
-                let Json(mut value) = local_body!(
+                let Json(mut value) = with_body!(
                     REFRESH_MODEL,
                     models::refresh_model,
                     path!("mental_model_id", resource.clone())
@@ -753,7 +736,7 @@ impl Server {
             }
             ToolId::ClearMentalModel => {
                 let resource = take_id(&mut args, "mental_model_id")?;
-                let value = local_plain!(
+                let value = plain!(
                     CLEAR_MODEL,
                     models::clear_model_id,
                     path!("mental_model_id", resource.clone())
@@ -762,7 +745,7 @@ impl Server {
             }
             ToolId::GetPageTree => {
                 let path = path!();
-                return Ok(endpoint!(PAGE_TREE, async {
+                return Ok(endpoint!(PAGE_TREE, async move {
                     let query =
                         ApiQuery::from_values(args, Some(endpoints::PAGE_TREE.operation()))?;
                     models::page_tree_with(State(self.state.clone()), path, query, move |tree| {
@@ -774,7 +757,7 @@ impl Server {
             ToolId::SearchPages => {
                 let config = scope.config.clone();
                 let path = path!();
-                let page = endpoint!(SEARCH_PAGES, async {
+                let page = endpoint!(SEARCH_PAGES, async move {
                     let ApiQuery(query) =
                         ApiQuery::from_values(args, Some(endpoints::SEARCH_PAGES.operation()))?;
                     models::query_search(&self.state, &path, query, true, Some(&config)).await
@@ -788,13 +771,13 @@ impl Server {
                 path!("page_id", take_id(&mut args, "page_id")?)
             ),
             ToolId::CreatePageFolder => {
-                let (_, Json(node)) = local_body!(CREATE_FOLDER, models::create_folder, path!());
+                let (_, Json(node)) = with_body!(CREATE_FOLDER, models::create_folder, path!());
                 return ToolOutput::serialize(&node, structured);
             }
             ToolId::CreatePage => {
                 let name = required(&args, "name")?;
                 trigger_patch(&mut args, TriggerTarget::Page)?;
-                let (_, Json(mut value)) = local_body!(CREATE_PAGE, models::create_page, path!());
+                let (_, Json(mut value)) = with_body!(CREATE_PAGE, models::create_page, path!());
                 created(&mut value, "Page", &name);
                 value
             }
@@ -803,7 +786,7 @@ impl Server {
                 if args.get("parent_id").and_then(Value::as_str) == Some("root") {
                     args.insert("parent_id".into(), Value::Null);
                 }
-                let Json(node) = local_body!(
+                let Json(node) = with_body!(
                     UPDATE_NODE,
                     models::update_node,
                     path!("node_id", take_id(&mut args, "node_id")?)
@@ -812,7 +795,7 @@ impl Server {
             }
             ToolId::DeletePageNode => {
                 let resource = take_id(&mut args, "node_id")?;
-                local_plain!(
+                plain!(
                     DELETE_NODE,
                     models::delete_node,
                     path!("node_id", resource.clone())
@@ -824,11 +807,11 @@ impl Server {
                 return ToolOutput::serialize(&page.page, structured);
             }
             ToolId::CreateDirective => {
-                local_body!(CREATE_DIRECTIVE, models::create_directive, path!()).0
+                with_body!(CREATE_DIRECTIVE, models::create_directive, path!()).0
             }
             ToolId::DeleteDirective => {
                 let resource = take_id(&mut args, "directive_id")?;
-                local_plain!(
+                plain!(
                     DELETE_DIRECTIVE,
                     models::delete_directive,
                     path!("directive_id", resource.clone())

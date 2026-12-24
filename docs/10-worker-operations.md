@@ -85,7 +85,7 @@ Operation types and handlers:
      RETURNING *;
      ```
      (Port the exact SQL from `ops_postgresql.py` claim functions — the above shows intent.)
-- Execute each claimed task on the worker’s Tokio local task set (D-090), tracked in a `JoinSet`, with a
+- Execute each claimed task as a multithreaded Tokio task (D-090), tracked in a `JoinSet`, with a
   per-type wall-clock ceiling (`_wall_timeout_for`, e.g. consolidation 7200 s) via
   `tokio::time::timeout` + `CancellationToken`.
 - Completion: `completed` + `result_metadata`, `completed_at`. Failure: retry with

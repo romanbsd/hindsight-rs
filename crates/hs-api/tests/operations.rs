@@ -238,27 +238,25 @@ async fn consolidation_scope_preview_tree_and_clear() {
         .ensure_bank(&schema, "operations-test", &BankDefaults::default())
         .await
         .unwrap();
-    let source = fixture
-        .store
-        .with_bank_commit(&schema, "operations-test", async |tx| {
-            let mut source = NewUnit::new("Original fact".into(), FactType::World);
-            source.embedding = Some(Vector::from(vec![1., 0., 0.]));
-            let source = fixture
-                .store
-                .insert_facts_batch(tx, &schema, "operations-test", &[source])
-                .await?[0];
-            let mut observation = NewUnit::new("Consolidated fact".into(), FactType::Observation);
-            observation.tags = vec!["topic".into()];
-            observation.source_memory_ids = vec![source];
-            observation.embedding = Some(Vector::from(vec![1., 0., 0.]));
-            fixture
-                .store
-                .insert_observation(tx, &schema, "operations-test", &observation)
-                .await?;
-            Ok(source)
-        })
-        .await
-        .unwrap();
+    let source = hs_store::bank_commit!(fixture.store, &schema, "operations-test", async |tx| {
+        let mut source = NewUnit::new("Original fact".into(), FactType::World);
+        source.embedding = Some(Vector::from(vec![1., 0., 0.]));
+        let source = fixture
+            .store
+            .insert_facts_batch(tx, &schema, "operations-test", &[source])
+            .await?[0];
+        let mut observation = NewUnit::new("Consolidated fact".into(), FactType::Observation);
+        observation.tags = vec!["topic".into()];
+        observation.source_memory_ids = vec![source];
+        observation.embedding = Some(Vector::from(vec![1., 0., 0.]));
+        fixture
+            .store
+            .insert_observation(tx, &schema, "operations-test", &observation)
+            .await?;
+        Ok(source)
+    })
+    .await
+    .unwrap();
     let (status, scopes, _) = fixture
         .request(Method::GET, &format!("{BANK}/observations/scopes"), None)
         .await;

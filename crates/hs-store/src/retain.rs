@@ -687,7 +687,7 @@ impl PgStore {
         operation: OperationId,
         doc: &str,
     ) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::complete_retain_ann_in(tx, s, bank, operation, doc).await
         })
         .await

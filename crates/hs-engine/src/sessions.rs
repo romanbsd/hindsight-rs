@@ -605,81 +605,128 @@ impl MemoryEngine {
             {
                 return Ok(reply);
             }
-            return self
-                .store
-                .with_bank_commit(&s, bank, async |tx| {
-                    let Some(mut row) = PgStore::session_in(tx, &s, bank, id, true).await? else {
-                        return Ok(empty_response());
-                    };
-                    let now = row.db_now;
-                    let out = poll_in(tx, &s, bank, &mut row, request.acked_thought, now).await?;
-                    PgStore::session_ack_in(tx, &s, bank, id, row.header.acked_thought).await?;
-                    Ok(out)
-                })
-                .await;
+            return hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+                let Some(mut row) = PgStore::session_in(tx, &s, bank, id, true).await? else {
+                    return Ok(empty_response());
+                };
+                let now = row.db_now;
+                let out = poll_in(tx, &s, bank, &mut row, request.acked_thought, now).await?;
+                PgStore::session_ack_in(tx, &s, bank, id, row.header.acked_thought).await?;
+                Ok(out)
+            })
+            .await;
         }
         // Resolve defaults outside the write lock. Existing session settings
         // stay fixed unless the append supplies an explicit override.
         let config = self.resolver.resolve(bank, &ctx).await?;
-        let (response, created) = self
-            .store
-            .with_bank_commit(&s, bank, async |tx| {
-                let mut created = None;
-                let mut row = if let Some(row) = PgStore::session_in(tx, &s, bank, id, true).await?
-                {
-                    row
-                } else {
-                    let mut settings = defaults(&config);
-                    if let Some(opts) = &request.session {
-                        opts.apply(&mut settings);
-                    }
-                    let doc = request
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.document_id.as_deref())
-                        .filter(|d| !d.is_empty())
-                        .map_or_else(|| format!("session:{id}"), str::to_owned);
-                    created = self
-                        .store
-                        .create_session_in(tx, &s, bank, id, &doc, &settings)
-                        .await?;
-                    PgStore::session_in(tx, &s, bank, id, true)
-                        .await?
-                        .ok_or_else(absent)?
-                };
-                let now = row.db_now;
+        let (response, created) = hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            let mut created = None;
+            let mut row = if let Some(row) = PgStore::session_in(tx, &s, bank, id, true).await? {
+                row
+            } else {
+                let mut settings = defaults(&config);
                 if let Some(opts) = &request.session {
-                    opts.apply(&mut row.header.settings);
-                    if let Some(metadata) = &opts.metadata {
-                        row.header.metadata.extend(metadata.iter().map(|(k, v)| {
-                            (sanitize_text(k.clone()), json!(sanitize_text(v.clone())))
-                        }));
-                    }
+                    opts.apply(&mut settings);
                 }
-                let mut state = read_watch(&row)?;
-                let ids = request
-                    .messages
-                    .iter()
-                    .map(|m| m.id.clone())
-                    .collect::<Vec<_>>();
-                let mut seen = PgStore::session_stored_ids(tx, &s, bank, id, &ids).await?;
-                let mut turns = Vec::new();
-                let mut fresh = 0_i32;
-                let mut verdicts = HashMap::new();
-                for m in &request.messages {
-                    if !seen.insert(m.id.clone()) {
-                        continue;
-                    }
-                    let seq = row.header.last_seq.checked_add(1).ok_or_else(|| {
+                let doc = request
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.document_id.as_deref())
+                    .filter(|d| !d.is_empty())
+                    .map_or_else(|| format!("session:{id}"), str::to_owned);
+                created = self
+                    .store
+                    .create_session_in(tx, &s, bank, id, &doc, &settings)
+                    .await?;
+                PgStore::session_in(tx, &s, bank, id, true)
+                    .await?
+                    .ok_or_else(absent)?
+            };
+            let now = row.db_now;
+            if let Some(opts) = &request.session {
+                opts.apply(&mut row.header.settings);
+                if let Some(metadata) = &opts.metadata {
+                    row.header.metadata.extend(
+                        metadata.iter().map(|(k, v)| {
+                            (sanitize_text(k.clone()), json!(sanitize_text(v.clone())))
+                        }),
+                    );
+                }
+            }
+            let mut state = read_watch(&row)?;
+            let ids = request
+                .messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>();
+            let mut seen = PgStore::session_stored_ids(tx, &s, bank, id, &ids).await?;
+            let mut turns = Vec::new();
+            let mut fresh = 0_i32;
+            let mut verdicts = HashMap::new();
+            for m in &request.messages {
+                if !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                let seq =
+                    row.header.last_seq.checked_add(1).ok_or_else(|| {
                         Error::BadRequest("Session sequence exceeded limit".into())
                     })?;
-                    let turn = turn_of(m, seq, now)?;
-                    if turn.is_some() {
-                        row.header.last_seq = seq;
+                let turn = turn_of(m, seq, now)?;
+                if turn.is_some() {
+                    row.header.last_seq = seq;
+                }
+                if row.header.settings.thoughts
+                    && let Some((p, why)) = state.read(m, turn.as_ref(), row.header.last_seq, now)
+                {
+                    record(
+                        tx,
+                        &s,
+                        bank,
+                        &mut row,
+                        &watch::moment_record(&p, &format!("not checked: {why}"), now),
+                        None,
+                    )
+                    .await?;
+                }
+                if let Some(t) = turn {
+                    if t.role == TurnRole::Assistant {
+                        for (n, fb) in feedback(&t.content) {
+                            if !verdicts.contains_key(&n) || fb["verdict"] == "used" {
+                                verdicts.insert(n, fb);
+                            }
+                        }
                     }
+                    turns.push(t);
+                }
+                fresh = fresh.saturating_add(1);
+            }
+            PgStore::append_session_turns(
+                tx,
+                &s,
+                bank,
+                id,
+                &turns,
+                row.header.settings.index_tool_output,
+            )
+            .await?;
+            if let Some(files) = request.state.and_then(|s| s.files)
+                && row.header.settings.thoughts
+            {
+                state.files = files.into_iter().take(200).collect();
+            }
+            if request.turn_end {
+                let last = if let Some(m) = request.messages.last() {
+                    Some(m.id.clone())
+                } else {
+                    PgStore::session_message_id(tx, &s, bank, id, row.header.last_seq)
+                        .await?
+                        .or_else(|| row.last_turn_end.clone())
+                };
+                if last != row.last_turn_end {
+                    row.last_turn_end = last;
+                    row.turns_since_save = row.turns_since_save.saturating_add(1);
                     if row.header.settings.thoughts
-                        && let Some((p, why)) =
-                            state.read(m, turn.as_ref(), row.header.last_seq, now)
+                        && let Some((p, why)) = state.end()
                     {
                         record(
                             tx,
@@ -691,92 +738,40 @@ impl MemoryEngine {
                         )
                         .await?;
                     }
-                    if let Some(t) = turn {
-                        if t.role == TurnRole::Assistant {
-                            for (n, fb) in feedback(&t.content) {
-                                if !verdicts.contains_key(&n) || fb["verdict"] == "used" {
-                                    verdicts.insert(n, fb);
-                                }
-                            }
-                        }
-                        turns.push(t);
-                    }
-                    fresh = fresh.saturating_add(1);
                 }
-                PgStore::append_session_turns(
-                    tx,
-                    &s,
-                    bank,
-                    id,
-                    &turns,
-                    row.header.settings.index_tool_output,
-                )
-                .await?;
-                if let Some(files) = request.state.and_then(|s| s.files)
-                    && row.header.settings.thoughts
-                {
-                    state.files = files.into_iter().take(200).collect();
-                }
-                if request.turn_end {
-                    let last = if let Some(m) = request.messages.last() {
-                        Some(m.id.clone())
-                    } else {
-                        PgStore::session_message_id(tx, &s, bank, id, row.header.last_seq)
-                            .await?
-                            .or_else(|| row.last_turn_end.clone())
-                    };
-                    if last != row.last_turn_end {
-                        row.last_turn_end = last;
-                        row.turns_since_save = row.turns_since_save.saturating_add(1);
-                        if row.header.settings.thoughts
-                            && let Some((p, why)) = state.end()
-                        {
-                            record(
-                                tx,
-                                &s,
-                                bank,
-                                &mut row,
-                                &watch::moment_record(&p, &format!("not checked: {why}"), now),
-                                None,
-                            )
-                            .await?;
-                        }
+            }
+            if fresh > 0 {
+                row.header.last_event_at = Some(now);
+            }
+            row.header.message_count = row.header.message_count.saturating_add(fresh);
+            apply_feedback(tx, &s, bank, &mut row, &mut state, &verdicts).await?;
+            if row.header.settings.thoughts && !state.inherited && state.goal.chars().count() >= 40
+            {
+                state.inherited = true;
+                let (aside, wrong) =
+                    PgStore::session_inherited_notes(tx, &s, bank, id, &state.goal).await?;
+                for n in aside.into_iter().chain(wrong.iter().copied()) {
+                    if !state.set_aside.contains(&n) {
+                        watch::push_kept(&mut state.set_aside, n, 20);
                     }
                 }
-                if fresh > 0 {
-                    row.header.last_event_at = Some(now);
-                }
-                row.header.message_count = row.header.message_count.saturating_add(fresh);
-                apply_feedback(tx, &s, bank, &mut row, &mut state, &verdicts).await?;
-                if row.header.settings.thoughts
-                    && !state.inherited
-                    && state.goal.chars().count() >= 40
-                {
-                    state.inherited = true;
-                    let (aside, wrong) =
-                        PgStore::session_inherited_notes(tx, &s, bank, id, &state.goal).await?;
-                    for n in aside.into_iter().chain(wrong.iter().copied()) {
-                        if !state.set_aside.contains(&n) {
-                            watch::push_kept(&mut state.set_aside, n, 20);
-                        }
-                    }
-                    for n in wrong {
-                        if !state.found_wrong.contains(&n) {
-                            watch::push_kept(&mut state.found_wrong, n, 20);
-                        }
+                for n in wrong {
+                    if !state.found_wrong.contains(&n) {
+                        watch::push_kept(&mut state.found_wrong, n, 20);
                     }
                 }
-                row.header.pending_since = state
-                    .pending
-                    .as_ref()
-                    .map(|_| row.header.pending_since.unwrap_or(now));
-                write_watch(&mut row, &state)?;
-                let out = poll_in(tx, &s, bank, &mut row, request.acked_thought, now).await?;
-                PgStore::update_session_in(tx, &s, bank, &row, true).await?;
-                queue_if_needed(tx, &s, bank, &row, &config, &ctx).await?;
-                Ok((out, created))
-            })
-            .await?;
+            }
+            row.header.pending_since = state
+                .pending
+                .as_ref()
+                .map(|_| row.header.pending_since.unwrap_or(now));
+            write_watch(&mut row, &state)?;
+            let out = poll_in(tx, &s, bank, &mut row, request.acked_thought, now).await?;
+            PgStore::update_session_in(tx, &s, bank, &row, true).await?;
+            queue_if_needed(tx, &s, bank, &row, &config, &ctx).await?;
+            Ok((out, created))
+        })
+        .await?;
         self.apply_default_bank_resources(bank, created, &ctx).await;
         Ok(response)
     }
@@ -906,17 +901,16 @@ impl MemoryEngine {
             .await?;
         let s = self.schema(&ctx)?;
         let config = self.resolver.resolve(bank, &ctx).await?;
-        self.store
-            .with_bank_commit(&s, bank, async |tx| {
-                let mut row = PgStore::session_in(tx, &s, bank, id, true)
-                    .await?
-                    .ok_or_else(absent)?;
-                request.apply(&mut row.header.settings);
-                PgStore::update_session_in(tx, &s, bank, &row, true).await?;
-                queue_if_needed(tx, &s, bank, &row, &config, &ctx).await?;
-                Ok(row.header.summary(row.db_now))
-            })
-            .await
+        hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            let mut row = PgStore::session_in(tx, &s, bank, id, true)
+                .await?
+                .ok_or_else(absent)?;
+            request.apply(&mut row.header.settings);
+            PgStore::update_session_in(tx, &s, bank, &row, true).await?;
+            queue_if_needed(tx, &s, bank, &row, &config, &ctx).await?;
+            Ok(row.header.summary(row.db_now))
+        })
+        .await
     }
     /// Remove a session and its details while preserving the saved document.
     ///
@@ -1027,63 +1021,62 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<CheckWork> {
         let s = self.schema(ctx)?;
-        self.store
-            .with_bank_commit(&s, bank, async |tx| {
-                PgStore::require_worker_claim_in(tx, &s, bank, ctx.worker_claim.as_ref()).await?;
-                let Some(mut row) = PgStore::session_in(tx, &s, bank, &target.id, true)
-                    .await?
-                    .filter(|r| target.matches(r))
-                else {
+        hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            PgStore::require_worker_claim_in(tx, &s, bank, ctx.worker_claim.as_ref()).await?;
+            let Some(mut row) = PgStore::session_in(tx, &s, bank, &target.id, true)
+                .await?
+                .filter(|r| target.matches(r))
+            else {
+                return Ok(CheckWork::Nothing);
+            };
+            if !row.header.settings.thoughts {
+                return Ok(CheckWork::Nothing);
+            }
+            let now = row.db_now;
+            let mut state = read_watch(&row)?;
+            if state.active_check.is_none() {
+                if let (Some(pending), Some(event)) =
+                    (row.header.pending_since, row.header.last_event_at)
+                {
+                    let settle = after_ms(event, config.session_check_quiet_ms)?
+                        .min(after_ms(pending, config.session_check_max_wait_ms)?);
+                    if settle > now {
+                        return Ok(CheckWork::Waiting(settle));
+                    }
+                }
+                let Some(p) = state.pending.take() else {
                     return Ok(CheckWork::Nothing);
                 };
-                if !row.header.settings.thoughts {
-                    return Ok(CheckWork::Nothing);
+                row.header.pending_since = None;
+                if let Some(reason) = state.skip_reason(&p) {
+                    row.header.checking_since = None;
+                    record(
+                        tx,
+                        &s,
+                        bank,
+                        &mut row,
+                        &watch::moment_record(&p, &format!("skipped: {reason}"), now),
+                        None,
+                    )
+                    .await?;
+                    write_watch(&mut row, &state)?;
+                    PgStore::update_session_in(tx, &s, bank, &row, true).await?;
+                    return Ok(CheckWork::Skipped);
                 }
-                let now = row.db_now;
-                let mut state = read_watch(&row)?;
-                if state.active_check.is_none() {
-                    if let (Some(pending), Some(event)) =
-                        (row.header.pending_since, row.header.last_event_at)
-                    {
-                        let settle = after_ms(event, config.session_check_quiet_ms)?
-                            .min(after_ms(pending, config.session_check_max_wait_ms)?);
-                        if settle > now {
-                            return Ok(CheckWork::Waiting(settle));
-                        }
-                    }
-                    let Some(p) = state.pending.take() else {
-                        return Ok(CheckWork::Nothing);
-                    };
-                    row.header.pending_since = None;
-                    if let Some(reason) = state.skip_reason(&p) {
-                        row.header.checking_since = None;
-                        record(
-                            tx,
-                            &s,
-                            bank,
-                            &mut row,
-                            &watch::moment_record(&p, &format!("skipped: {reason}"), now),
-                            None,
-                        )
-                        .await?;
-                        write_watch(&mut row, &state)?;
-                        PgStore::update_session_in(tx, &s, bank, &row, true).await?;
-                        return Ok(CheckWork::Skipped);
-                    }
-                    state.active_check = Some(p);
-                }
-                let p = state.active_check.clone().ok_or(Error::Replan)?;
-                row.header.checking_since = Some(now);
-                write_watch(&mut row, &state)?;
-                PgStore::update_session_in(tx, &s, bank, &row, false).await?;
-                Ok(CheckWork::Run(
-                    p,
-                    Box::new(state),
-                    row.header.document_id,
-                    row.header.created_at,
-                ))
-            })
-            .await
+                state.active_check = Some(p);
+            }
+            let p = state.active_check.clone().ok_or(Error::Replan)?;
+            row.header.checking_since = Some(now);
+            write_watch(&mut row, &state)?;
+            PgStore::update_session_in(tx, &s, bank, &row, false).await?;
+            Ok(CheckWork::Run(
+                p,
+                Box::new(state),
+                row.header.document_id,
+                row.header.created_at,
+            ))
+        })
+        .await
     }
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // A settled check carries one captured moment through evidence, trace and its guarded commit.
     async fn check_session_moment(
@@ -1258,7 +1251,7 @@ impl MemoryEngine {
             steps.sort_by_key(|(at, _)| *at);
         }
         let trace = json!({"question":watch::QUESTION,"context":watch::chars(&context,4000),"steps":steps.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"memories":memories.iter().map(|m|json!({"id":m.id,"text":watch::chars(&m.text,500)})).collect::<Vec<_>>(),"answer":text,"quote_score":quote_score,"reflect_ms":ms});
-        self.store.with_bank_commit(&s,bank,async|tx|{
+        hs_store::bank_commit!(self.store, &s,bank,async|tx|{
             PgStore::require_worker_claim_in(tx,&s,bank,ctx.worker_claim.as_ref()).await?;
             let Some(mut row)=PgStore::session_in(tx,&s,bank,&target.id,true).await?.filter(|r|r.header.created_at==created)else{return Ok(());};
             let mut current=read_watch(&row)?;current.active_check=None;row.header.checking_since=None;
@@ -1560,44 +1553,41 @@ impl MemoryEngine {
         let saved = row.header.saved_seq;
         // D-107: the save queue entry and checkpoint commit together. A Python
         // plan from an interrupted submission is also recognized.
-        self.store
-            .with_bank_commit(&s, bank, async |tx| {
-                PgStore::require_worker_claim_in(tx, &s, bank, ctx.worker_claim.as_ref()).await?;
-                let Some(mut current) = PgStore::session_in(tx, &s, bank, &target.id, true)
-                    .await?
-                    .filter(|r| r.header.created_at == created)
-                else {
-                    return Ok(None);
-                };
-                if current.header.saved_seq != saved {
-                    return Ok(Some(Timestamp::now()));
-                }
-                if !current.header.settings.document && current.save_plan.is_none() {
-                    return Ok(None);
-                }
-                if let Some(operation) = operation.as_ref()
-                    && !PgStore::session_operation_exists_in(tx, &s, bank, plan.operation_id)
-                        .await?
-                {
-                    PgStore::insert_operation_in(tx, &s, bank, operation).await?;
-                }
-                current.header.saved_seq = plan.to_seq;
-                current.turns_since_save = if current.header.last_seq > plan.to_seq {
-                    current
-                        .turns_since_save
-                        .saturating_sub(row.turns_since_save)
-                } else {
-                    0
-                };
-                current.save_plan = None;
-                if current.header.settings.drop_saved_turns {
-                    PgStore::drop_saved_session_turns(tx, &s, bank, &target.id, plan.to_seq)
-                        .await?;
-                }
-                PgStore::update_session_in(tx, &s, bank, &current, false).await?;
-                Ok((current.header.last_seq > current.header.saved_seq).then(Timestamp::now))
-            })
-            .await
+        hs_store::bank_commit!(self.store, &s, bank, async |tx| {
+            PgStore::require_worker_claim_in(tx, &s, bank, ctx.worker_claim.as_ref()).await?;
+            let Some(mut current) = PgStore::session_in(tx, &s, bank, &target.id, true)
+                .await?
+                .filter(|r| r.header.created_at == created)
+            else {
+                return Ok(None);
+            };
+            if current.header.saved_seq != saved {
+                return Ok(Some(Timestamp::now()));
+            }
+            if !current.header.settings.document && current.save_plan.is_none() {
+                return Ok(None);
+            }
+            if let Some(operation) = operation.as_ref()
+                && !PgStore::session_operation_exists_in(tx, &s, bank, plan.operation_id).await?
+            {
+                PgStore::insert_operation_in(tx, &s, bank, operation).await?;
+            }
+            current.header.saved_seq = plan.to_seq;
+            current.turns_since_save = if current.header.last_seq > plan.to_seq {
+                current
+                    .turns_since_save
+                    .saturating_sub(row.turns_since_save)
+            } else {
+                0
+            };
+            current.save_plan = None;
+            if current.header.settings.drop_saved_turns {
+                PgStore::drop_saved_session_turns(tx, &s, bank, &target.id, plan.to_seq).await?;
+            }
+            PgStore::update_session_in(tx, &s, bank, &current, false).await?;
+            Ok((current.header.last_seq > current.header.saved_seq).then(Timestamp::now))
+        })
+        .await
     }
 }
 

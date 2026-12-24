@@ -234,14 +234,13 @@ async fn exercise_stats(app: &Fixture) {
     );
     fact.mentioned_at = Some("2025-01-01T12:34:56Z".parse().unwrap());
     let schema = hs_store::Schema::new(&app.schema).unwrap();
-    app.store
-        .with_bank_commit(&schema, "alpha", async |tx| {
-            app.store
-                .insert_facts_batch(tx, &schema, "alpha", &[fact])
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(app.store, &schema, "alpha", async |tx| {
+        app.store
+            .insert_facts_batch(tx, &schema, "alpha", &[fact])
+            .await
+    })
+    .await
+    .unwrap();
     let result = request(
         app,
         "GET",
@@ -339,18 +338,16 @@ async fn alias_and_canonical_bank_cannot_claim_same_name_concurrently() {
 
     let (created, creation_ready) = oneshot::channel();
     let (release, released) = oneshot::channel();
-    let canonical = app
-        .store
-        .with_bank_commit(&schema, "collision", async |tx| {
-            let (_, created_now) = app
-                .store
-                .ensure_bank_in(tx, &schema, "collision", &BankDefaults::default())
-                .await?;
-            assert!(created_now);
-            created.send(()).unwrap();
-            released.await.unwrap();
-            Ok(())
-        });
+    let canonical = hs_store::bank_commit!(app.store, &schema, "collision", async |tx| {
+        let (_, created_now) = app
+            .store
+            .ensure_bank_in(tx, &schema, "collision", &BankDefaults::default())
+            .await?;
+        assert!(created_now);
+        created.send(()).unwrap();
+        released.await.unwrap();
+        Ok(())
+    });
     let alias = async {
         creation_ready.await.unwrap();
         let claim = app

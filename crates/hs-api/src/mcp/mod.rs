@@ -324,7 +324,16 @@ impl ServerHandler for Server {
             ctx: scope.ctx,
         };
         let audit = begin_tool_audit(&self.state, &scope, id, &arguments.body);
-        let result = Box::pin(self.dispatch(id, scope, arguments.body, structured)).await;
+        // rmcp runs calls in its own tasks: a panic must still produce a tool error.
+        let mut call = Box::pin(self.dispatch(id, scope, arguments.body, structured));
+        let result = std::future::poll_fn(|cx| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call.as_mut().poll(cx)))
+                .unwrap_or_else(|_| {
+                    let error = anyhow::anyhow!("MCP tool panicked");
+                    std::task::Poll::Ready(Err(crate::ApiError(Error::Other(error))))
+                })
+        })
+        .await;
         let status = if result.is_ok() { "ok" } else { "error" };
         finish_tool_audit(audit, &result, status);
         tracing::info!(tool=name,bank=%audit_bank,status,duration_ms=started.elapsed().as_millis(),"mcp tool");

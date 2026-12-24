@@ -82,18 +82,11 @@ impl MemoryEngine {
             .await?;
         if deleted.as_ref().is_some_and(|ids| !ids.is_empty())
             && config.enable_auto_consolidation
-            && let Err(error) = self
-                .store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    PgStore::enqueue_consolidation_in(
-                        tx,
-                        &schema,
-                        bank,
-                        &ConsolidationTask::default(),
-                    )
+            && let Err(error) = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                PgStore::enqueue_consolidation_in(tx, &schema, bank, &ConsolidationTask::default())
                     .await
-                })
-                .await
+            })
+            .await
         {
             tracing::warn!(%error,"Could not enqueue consolidation after document deletion");
         }

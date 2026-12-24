@@ -385,7 +385,7 @@ impl PgStore {
         bank: &str,
         enable_observations: Option<bool>,
     ) -> Result<usize> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             let enable_observations = if let Some(enabled) = enable_observations {
                 enabled
             } else {
@@ -529,7 +529,7 @@ impl PgStore {
             exclude_pages,
             observations_enabled,
         } = query;
-        self.with_bank_commit(s,&model.bank_id,async |tx| {
+        crate::bank_commit!(self, s,&model.bank_id,async |tx| {
             let bank=&model.bank_id;
             if !Self::validate_model_bank_in(tx,s,model).await? {return Err(Error::NotFound("Bank does not exist".into()))}
             if !Self::validate_model_revision_in(tx,s,model).await? {return Err(Error::Replan)}
@@ -632,7 +632,7 @@ impl PgStore {
                 ..
             }
         );
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             if !Self::validate_model_bank_in(tx,s,commit.baseline).await?{return Err(Error::Replan)}
             let operations=s.qualify("async_operations");
             if let Some(operation)=commit.operation{

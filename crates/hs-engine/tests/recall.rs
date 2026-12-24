@@ -83,12 +83,11 @@ async fn seed(store: &PgStore, s: &Schema<'_>, facts: &[NewUnit]) -> Vec<Uuid> {
         .ensure_bank(s, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    store
-        .with_bank_commit(s, "bank", async |tx| {
-            store.insert_facts_batch(tx, s, "bank", facts).await
-        })
-        .await
-        .unwrap()
+    hs_store::bank_commit!(store, s, "bank", async |tx| {
+        store.insert_facts_batch(tx, s, "bank", facts).await
+    })
+    .await
+    .unwrap()
 }
 
 async fn clean(store: &PgStore, s: &Schema<'_>) {
@@ -194,12 +193,11 @@ async fn observation_provenance_chunks_and_document_tags_have_independent_budget
     observation.embedding = Some(Vector::from(vec![1.0, 0.0, 0.0]));
     observation.source_memory_ids = vec![source];
     observation.tags = vec!["team".into()];
-    let obs = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            store.insert_observation(tx, &s, "bank", &observation).await
-        })
-        .await
-        .unwrap();
+    let obs = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        store.insert_observation(tx, &s, "bank", &observation).await
+    })
+    .await
+    .unwrap();
     let mut req = request(json!({"query":"compiler","prefer_observations":true,
         "tags":["team"],"tags_match":"any_strict","include":{"chunks":{"max_tokens":3},"source_facts":{"max_tokens":0}}}));
     let response = engine.recall("bank", req.clone(), &ctx).await.unwrap();
@@ -631,33 +629,32 @@ async fn seed_hybrid(store: &PgStore, s: &Schema<'_>) -> Vec<Uuid> {
         ],
     )
     .await;
-    store
-        .with_bank_commit(s, "bank", async |tx| {
-            store
-                .insert_links(
-                    tx,
-                    s,
-                    &[
-                        NewLink {
-                            from_unit_id: ids[0],
-                            to_unit_id: ids[1],
-                            link_type: LinkType::Causes,
-                            entity_id: None,
-                            weight: 0.8,
-                        },
-                        NewLink {
-                            from_unit_id: ids[3],
-                            to_unit_id: ids[4],
-                            link_type: LinkType::Temporal,
-                            entity_id: None,
-                            weight: 0.8,
-                        },
-                    ],
-                )
-                .await
-        })
-        .await
-        .unwrap();
+    hs_store::bank_commit!(store, s, "bank", async |tx| {
+        store
+            .insert_links(
+                tx,
+                s,
+                &[
+                    NewLink {
+                        from_unit_id: ids[0],
+                        to_unit_id: ids[1],
+                        link_type: LinkType::Causes,
+                        entity_id: None,
+                        weight: 0.8,
+                    },
+                    NewLink {
+                        from_unit_id: ids[3],
+                        to_unit_id: ids[4],
+                        link_type: LinkType::Temporal,
+                        entity_id: None,
+                        weight: 0.8,
+                    },
+                ],
+            )
+            .await
+    })
+    .await
+    .unwrap();
     ids
 }
 
@@ -674,50 +671,49 @@ async fn observation_graph_crosses_shared_source_entities() {
         .ensure_bank(&s, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    let ids = store
-        .with_bank_commit(&s, "bank", async |tx| {
-            let entity = store
-                .insert_entities(
-                    tx,
-                    &s,
-                    "bank",
-                    &[NewEntity {
-                        canonical_name: "Alice".into(),
-                        metadata: serde_json::Map::new(),
-                        label: false,
-                    }],
-                )
-                .await?[0];
-            let mut source_a = fact(
-                "Alice's first source",
-                vec![1.0, 0.0, 0.0],
-                "2025-01-01T00:00:00Z",
-                &[],
-            );
-            let mut source_b = fact(
-                "Alice's second source",
-                vec![0.0, 1.0, 0.0],
-                "2025-01-01T00:00:00Z",
-                &[],
-            );
-            source_a.entity_ids = vec![entity];
-            source_b.entity_ids = vec![entity];
-            let sources = store
-                .insert_facts_batch(tx, &s, "bank", &[source_a, source_b])
-                .await?;
-            let mut a = NewUnit::new("first observation".into(), FactType::Observation);
-            let mut b = NewUnit::new("related observation".into(), FactType::Observation);
-            a.embedding = Some(Vector::from(vec![1.0, 0.0, 0.0]));
-            b.embedding = Some(Vector::from(vec![0.0, 1.0, 0.0]));
-            a.source_memory_ids = vec![sources[0]];
-            b.source_memory_ids = vec![sources[1]];
-            Ok([
-                store.insert_observation(tx, &s, "bank", &a).await?,
-                store.insert_observation(tx, &s, "bank", &b).await?,
-            ])
-        })
-        .await
-        .unwrap();
+    let ids = hs_store::bank_commit!(store, &s, "bank", async |tx| {
+        let entity = store
+            .insert_entities(
+                tx,
+                &s,
+                "bank",
+                &[NewEntity {
+                    canonical_name: "Alice".into(),
+                    metadata: serde_json::Map::new(),
+                    label: false,
+                }],
+            )
+            .await?[0];
+        let mut source_a = fact(
+            "Alice's first source",
+            vec![1.0, 0.0, 0.0],
+            "2025-01-01T00:00:00Z",
+            &[],
+        );
+        let mut source_b = fact(
+            "Alice's second source",
+            vec![0.0, 1.0, 0.0],
+            "2025-01-01T00:00:00Z",
+            &[],
+        );
+        source_a.entity_ids = vec![entity];
+        source_b.entity_ids = vec![entity];
+        let sources = store
+            .insert_facts_batch(tx, &s, "bank", &[source_a, source_b])
+            .await?;
+        let mut a = NewUnit::new("first observation".into(), FactType::Observation);
+        let mut b = NewUnit::new("related observation".into(), FactType::Observation);
+        a.embedding = Some(Vector::from(vec![1.0, 0.0, 0.0]));
+        b.embedding = Some(Vector::from(vec![0.0, 1.0, 0.0]));
+        a.source_memory_ids = vec![sources[0]];
+        b.source_memory_ids = vec![sources[1]];
+        Ok([
+            store.insert_observation(tx, &s, "bank", &a).await?,
+            store.insert_observation(tx, &s, "bank", &b).await?,
+        ])
+    })
+    .await
+    .unwrap();
     let result = engine
         .recall(
             "bank",

@@ -516,13 +516,11 @@ impl MemoryEngine {
             clone_size,
         };
         let result = loop {
-            let attempt = self
-                .store
-                .with_bank_commit(&schema, bank, async |tx| {
-                    self.commit_replay(tx, &schema, operation_bank, &options, &mut state, ctx)
-                        .await
-                })
-                .await;
+            let attempt = hs_store::bank_commit!(self.store, &schema, bank, async |tx| {
+                self.commit_replay(tx, &schema, operation_bank, &options, &mut state, ctx)
+                    .await
+            })
+            .await;
             match attempt {
                 Ok(None) => {
                     if let Err(error) = trace

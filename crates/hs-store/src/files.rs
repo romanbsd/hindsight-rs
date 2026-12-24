@@ -177,7 +177,7 @@ impl PgStore {
         key: &str,
         bytes: &[u8],
     ) -> Result<()> {
-        self.with_bank_commit(s, bank, async |tx| {
+        crate::bank_commit!(self, s, bank, async |tx| {
             Self::put_file_in(tx, s, key, bytes).await
         })
         .await
@@ -728,19 +728,19 @@ impl PgStore {
     /// Recheck and retire queued objects while holding the bank's session lock, without an open transaction.
     /// # Errors
     /// Propagates DB and cloud failures; failed keys remain queued with bounded backoff.
-    pub async fn process_cloud_cleanup(
+    pub async fn process_cloud_cleanup<F: Future<Output = Result<()>>>(
         &self,
         s: &Schema<'_>,
         bank: &str,
         keys: &[String],
-        delete: impl AsyncFnOnce(&[String]) -> Result<()>,
+        delete: impl FnOnce(Vec<String>) -> F,
     ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
         let mut conn = self.acquire().await?;
         conn.close_on_drop();
-        // The same advisory namespace used by with_bank_commit prevents a
+        // The same advisory namespace used by bank_commit! prevents a
         // deterministic attachment key from being recreated during deletion.
         sqlx::query("SELECT pg_advisory_lock(hashtext('bank:' || $1 || ':' || $2))")
             .bind(s.as_str())
@@ -753,7 +753,7 @@ impl PgStore {
             .bind(bank).bind(keys).fetch_all(&mut *conn).await.map_err(db)?;
         let mut safe = Self::unreferenced_file_keys_on(&mut conn, s, bank, &queued).await?;
         safe.retain(|key| validate_scoped_file_key(s, bank, key).is_ok());
-        let result = delete(&safe).await;
+        let result = delete(safe).await;
         if result.is_ok() {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE bank_id=$1 AND storage_key=ANY($2)"
@@ -837,7 +837,7 @@ impl PgStore {
         text: &str,
     ) -> Result<()> {
         let key = file_conversion_checkpoint_key(s, bank, claim.operation_id);
-        self.with_bank_commit(s,bank,async |tx| {
+        crate::bank_commit!(self, s,bank,async |tx| {
             Self::require_worker_claim_in(tx,s,bank,Some(claim)).await?;
             let changed = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET result_metadata=result_metadata || jsonb_build_object('parser',$3::text,'file_conversion_checkpoint',$4::text),updated_at=clock_timestamp() WHERE bank_id=$1 AND operation_id=$2 AND operation_type='file_convert_retain'",s.qualify("async_operations"))))
                 .bind(bank).bind(claim.operation_id).bind(parser).bind(&key).execute(&mut **tx).await.map_err(db)?;
@@ -859,7 +859,7 @@ impl PgStore {
         ctx: &RequestContext,
     ) -> Result<()> {
         let claim = ctx.worker_claim.as_ref().ok_or(Error::Cancelled)?;
-        self.with_bank_commit(s,bank,async|tx|{
+        crate::bank_commit!(self, s,bank,async|tx|{
             Self::require_worker_claim_in(tx,s,bank,Some(claim)).await?;
             let result=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} SET file_storage_key=$3,file_original_name=$4,file_content_type=$5 WHERE bank_id=$1 AND id=$2",s.qualify("documents"))))
                 .bind(bank).bind(document).bind(fields.key).bind(fields.filename).bind(fields.mime).execute(&mut **tx).await.map_err(db)?;
@@ -986,12 +986,11 @@ mod tests {
             .zip(&data)
             .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
             .collect::<Vec<_>>();
-        store
-            .with_bank_commit(&schema, "bank", async |tx| {
-                PgStore::put_files_in(tx, &schema, &writes).await
-            })
-            .await
-            .unwrap();
+        crate::bank_commit!(store, &schema, "bank", async |tx| {
+            PgStore::put_files_in(tx, &schema, &writes).await
+        })
+        .await
+        .unwrap();
         let reads = keys
             .iter()
             .zip(&data)
