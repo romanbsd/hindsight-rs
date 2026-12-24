@@ -2037,7 +2037,7 @@ async fn assert_removed_operation_rolls_back(batch: i64) {
     assert!(matches!(result, Err(Error::NotFound(_))));
     assert!(
         store
-            .retain_progress(&schema, "bank", ids[0])
+            .get_operation(&schema, "bank", ids[0])
             .await
             .unwrap()
             .is_none()

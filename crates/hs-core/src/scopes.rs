@@ -394,25 +394,8 @@ mod pass2_tests {
 }
 
 #[cfg(test)]
-mod pass3_bench {
+mod allowlist_tests {
     use super::*;
-    use crate::RequestContext;
-    use std::{hint::black_box, time::Duration, time::Instant};
-
-    fn median(mut work: impl FnMut(bool)) -> [Duration; 2] {
-        let mut samples = [vec![], vec![]];
-        for round in 0..7 {
-            for candidate in [round % 2 == 0, round % 2 != 0] {
-                let start = Instant::now();
-                work(candidate);
-                samples[usize::from(candidate)].push(start.elapsed());
-            }
-        }
-        for sample in &mut samples {
-            sample.sort_unstable();
-        }
-        [samples[0][3], samples[1][3]]
-    }
 
     #[test]
     fn literal_and_glob_allowlists_match_previous_patterns() {
@@ -445,76 +428,6 @@ mod pass3_bench {
                 assert_eq!(
                     compiled.check(&[text.to_owned()]).is_ok(),
                     original.iter().any(|p| p.matches(text))
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "release benchmark"]
-    fn doc13_pass3_benchmark_explicit_scopes_and_literal_tags() {
-        let tags: Vec<_> = (0..32).map(|i| format!("topic:{i}")).collect();
-        let ctx = RequestContext {
-            write_tag_scope: Some(vec!["topic:*".into()].into()),
-            ..Default::default()
-        };
-        for count in [4, 128, 4096] {
-            let scopes = ObservationScopes::Scopes(
-                (0..count)
-                    .map(|i| vec![format!("topic:{}", i % 32), "topic:*".into()])
-                    .collect(),
-            );
-            let repeats = if count > 128 { 5 } else { 100 };
-            let times = median(|new| {
-                for _ in 0..repeats {
-                    if new {
-                        check_observation_write_scopes(&ctx, black_box(&tags), Some(&scopes))
-                            .unwrap();
-                    } else {
-                        write_scopes_typed(black_box(&tags), Some(&scopes))
-                            .unwrap()
-                            .iter()
-                            .try_for_each(|scope| check_write_tags(&ctx, scope))
-                            .unwrap();
-                    }
-                }
-            });
-            eprintln!(
-                "doc13 pass3 9 explicit scopes {count}: {:?} -> {:?}",
-                times[0] / repeats,
-                times[1] / repeats
-            );
-        }
-        for count in [1, 16, 256] {
-            for mixed in [false, true] {
-                let mut patterns: Vec<_> = (0..count).map(|i| format!("topic:{i}")).collect();
-                if mixed {
-                    patterns.push("shared:*".into());
-                }
-                let compiled: Vec<_> = patterns
-                    .iter()
-                    .map(|pattern| TagPattern::new(pattern))
-                    .collect();
-                let matcher = WriteTagScope::from(patterns);
-                let mut probes: Vec<_> = (0..32).map(|i| format!("topic:{}", i % count)).collect();
-                if mixed {
-                    probes.push("shared:example".into());
-                }
-                let times = median(|new| {
-                    for _ in 0..5000 {
-                        let allowed = if new {
-                            matcher.check(black_box(&probes)).is_ok()
-                        } else {
-                            black_box(&probes)
-                                .iter()
-                                .all(|tag| compiled.iter().any(|pattern| pattern.matches(tag)))
-                        };
-                        assert!(black_box(allowed));
-                    }
-                });
-                eprintln!(
-                    "doc13 pass3 10 {count} literals mixed={mixed}, 5000 checks: {:?} -> {:?}",
-                    times[0], times[1]
                 );
             }
         }

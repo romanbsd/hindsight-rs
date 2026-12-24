@@ -1,17 +1,11 @@
 //! Streamable HTTP and local MCP adapters for the shared Hindsight services.
-mod aliases;
 #[cfg(test)]
-mod bench;
+mod admission_tests;
+mod aliases;
 mod catalog;
 mod catalog_index;
 mod descriptions;
 mod dispatch;
-#[cfg(test)]
-mod pass3_tree_baseline;
-#[cfg(test)]
-mod pass3_wire_baseline;
-#[cfg(test)]
-mod previous_wire;
 mod transport;
 mod wire;
 
@@ -406,14 +400,6 @@ struct ToolOutput {
 }
 
 impl ToolOutput {
-    #[cfg(test)]
-    fn value(value: Value, structured: bool) -> Self {
-        Self {
-            text: value.to_string(),
-            structured: structured.then_some(value),
-        }
-    }
-
     fn from_value(value: Value, structured: bool) -> ApiResult<Self> {
         let text = serde_json::to_string(&value).map_err(|error| Error::Other(error.into()))?;
         Ok(Self {

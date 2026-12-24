@@ -482,7 +482,3 @@ pub fn scoped_filter(ctx: &RequestContext, mut filter: TagFilter) -> TagFilter {
 }
 
 pub use hs_core::scopes::check_write_tags;
-
-#[cfg(test)]
-#[path = "completion_bench.rs"]
-mod pass1_bench;

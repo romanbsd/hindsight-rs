@@ -427,9 +427,10 @@ async fn bulk_delete_retries_keep_frozen_selection_and_distinct_progress() {
     assert_eq!(completed.counts, expected);
     assert_eq!(
         store
-            .delete_terminal_operation(&s, "bank", operation)
+            .delete_terminal_operation_with_archive(&s, "bank", operation)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         hs_store::DeleteOperationOutcome::Deleted
     );
     assert_delete_checkpoint_empty(&store, &s, operation).await;
@@ -580,9 +581,10 @@ async fn bulk_delete_checkpoint_rejects_other_task_claims_and_cascades_partial_p
     assert!(store.cancel_operation(&s, "bank", operation).await.unwrap());
     assert_eq!(
         store
-            .delete_terminal_operation(&s, "bank", operation)
+            .delete_terminal_operation_with_archive(&s, "bank", operation)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         DeleteOperationOutcome::Deleted
     );
     assert_delete_checkpoint_empty(&store, &s, operation).await;
@@ -796,16 +798,6 @@ async fn bank_config_lock_and_versions() {
     assert!(store.load("one", &ctx).await.unwrap().unwrap().is_empty());
     let doc = document("one", "doc");
     store.upsert_document(&schema, &doc).await.unwrap();
-    assert!(matches!(
-        store
-            .with_bank_commit(&schema, "one", async |tx| {
-                PgStore::require_document_version(tx, &schema, "one", "doc", Some(Some("stale")))
-                    .await
-            })
-            .await,
-        Err(Error::Replan)
-    ));
-
     Box::pin(exercise_commit_locks(&store, &schema, doc)).await;
     store
         .update_bank(
@@ -855,8 +847,15 @@ async fn exercise_commit_locks(store: &PgStore, schema: &Schema<'_>, mut doc: Do
         same_bank_wait.await;
         store
             .with_bank_commit(schema, "one", async |tx| {
-                PgStore::require_document_version(tx, schema, "one", "doc", Some(Some("committed")))
-                    .await
+                let hash: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT content_hash FROM {} WHERE bank_id='one' AND id='doc'",
+                    schema.qualify("documents")
+                )))
+                .fetch_one(&mut **tx)
+                .await
+                .unwrap();
+                assert_eq!(hash, "committed");
+                Ok(())
             })
             .await
             .unwrap();
@@ -1338,13 +1337,6 @@ async fn seed_document_entities(store: &PgStore, schema: &Schema<'_>, bank_id: &
             .content_hash,
         chunk.content_hash
     );
-    assert_eq!(
-        store
-            .document_chunk_hashes(schema, bank_id, "doc")
-            .await
-            .unwrap()[&0],
-        chunk.content_hash
-    );
     let (first, entity) = store
         .with_bank_commit(schema, bank_id, async |tx| {
             let entities = store
@@ -1428,18 +1420,24 @@ async fn exercise_vector_threshold(
     );
     assert_eq!(
         store
-            .semantic_neighbors(
+            .semantic_bm25_capped(
                 schema,
                 bank_id,
-                &[1.0, 0.25, 0.0],
-                FactType::World,
-                5,
-                0.2,
-                &[]
+                &CombinedRecall {
+                    embedding: Some(&[1.0, 0.25, 0.0]),
+                    text: None,
+                    fact_types: &[FactType::World],
+                    filter: &RecallFilter::default(),
+                    limit_per_type: 5,
+                    min_semantic: 0.2,
+                    min_keyword: 0.0,
+                },
+                0,
+                0,
             )
             .await
             .unwrap()[0]
-            .0,
+            .id,
         first
     );
     let second = store
@@ -1543,15 +1541,30 @@ async fn wide_vectors_keep_exact_recall() {
     );
     assert_eq!(
         store
-            .semantic_neighbors(&s, bank_id, &embedding, FactType::World, 1, 0.1, &[])
+            .semantic_bm25_capped(
+                &s,
+                bank_id,
+                &CombinedRecall {
+                    embedding: Some(&embedding),
+                    text: None,
+                    fact_types: &[FactType::World],
+                    filter: &RecallFilter::default(),
+                    limit_per_type: 1,
+                    min_semantic: 0.1,
+                    min_keyword: 0.0,
+                },
+                0,
+                0,
+            )
             .await
             .unwrap()[0]
-            .0,
+            .id,
         ids[1],
     );
     clean(&store, &s).await;
 }
 
+#[allow(clippy::too_many_lines)] // One seeded fixture exercises every recall arm.
 async fn exercise_recall(store: &PgStore, s: &Schema<'_>, bank: &str, first: Uuid, second: Uuid) {
     let filter = RecallFilter::default();
     let query = CombinedRecall {
@@ -1563,7 +1576,10 @@ async fn exercise_recall(store: &PgStore, s: &Schema<'_>, bank: &str, first: Uui
         min_semantic: 0.0,
         min_keyword: 0.0,
     };
-    let recall = store.semantic_bm25_combined(s, bank, &query).await.unwrap();
+    let recall = store
+        .semantic_bm25_capped(s, bank, &query, 0, 0)
+        .await
+        .unwrap();
     assert!(
         recall
             .iter()
@@ -1575,13 +1591,15 @@ async fn exercise_recall(store: &PgStore, s: &Schema<'_>, bank: &str, first: Uui
             .any(|result| result.id == second && result.source == RecallSource::Semantic)
     );
     let keywords = store
-        .semantic_bm25_combined(
+        .semantic_bm25_capped(
             s,
             bank,
             &CombinedRecall {
                 embedding: None,
                 ..query
             },
+            0,
+            0,
         )
         .await
         .unwrap();
@@ -1591,13 +1609,15 @@ async fn exercise_recall(store: &PgStore, s: &Schema<'_>, bank: &str, first: Uui
             .filter(|hit| hit.source == RecallSource::Keyword))
     );
     let semantic = store
-        .semantic_bm25_combined(
+        .semantic_bm25_capped(
             s,
             bank,
             &CombinedRecall {
                 text: None,
                 ..query
             },
+            0,
+            0,
         )
         .await
         .unwrap();
@@ -2293,40 +2313,24 @@ async fn exercise_retention(store: &PgStore, s: &Schema<'_>, bank: &str) {
                 ($3,$4,'retain','completed',now() - interval '3 days',jsonb_build_object('parent_operation_id',$1::uuid))",
         s.qualify("async_operations")
     ))).bind(parent).bind(cancelled).bind(completed).bind(bank).execute(store.pool()).await.unwrap();
+    // Repeating the schema bypasses the single-schema shortcut and runs the probe.
+    let schemas = [s.as_str().to_owned(), s.as_str().to_owned()];
+    let plan = store
+        .scoped_retention_plan(
+            &schemas,
+            &[
+                (RetentionTable::Operations, 1),
+                (RetentionTable::AuditLog, 1),
+                (RetentionTable::LlmRequests, 0),
+            ],
+        )
+        .await
+        .unwrap();
     assert!(
-        store
-            .schemas_with_expired_rows(RetentionTable::Operations, 1)
-            .await
-            .unwrap()
+        plan[s.as_str()]
             .iter()
-            .any(|name| name == s.as_str())
+            .all(|(table, _)| *table == RetentionTable::Operations)
     );
-    assert!(
-        store
-            .schemas_with_expired_rows(RetentionTable::AuditLog, 1)
-            .await
-            .unwrap()
-            .iter()
-            .all(|name| name != s.as_str())
-    );
-    let policies = [
-        (RetentionTable::Operations, 1),
-        (RetentionTable::AuditLog, 1),
-        (RetentionTable::LlmRequests, 0),
-    ];
-    let groups = store.retention_candidates(&policies).await.unwrap();
-    assert_eq!(groups.len(), 2);
-    for (table, days, mut names) in groups {
-        let mut expected = store.schemas_with_expired_rows(table, days).await.unwrap();
-        names.sort_unstable();
-        expected.sort_unstable();
-        // This fixture may run alongside other tenant tests; only its own
-        // membership is stable across the independent discovery snapshots.
-        assert_eq!(
-            names.iter().any(|name| name == s.as_str()),
-            expected.iter().any(|name| name == s.as_str())
-        );
-    }
     let cutoff = utc_now()
         .checked_sub(jiff::SignedDuration::from_hours(24))
         .unwrap();
@@ -2404,14 +2408,14 @@ async fn exercise_pages_and_directives(store: &PgStore, s: &Schema<'_>, bank: &s
         ..folder.clone()
     };
     store.upsert_page(s, &page).await.unwrap();
-    assert_eq!(
+    assert!(
         store
-            .list_pages(s, bank, Some("folder"), Page::default())
+            .page_tree(s, bank)
             .await
             .unwrap()
-            .items[0]
-            .id,
-        "model-page"
+            .iter()
+            .any(|row| row.node.id == "model-page"
+                && row.node.parent_id.as_deref() == Some("folder"))
     );
     assert!(matches!(
         store
@@ -2648,35 +2652,37 @@ async fn exercise_observability(store: &PgStore, s: &Schema<'_>, bank: &str) {
         )
         .await
         .unwrap();
-    let writer = store.llm_request_writer(s, 16).unwrap();
-    writer
-        .try_send(LlmRequest {
-            id: Uuid::new_v4(),
-            bank_id: Some(bank.into()),
-            operation: Some("retain".into()),
-            scope: None,
-            trace_id: None,
-            span_id: None,
-            parent_span_id: None,
-            provider: Some("mock".into()),
-            model: Some("mock-model".into()),
-            status: "success".into(),
-            started_at: at,
-            ended_at: None,
-            duration_ms: None,
-            input_tokens: Some(12),
-            output_tokens: Some(7),
-            cached_tokens: None,
-            total_tokens: Some(19),
-            thoughts_tokens: None,
-            input: None,
-            output: None,
-            error: None,
-            llm_info: JsonObject::new(),
-            metadata: JsonObject::new(),
-        })
+    store
+        .insert_llm_requests(
+            s,
+            &[LlmRequest {
+                id: Uuid::new_v4(),
+                bank_id: Some(bank.into()),
+                operation: Some("retain".into()),
+                scope: None,
+                trace_id: None,
+                span_id: None,
+                parent_span_id: None,
+                provider: Some("mock".into()),
+                model: Some("mock-model".into()),
+                status: "success".into(),
+                started_at: at,
+                ended_at: None,
+                duration_ms: None,
+                input_tokens: Some(12),
+                output_tokens: Some(7),
+                cached_tokens: None,
+                total_tokens: Some(19),
+                thoughts_tokens: None,
+                input: None,
+                output: None,
+                error: None,
+                llm_info: JsonObject::new(),
+                metadata: JsonObject::new(),
+            }],
+        )
+        .await
         .unwrap();
-    writer.shutdown().await.unwrap();
     assert_eq!(
         store
             .delete_expired_rows(s, RetentionTable::LlmRequests, cutoff, 5)
@@ -2953,7 +2959,7 @@ async fn temporal_batch_and_capped_recall_match_individual_arms() {
     };
     let full = || async {
         store
-            .semantic_bm25_combined(&schema, bank_id, &query)
+            .semantic_bm25_capped(&schema, bank_id, &query, 0, 0)
             .await
             .unwrap()
     };
@@ -4153,7 +4159,7 @@ async fn scoped_detail_respects_hidden_live_precedence_and_visible_sources() {
     assert_eq!(body["source_memory_ids"], json!([good]));
     assert_eq!(read.sources.keys().copied().collect::<Vec<_>>(), vec![good]);
     let unrestricted = store
-        .lookup_memories(&schema, bank_id, &[hidden])
+        .lookup_memories_scoped(&schema, bank_id, &[hidden], &TagFilter::default())
         .await
         .unwrap();
     assert_eq!(unrestricted.items[0].2["text"], "live");
@@ -4257,9 +4263,10 @@ async fn native_operation_file_deletion_is_atomic_and_scoped() {
     .unwrap();
     assert_eq!(
         store
-            .delete_terminal_operation(&schema, "archive", operation)
+            .delete_terminal_operation_with_archive(&schema, "archive", operation)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         hs_store::DeleteOperationOutcome::Deleted
     );
     assert_eq!(
@@ -4319,9 +4326,10 @@ async fn conversion_checkpoint_is_private_and_removed_with_operation_or_bank() {
     );
     assert_eq!(
         store
-            .delete_terminal_operation(&schema, "bank", first)
+            .delete_terminal_operation_with_archive(&schema, "bank", first)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         hs_store::DeleteOperationOutcome::Deleted
     );
     assert!(

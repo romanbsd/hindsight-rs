@@ -766,7 +766,7 @@ async fn batched_candidates_match_the_two_recall_arms_and_isolate_empty_scope() 
         .unwrap();
     for probe in &probes {
         let baseline = store
-            .semantic_bm25_combined(
+            .semantic_bm25_capped(
                 &schema,
                 "bank",
                 &CombinedRecall {
@@ -778,6 +778,8 @@ async fn batched_candidates_match_the_two_recall_arms_and_isolate_empty_scope() 
                     min_semantic: 0.0,
                     min_keyword: 0.0,
                 },
+                0,
+                0,
             )
             .await
             .unwrap();

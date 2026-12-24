@@ -65,33 +65,6 @@ pub struct ChunkWrite<'a> {
 }
 
 impl PgStore {
-    /// Recheck a planned document hash while the bank commit lock is held (D-030).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Replan` if the document appeared, disappeared, or changed.
-    pub async fn require_document_version(
-        tx: &mut PgTx,
-        s: &Schema<'_>,
-        bank: &str,
-        document: &str,
-        expected: Option<Option<&str>>,
-    ) -> Result<()> {
-        let current: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT content_hash FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
-            s.qualify("documents")
-        )))
-        .bind(bank)
-        .bind(document)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-        if current.as_ref().map(Option::as_deref) != expected {
-            return Err(Error::Replan);
-        }
-        Ok(())
-    }
-
     /// Write a document through the bank's commit lock.
     ///
     /// # Errors
@@ -330,19 +303,6 @@ impl PgStore {
         get_document_in(&mut conn, s, bank, id).await
     }
 
-    /// Read document details and their exact fact counts in one snapshot.
-    /// # Errors
-    /// Propagates database and decoding failures.
-    pub async fn document_details(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
-    ) -> Result<Option<(Document, BTreeMap<String, i64>)>> {
-        self.document_details_scoped(s, bank, id, &TagFilter::default())
-            .await
-    }
-
     /// Read a visible document and scope its memory counts in the same statement.
     /// # Errors
     /// Propagates invalid filter and database errors.
@@ -437,21 +397,6 @@ impl PgStore {
         Ok(self.delete_documents_counted(s, bank, ids).await?.1)
     }
 
-    /// Delete a document with its presence and affected memories counted in one transaction.
-    /// # Errors
-    /// Propagates PostgreSQL errors.
-    pub async fn delete_document_counted(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
-    ) -> Result<Option<Vec<MemoryId>>> {
-        let (deleted, affected) = self
-            .delete_documents_counted(s, bank, &[id.to_owned()])
-            .await?;
-        Ok((deleted > 0).then_some(affected))
-    }
-
     async fn delete_documents_counted(
         &self,
         s: &Schema<'_>,
@@ -461,36 +406,6 @@ impl PgStore {
         self.delete_documents_scoped(s, bank, ids, None, false, None)
             .await
             .map(|(deleted, affected, _)| (deleted, affected))
-    }
-
-    /// Authorize and delete a document under the same bank commit lock.
-    /// # Errors
-    /// Returns scope or storage errors.
-    pub async fn delete_document_counted_scoped(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
-        ctx: &hs_core::RequestContext,
-    ) -> Result<Option<Vec<MemoryId>>> {
-        let (deleted, affected, _) = self
-            .delete_documents_scoped(s, bank, &[id.to_owned()], Some(ctx), false, None)
-            .await?;
-        Ok((deleted > 0).then_some(affected))
-    }
-
-    /// Delete a visible document and return its retired cloud file keys from the same commit.
-    /// # Errors
-    /// Returns scope or storage errors.
-    pub async fn delete_document_counted_with_files(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
-        ctx: &hs_core::RequestContext,
-    ) -> Result<(Option<Vec<MemoryId>>, Vec<String>)> {
-        self.delete_document_counted_with_files_configured(s, bank, id, ctx, None)
-            .await
     }
 
     /// Delete a visible document with the caller's resolved observations setting.
@@ -893,30 +808,6 @@ impl PgStore {
             ));
         }
         Ok(())
-    }
-
-    /// Fetch only the hashes and positions needed for delta planning.
-    ///
-    /// # Errors
-    ///
-    /// Propagates PostgreSQL errors.
-    pub async fn document_chunk_hashes(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        document: &str,
-    ) -> Result<BTreeMap<i32, Option<String>>> {
-        let mut conn = self.acquire().await?;
-        let hashes: Vec<(i32, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT chunk_index, content_hash FROM {} WHERE bank_id = $1 AND document_id = $2",
-            s.qualify("chunks"),
-        )))
-        .bind(bank)
-        .bind(document)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db)?;
-        Ok(hashes.into_iter().collect())
     }
 }
 

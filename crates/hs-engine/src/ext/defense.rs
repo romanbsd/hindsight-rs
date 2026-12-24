@@ -617,7 +617,3 @@ mod tests {
         assert_eq!(&*detector.0.lock().unwrap(), &["first", "fail"]);
     }
 }
-
-#[cfg(test)]
-#[path = "defense_bench.rs"]
-mod pass1_bench;

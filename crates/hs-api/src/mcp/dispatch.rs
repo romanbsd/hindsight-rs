@@ -179,40 +179,6 @@ pub(super) fn check_body_limit(args: &JsonObject, limit: usize) -> ApiResult<()>
     }
 }
 
-#[cfg(test)]
-pub(super) fn previous_body_limit(args: &JsonObject, limit: usize) -> ApiResult<()> {
-    struct Remaining(usize);
-    impl std::io::Write for Remaining {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or_else(|| std::io::Error::other("body limit exceeded"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut bounds = BodyBounds {
-        min: 0,
-        max: 0,
-        exact: false,
-    };
-    bounds.object(args, limit);
-    if bounds.min > limit {
-        return Err(body_too_large());
-    }
-    if bounds.max <= limit {
-        return Ok(());
-    }
-    match serde_json::to_writer(&mut Remaining(limit), args) {
-        Ok(()) => Ok(()),
-        Err(error) if error.is_io() => Err(body_too_large()),
-        Err(error) => Err(Error::Other(error.into()).into()),
-    }
-}
-
 // The exact limit applies to the transformed body, before endpoint filtering.
 fn body<T: serde::de::DeserializeOwned>(
     args: JsonObject,

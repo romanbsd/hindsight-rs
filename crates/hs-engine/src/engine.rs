@@ -631,17 +631,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod document_benchmark {
+mod document_cache_tests {
     use super::*;
-    use serde_json::{Value, json};
-    use std::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::Instant,
-    };
-    use wiremock::{
-        Mock, MockServer, Request, ResponseTemplate,
-        matchers::{method, path},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct RoleEmbedder {
@@ -722,109 +714,5 @@ mod document_benchmark {
         assert_eq!(one[0], two[0]);
         assert!(!Arc::ptr_eq(&one[0], &two[0]));
         assert_eq!(embedder.queries.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    #[ignore = "release document-role embedding cache benchmark"]
-    async fn benchmark_document_embedding_reuse() {
-        let server = MockServer::start().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let measuring = Arc::new(AtomicBool::new(false));
-        Mock::given(method("POST"))
-            .and(path("/v1/embeddings"))
-            .respond_with({
-                let calls = calls.clone();
-                let measuring = measuring.clone();
-                move |request: &Request| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    let body: Value = serde_json::from_slice(&request.body).unwrap();
-                    if measuring.load(Ordering::Relaxed) {
-                        assert_eq!(body["model"], "document-role");
-                    }
-                    let data: Vec<_> = body["input"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .map(|(index, input)| {
-                            let text = input.as_str().unwrap();
-                            if measuring.load(Ordering::Relaxed) {
-                                assert!(text.starts_with("d: "));
-                            }
-                            json!({"index":index,"embedding":[text.len(),1]})
-                        })
-                        .collect();
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({"data":data}))
-                        .set_delay(Duration::from_millis(12))
-                }
-            })
-            .mount(&server)
-            .await;
-        let cfg:HindsightConfig=serde_json::from_value(json!({"embeddings_provider":"openai","embeddings_openai_base_url":format!("{}/v1",server.uri()),
-            "embeddings_openai_api_key":"fixture","embeddings_openai_dimensions":2,"embeddings_openai_batch_size":32,
-            "embeddings_openai_model":"document-role","query_embeddings_openai_model":"query-role","embeddings_passage_prefix":"d: ","embeddings_query_prefix":"q: "})).unwrap();
-        let embedder = hs_models::embed::from_config(&cfg).await.unwrap();
-        measuring.store(true, Ordering::Relaxed);
-        for repeated in [false, true] {
-            let input: Vec<Vec<_>> = (0..4)
-                .map(|pass| {
-                    (0..8)
-                        .map(|n| {
-                            format!(
-                                "document {} revision {}",
-                                "x".repeat(n + 1),
-                                "r".repeat(if repeated { 1 } else { pass + 1 })
-                            )
-                        })
-                        .collect()
-                })
-                .collect();
-            let mut old = Vec::new();
-            let mut new = Vec::new();
-            let mut expected = None;
-            for trial in 0..7 {
-                for cached in [trial % 2 == 0, trial % 2 != 0] {
-                    let analysis = RoundEmbeddingCache::default();
-                    let before = calls.load(Ordering::Relaxed);
-                    let start = Instant::now();
-                    let mut vectors = Vec::new();
-                    for batch in &input {
-                        if cached {
-                            let texts: Vec<_> = batch.iter().map(String::as_str).collect();
-                            vectors.extend(
-                                analysis
-                                    .embeddings(embedder.as_ref(), &texts)
-                                    .await
-                                    .unwrap()
-                                    .into_iter()
-                                    .map(|vector| vector.as_ref().clone()),
-                            );
-                        } else {
-                            vectors.extend(embedder.embed_documents(batch).await.unwrap());
-                        }
-                    }
-                    assert_eq!(&vectors, expected.get_or_insert_with(|| vectors.clone()));
-                    assert_eq!(
-                        calls.load(Ordering::Relaxed) - before,
-                        if repeated && cached { 1 } else { 4 }
-                    );
-                    if trial > 0 {
-                        if cached {
-                            new.push(start.elapsed());
-                        } else {
-                            old.push(start.elapsed());
-                        }
-                    }
-                }
-            }
-            old.sort_unstable();
-            new.sort_unstable();
-            eprintln!(
-                "document cache repeated={repeated}: {:?} -> {:?}",
-                old[3], new[3]
-            );
-        }
     }
 }

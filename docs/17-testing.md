@@ -170,6 +170,11 @@ results are recorded in doc 18 and decide A1's threshold and B1–B4. Existing f
 benchmarks are run in release mode using their ignored Rust test selectors; their
 wall-clock measurements do not gate ordinary PR builds.
 
+The completed per-pass benchmark modules, together with the superseded implementations
+they compared against, were removed from `src/` once their results were recorded. A
+selector or module cited in docs 05–16 that no longer exists can be run at commit
+`cb1f9fa`.
+
 ## 7. Implementation and review rounds
 
 The complete collection has 502 enabled cases, 49 deviation-linked exclusions,

@@ -3,7 +3,6 @@ use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, QueryBuilder, types::Json};
-use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
@@ -64,35 +63,6 @@ impl RetentionTable {
     }
 }
 
-/// Bounded asynchronous writer for one schema's LLM requests (D-035).
-pub struct LlmRequestWriter {
-    sender: mpsc::Sender<LlmRequest>,
-    task: JoinHandle<Result<()>>,
-}
-
-impl LlmRequestWriter {
-    /// Enqueue without stalling the request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an overload error when the buffer is full or the writer has stopped.
-    pub fn try_send(&self, request: LlmRequest) -> Result<()> {
-        self.sender
-            .try_send(request)
-            .map_err(|_| Error::Overloaded("LLM request log writer is unavailable".into()))
-    }
-
-    /// Flush accepted rows and report any writer failure.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the background database or task error.
-    pub async fn shutdown(self) -> Result<()> {
-        drop(self.sender);
-        self.task.await.map_err(anyhow::Error::from)?
-    }
-}
-
 impl PgStore {
     pub(crate) async fn delete_document_traces_in(
         tx: &mut crate::PgTx,
@@ -132,16 +102,6 @@ impl PgStore {
         Ok(())
     }
 
-    /// Write a single LLM log entry synchronously.
-    ///
-    /// # Errors
-    ///
-    /// Propagates PostgreSQL errors.
-    pub async fn insert_llm_request(&self, s: &Schema<'_>, request: &LlmRequest) -> Result<()> {
-        self.insert_llm_requests(s, std::slice::from_ref(request))
-            .await
-    }
-
     /// Write an LLM log batch in one statement.
     ///
     /// # Errors
@@ -166,174 +126,6 @@ impl PgStore {
         Ok(())
     }
 
-    /// Start a bounded background writer in the current Tokio runtime.
-    ///
-    /// # Errors
-    ///
-    /// Rejects a zero capacity or a call outside a Tokio runtime.
-    pub fn llm_request_writer(&self, s: &Schema<'_>, capacity: usize) -> Result<LlmRequestWriter> {
-        if capacity == 0 || capacity > 65_536 {
-            return Err(Error::BadRequest("Invalid LLM log queue capacity".into()));
-        }
-        let runtime = tokio::runtime::Handle::try_current().map_err(anyhow::Error::from)?;
-        let schema = s.as_str().to_owned();
-        let store = self.clone();
-        let (sender, mut receiver) = mpsc::channel::<LlmRequest>(capacity);
-        let task = runtime.spawn(async move {
-            let s = Schema::new(&schema)?;
-            let mut batch = Vec::with_capacity(256);
-            while receiver.recv_many(&mut batch, 256).await > 0 {
-                if let Err(error) = store.insert_llm_requests(&s, &batch).await {
-                    tracing::error!("Failed to persist the LLM request batch");
-                    return Err(error);
-                }
-                batch.clear();
-            }
-            Ok(())
-        });
-        Ok(LlmRequestWriter { sender, task })
-    }
-
-    /// Discover candidate schemas for the retention sweep.
-    ///
-    /// A tenant-only migration can omit the public discovery functions. In
-    /// that case scan migrated tenant schemas and let the indexed pruning
-    /// statement determine which rows are expired (D-092).
-    ///
-    /// Nonpositive retention keeps all rows and returns an empty list.
-    ///
-    /// # Errors
-    /// Propagates PostgreSQL errors.
-    pub async fn schemas_with_expired_rows(
-        &self,
-        table: RetentionTable,
-        days: i32,
-    ) -> Result<Vec<String>> {
-        if days <= 0 {
-            return Ok(Vec::new());
-        }
-        let mut conn = self.acquire().await?;
-        let query = match table {
-            RetentionTable::Operations => {
-                sqlx::query_scalar("SELECT public.schemas_with_expired_operations($1)").bind(days)
-            }
-            _ => sqlx::query_scalar("SELECT public.schemas_with_expired_rows($1, $2, $3)")
-                .bind(table.name())
-                .bind(table.timestamp_column())
-                .bind(days),
-        };
-        let result = query.fetch_all(&mut *conn).await;
-        if matches!(&result, Err(sqlx::Error::Database(error)) if error.code().is_some_and(|code| code == "42883"))
-        {
-            drop(conn);
-            return self.worker_schemas().await;
-        }
-        result.map_err(db)
-    }
-
-    /// Discover schemas for all active retention policies in one sweep.
-    /// Existing public helpers keep their DDL-safe table probes. Tenant-only
-    /// deployments share one catalog discovery across unavailable helpers.
-    /// # Errors
-    /// Propagates PostgreSQL and schema discovery errors.
-    pub async fn retention_candidates(
-        &self,
-        policies: &[(RetentionTable, i32)],
-    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
-        let mut groups: Vec<_> = policies
-            .iter()
-            .filter(|(_, days)| *days > 0)
-            .map(|&(table, days)| (table, days, Vec::new()))
-            .collect();
-        if groups.is_empty() {
-            return Ok(groups);
-        }
-        let mut conn = self.acquire().await?;
-        let (operations, other):(bool,bool) = sqlx::query_as("SELECT to_regprocedure('public.schemas_with_expired_operations(integer)') IS NOT NULL,to_regprocedure('public.schemas_with_expired_rows(text,text,integer)') IS NOT NULL")
-            .fetch_one(&mut *conn).await.map_err(db)?;
-        let mut query = QueryBuilder::new("");
-        let mut has_query = false;
-        let mut fallback = Vec::new();
-        for (index, (table, days, _)) in groups.iter().enumerate() {
-            let available = match table {
-                RetentionTable::Operations => operations,
-                _ => other,
-            };
-            if !available {
-                fallback.push(index);
-                continue;
-            }
-            if has_query {
-                query.push(" UNION ALL ");
-            }
-            has_query = true;
-            query
-                .push("SELECT ")
-                .push_bind(i64::try_from(index).map_err(anyhow::Error::from)?)
-                .push("::bigint AS policy,schema_name FROM ");
-            match table {
-                RetentionTable::Operations => {
-                    query
-                        .push("public.schemas_with_expired_operations(")
-                        .push_bind(*days)
-                        .push(") AS schema_name");
-                }
-                _ => {
-                    query
-                        .push("public.schemas_with_expired_rows(")
-                        .push_bind(table.name())
-                        .push(",")
-                        .push_bind(table.timestamp_column())
-                        .push(",")
-                        .push_bind(*days)
-                        .push(") AS schema_name");
-                }
-            }
-        }
-        if has_query {
-            let rows = query
-                .build_query_as::<(i64, String)>()
-                .fetch_all(&mut *conn)
-                .await;
-            // A public helper may disappear after the catalog check.
-            if matches!(&rows, Err(sqlx::Error::Database(error)) if error.code().is_some_and(|code|code=="42883"))
-            {
-                drop(conn);
-                for (table, days, names) in &mut groups {
-                    *names = self.schemas_with_expired_rows(*table, *days).await?;
-                }
-                return Ok(groups);
-            }
-            for (index, name) in rows.map_err(db)? {
-                let index = usize::try_from(index).map_err(anyhow::Error::from)?;
-                groups
-                    .get_mut(index)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid retention policy index"))?
-                    .2
-                    .push(name);
-            }
-        }
-        drop(conn);
-        if !fallback.is_empty() {
-            let names = self.worker_schemas().await?;
-            for index in fallback {
-                groups[index].2.clone_from(&names);
-            }
-        }
-        Ok(groups)
-    }
-
-    /// Probe retention candidates in only the authorized, migrated schemas.
-    /// # Errors
-    /// Propagates database and invalid schema errors.
-    pub async fn scoped_retention_candidates(
-        &self,
-        schemas: &[String],
-        policies: &[(RetentionTable, i32)],
-    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
-        self.retention_policy_groups(schemas, policies, false).await
-    }
-
     /// Prepare the cleanup plan with a single cutoff snapshot and schema order.
     /// Bounded UNION batches avoid relation locks across the entire catalog (D-101).
     /// # Errors
@@ -344,9 +136,7 @@ impl PgStore {
         policies: &[(RetentionTable, i32)],
     ) -> Result<std::collections::BTreeMap<String, Vec<(RetentionTable, Timestamp)>>> {
         let policies = retention_cutoffs(policies)?;
-        let groups = self
-            .probe_retention_groups(schemas, &policies, false)
-            .await?;
+        let groups = self.probe_retention_groups(schemas, &policies).await?;
         let mut result = std::collections::BTreeMap::<String, Vec<_>>::new();
         for (policy, names) in policies.into_iter().zip(groups) {
             for name in names {
@@ -356,38 +146,10 @@ impl PgStore {
         Ok(result)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn scoped_retention_candidates_separate(
-        &self,
-        schemas: &[String],
-        policies: &[(RetentionTable, i32)],
-    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
-        self.retention_policy_groups(schemas, policies, true).await
-    }
-
-    async fn retention_policy_groups(
-        &self,
-        schemas: &[String],
-        policies: &[(RetentionTable, i32)],
-        separate: bool,
-    ) -> Result<Vec<(RetentionTable, i32, Vec<String>)>> {
-        let cutoffs = retention_cutoffs(policies)?;
-        let groups = self
-            .probe_retention_groups(schemas, &cutoffs, separate)
-            .await?;
-        Ok(policies
-            .iter()
-            .filter(|(_, days)| *days > 0)
-            .zip(groups)
-            .map(|(&(table, days), names)| (table, days, names))
-            .collect())
-    }
-
     async fn probe_retention_groups(
         &self,
         schemas: &[String],
         policies: &[(RetentionTable, Timestamp)],
-        separate: bool,
     ) -> Result<Vec<Vec<String>>> {
         for name in schemas {
             Schema::new(name)?;
@@ -403,21 +165,19 @@ impl PgStore {
             return Ok(groups);
         }
         for chunk in schemas.chunks(32) {
-            if !separate {
-                match self.probe_retention_chunk(chunk, policies).await {
-                    Ok(rows) => {
-                        for (index, name) in rows {
-                            let index = usize::try_from(index).map_err(anyhow::Error::from)?;
-                            groups
-                                .get_mut(index)
-                                .ok_or_else(|| anyhow::anyhow!("Invalid retention policy index"))?
-                                .push(name);
-                        }
-                        continue;
+            match self.probe_retention_chunk(chunk, policies).await {
+                Ok(rows) => {
+                    for (index, name) in rows {
+                        let index = usize::try_from(index).map_err(anyhow::Error::from)?;
+                        groups
+                            .get_mut(index)
+                            .ok_or_else(|| anyhow::anyhow!("Invalid retention policy index"))?
+                            .push(name);
                     }
-                    Err(error) if retention_probe_retry(&error) => {}
-                    Err(error) => return Err(error),
+                    continue;
                 }
+                Err(error) if retention_probe_retry(&error) => {}
+                Err(error) => return Err(error),
             }
             // Use the same query, cutoff and lock timeout for each policy if a
             // multi-policy probe encounters a concurrent schema change.

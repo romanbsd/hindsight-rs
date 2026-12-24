@@ -858,27 +858,27 @@ async fn export_stream_preserves_long_history_order_and_page_boundaries() {
             .unwrap();
     }
     let ids = [first.model.id.clone(), second.model.id.clone()];
+    let mut conn = store.pool().acquire().await.unwrap();
     for limit in [1, first.model.source_query.len() + 1] {
         let tiny = hs_store::PageExportQuery {
             ids: &ids,
             tags: &alpha,
             max_history_bytes: limit,
         };
-        assert!(matches!(
-            store
-                .fold_export_pages_prepared(
-                    &s,
-                    "export",
-                    &tiny,
-                    &ctx,
-                    (),
-                    |(), _| Ok(((), limit)),
-                    |(), _| async { Ok(((), limit)) }
-                )
-                .await,
-            Err(Error::BadRequest(_))
-        ));
+        let result = PgStore::fold_export_rows_prepared_in(
+            &mut conn,
+            &s,
+            "export",
+            &tiny,
+            &ctx,
+            (),
+            |(), _| Ok(((), limit)),
+            |(), _| async { Ok(((), limit)) },
+        )
+        .await;
+        assert!(matches!(result, Err(Error::BadRequest(_))));
     }
+    drop(conn);
     let bundle = engine.export_pages("export", &alpha, &ctx).await.unwrap();
     for (page, label) in [(&first.node, "first"), (&second.node, "second")] {
         let log = bundle
@@ -1007,12 +1007,8 @@ async fn refresh_cutoff_still_respects_open_client_transactions() {
 #[ignore = "requires PostgreSQL 18 + pgvector; paired release-mode payload benchmarks"]
 #[allow(clippy::too_many_lines, clippy::items_after_statements)] // A paired fixture shares data and timing for all measured paths.
 async fn benchmark_doc09_page_payloads() {
-    use hs_store::{ExportPage, KnowledgePage, KnowledgePageKind, PageExportQuery};
-    use std::{
-        hash::{DefaultHasher, Hash, Hasher},
-        io::Write as _,
-        time::Instant,
-    };
+    use hs_store::{KnowledgePage, KnowledgePageKind};
+    use std::{io::Write as _, time::Instant};
     let (engine, store, ctx) = fixture().await;
     let s = Schema::from_context(&ctx).unwrap();
     let all = TagFilter::default();
@@ -1081,95 +1077,6 @@ async fn benchmark_doc09_page_payloads() {
         );
     }
     drop(conn);
-
-    async fn export_digest(mut state: Vec<u64>, page: ExportPage) -> Result<(Vec<u64>, usize)> {
-        let mut digest = DefaultHasher::new();
-        page.position.hash(&mut digest);
-        page.model.id.hash(&mut digest);
-        page.model.content.hash(&mut digest);
-        for history in &page.history {
-            history.previous_content.hash(&mut digest);
-            history.changed_at.hash(&mut digest);
-        }
-        state.push(digest.finish());
-        Ok((state, 64 * 1024 * 1024))
-    }
-    let query = PageExportQuery {
-        ids: &ids,
-        tags: &all,
-        max_history_bytes: 64 * 1024 * 1024,
-    };
-    let start = Instant::now();
-    let before = store
-        .fold_export_pages(&s, "payloads", &query, &ctx, Vec::new(), export_digest)
-        .await
-        .unwrap();
-    let full = start.elapsed();
-    let start = Instant::now();
-    let after = store
-        .fold_export_pages_prepared(
-            &s,
-            "payloads",
-            &query,
-            &ctx,
-            Vec::new(),
-            |state, index| {
-                assert_eq!(index.len(), ids.len());
-                Ok((state, 64 * 1024 * 1024))
-            },
-            export_digest,
-        )
-        .await
-        .unwrap();
-    assert_eq!(before, after);
-    eprintln!(
-        "64 pages, 512 history rows (9 MiB history): single {full:?}, bounded {:?}",
-        start.elapsed()
-    );
-
-    let start = Instant::now();
-    let (mut digests, last) = store
-        .fold_export_rows_prepared(
-            &s,
-            "payloads",
-            &query,
-            &ctx,
-            (Vec::<u64>::new(), None::<DefaultHasher>),
-            |state, index| {
-                assert_eq!(index.len(), ids.len());
-                Ok((state, 64 * 1024 * 1024))
-            },
-            |mut state, item| async move {
-                match item {
-                    hs_store::ExportRow::Page { position, model } => {
-                        if let Some(previous) = state.1.take() {
-                            state.0.push(previous.finish());
-                        }
-                        let mut digest = DefaultHasher::new();
-                        position.hash(&mut digest);
-                        model.id.hash(&mut digest);
-                        model.content.hash(&mut digest);
-                        state.1 = Some(digest);
-                    }
-                    hs_store::ExportRow::History {
-                        changed_at,
-                        previous_content,
-                    } => {
-                        let digest = state.1.as_mut().unwrap();
-                        previous_content.hash(digest);
-                        changed_at.hash(digest);
-                    }
-                }
-                Ok((state, 64 * 1024 * 1024))
-            },
-        )
-        .await
-        .unwrap();
-    if let Some(last) = last {
-        digests.push(last.finish());
-    }
-    assert_eq!(before, digests);
-    eprintln!("64 pages, incremental history rows: {:?}", start.elapsed());
 
     let start = Instant::now();
     let bundle = engine.export_pages("payloads", &all, &ctx).await.unwrap();
@@ -1618,21 +1525,29 @@ async fn export_tree_and_documents_share_the_snapshot() {
         engine.export_pages("missing-bank", &scope, &ctx).await,
         Err(Error::NotFound(_))
     ));
-    for maximum in [1, 32] {
+    let mut conn = store.pool().acquire().await.unwrap();
+    for maximum in [1, 8] {
         let query = PageExportQuery {
             ids: &ids,
             tags: &scope,
             max_history_bytes: maximum,
         };
         assert!(matches!(
-            store
-                .fold_export_pages(&schema, "shared-export", &query, &ctx, (), |(), _| async {
-                    Ok(((), maximum))
-                })
-                .await,
+            PgStore::fold_export_rows_prepared_in(
+                &mut conn,
+                &schema,
+                "shared-export",
+                &query,
+                &ctx,
+                (),
+                |(), _| Ok(((), maximum)),
+                |(), _| async { Ok(((), maximum)) },
+            )
+            .await,
             Err(Error::BadRequest(_))
         ));
     }
+    drop(conn);
     clean(&store, &ctx).await;
 }
 

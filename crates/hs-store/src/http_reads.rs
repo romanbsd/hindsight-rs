@@ -731,20 +731,6 @@ impl PgStore {
         ))
     }
 
-    /// Look up active memories by identity, falling back to their archived version.
-    /// Source summaries are read from the same snapshot without full browse hydration.
-    /// # Errors
-    /// Propagates storage and decoding failures.
-    pub async fn lookup_memories(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[Uuid],
-    ) -> Result<MemoryDetailRead> {
-        self.lookup_memories_scoped(s, bank, ids, &TagFilter::default())
-            .await
-    }
-
     /// Read only visible active or archived memories and their visible source summaries.
     /// # Errors
     /// Propagates invalid filters and database failures.
@@ -797,19 +783,6 @@ impl PgStore {
             })
             .collect();
         Ok((decode_memory_details(rows, ids.len(), scope), attachments))
-    }
-
-    /// Read an observation and its history without a full detail lookup.
-    /// # Errors
-    /// Propagates storage and decoding failures.
-    pub async fn observation_history_details(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: Uuid,
-    ) -> Result<Option<ObservationHistoryRead>> {
-        self.observation_history_details_scoped(s, bank, id, &TagFilter::default())
-            .await
     }
 
     /// Read visible observation history and source summaries in a single snapshot.
@@ -966,21 +939,6 @@ impl PgStore {
         counted_page(&rows)
     }
 
-    /// Read one page of a document's chunks without loading its other text.
-    /// # Errors
-    /// Returns invalid pagination or database errors.
-    pub async fn browse_document_chunks(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        id: &str,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Option<BrowsePage<ChunkListRow>>> {
-        self.browse_document_chunks_scoped(s, bank, id, offset, limit, &TagFilter::default())
-            .await
-    }
-
     /// Browse chunks only if the containing document is visible in the same snapshot.
     /// # Errors
     /// Propagates invalid filters or storage errors.
@@ -1094,30 +1052,6 @@ impl PgStore {
             .await
             .map_err(db)?;
         counted_page(&rows)
-    }
-
-    /// List unique tags with usage counts.
-    /// # Errors
-    /// Propagates invalid page and PostgreSQL errors.
-    pub async fn browse_tags(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        mental_models: bool,
-        q: Option<&str>,
-        offset: i64,
-        limit: i64,
-    ) -> Result<BrowsePage> {
-        self.browse_tags_scoped(
-            s,
-            bank,
-            mental_models,
-            q,
-            offset,
-            limit,
-            &TagFilter::default(),
-        )
-        .await
     }
 
     /// List tags from rows visible to the supplied scope.
@@ -1265,7 +1199,3 @@ fn visible_mentions<'a>(
     sql.push(")");
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "http_reads_bench.rs"]
-mod pass1_bench;

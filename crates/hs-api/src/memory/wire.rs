@@ -241,22 +241,6 @@ fn reflect_facts<S: Serializer>(facts: &[ReflectFact], serializer: S) -> Result<
 }
 
 #[cfg(test)]
-pub(crate) fn legacy_recall_json(response: &RecallResponse) -> serde_json::Value {
-    #[derive(Serialize)]
-    #[serde(transparent)]
-    struct Payload<'a>(#[serde(with = "RecallWire")] &'a RecallResponse);
-    serde_json::from_slice(&serde_json::to_vec(&Payload(response)).unwrap()).unwrap()
-}
-
-#[cfg(test)]
-pub(crate) fn legacy_reflect_json(response: &ReflectResponse) -> serde_json::Value {
-    #[derive(Serialize)]
-    #[serde(transparent)]
-    struct Payload<'a>(#[serde(with = "ReflectWire")] &'a ReflectResponse);
-    serde_json::from_slice(&serde_json::to_vec(&Payload(response)).unwrap()).unwrap()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

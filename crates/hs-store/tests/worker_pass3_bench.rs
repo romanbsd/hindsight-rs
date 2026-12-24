@@ -4,7 +4,7 @@ use hs_core::{
     config::HindsightConfig,
     types::{JsonObject, OperationStatus},
 };
-use hs_store::{BankDefaults, NewOperation, OperationView, Page, PgStore, RetentionTable, Schema};
+use hs_store::{BankDefaults, NewOperation, OperationView, Page, PgStore, Schema};
 use serde_json::json;
 use sqlx::{Row, types::Json};
 use std::{
@@ -237,92 +237,6 @@ async fn bench_reaper(store: &PgStore, names: &[String]) {
     }
 }
 
-async fn bench_retention(store: &PgStore, names: &[String]) {
-    for (i, name) in names.iter().enumerate() {
-        let s = Schema::new(name).unwrap();
-        if i % 3 == 0 {
-            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(bank_id,operation_type,status,updated_at) VALUES('bank','expired','completed',now()-interval '60 days')",s.qualify("async_operations")))).execute(store.pool()).await.unwrap();
-        }
-        if i % 3 == 1 {
-            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {}(action,transport,started_at) VALUES('fixture','internal',now()-interval '60 days')",s.qualify("audit_log")))).execute(store.pool()).await.unwrap();
-        }
-        if i % 3 == 2 {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO {}(status,started_at) VALUES('fixture',now()-interval '60 days')",
-                s.qualify("llm_requests")
-            )))
-            .execute(store.pool())
-            .await
-            .unwrap();
-        }
-    }
-    let policies = [
-        (RetentionTable::Operations, 30),
-        (RetentionTable::AuditLog, 30),
-        (RetentionTable::LlmRequests, 30),
-    ];
-    assert_eq!(
-        store
-            .retention_candidates(&[(RetentionTable::Operations, 0)])
-            .await
-            .unwrap(),
-        [] as [(RetentionTable, i32, Vec<String>); 0]
-    );
-    for public in [false, true] {
-        if public {
-            store
-                .migrate(&Schema::new("public").unwrap())
-                .await
-                .unwrap();
-        }
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for round in 0..22 {
-            let mut expected = None;
-            for baseline in [round % 2 == 0, round % 2 != 0] {
-                let start = Instant::now();
-                let mut groups = if baseline {
-                    let mut result = Vec::new();
-                    for (table, days) in policies {
-                        result.push((
-                            table,
-                            days,
-                            store.schemas_with_expired_rows(table, days).await.unwrap(),
-                        ));
-                    }
-                    result
-                } else {
-                    store.retention_candidates(&policies).await.unwrap()
-                };
-                if round >= 2 {
-                    if baseline {
-                        old.push(start.elapsed());
-                    } else {
-                        new.push(start.elapsed());
-                    }
-                }
-                for (_, _, names) in &mut groups {
-                    names.sort_unstable();
-                }
-                if let Some(prior) = expected.take() {
-                    assert_eq!(groups, prior);
-                } else {
-                    expected = Some(groups);
-                }
-            }
-        }
-        report(
-            if public {
-                "retention discovery with public helpers"
-            } else {
-                "retention discovery, tenant-only fallback"
-            },
-            old,
-            new,
-        );
-    }
-}
-
 fn decode_prior(row: &sqlx::postgres::PgRow, expose: bool) -> OperationView {
     let time = |column| hs_store::from_pg_time(row.get(column)).unwrap();
     let optional = |column| {
@@ -510,7 +424,6 @@ async fn benchmark_doc10_third_pass() {
     let schema = Schema::new(&base).unwrap();
     bench_slot_probes(&store, &names).await;
     bench_reaper(&store, &names).await;
-    bench_retention(&store, &names).await;
     bench_list(&store, &schema).await;
     bench_graph_job(&store, &schema).await;
     for name in names.iter().chain(std::iter::once(&base)) {

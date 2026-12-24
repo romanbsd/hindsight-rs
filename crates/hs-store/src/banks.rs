@@ -420,13 +420,6 @@ impl PgStore {
         .await
     }
 
-    /// Collect file keys belonging to a bank before deleting it.
-    /// # Errors
-    /// Propagates storage errors.
-    pub async fn bank_file_keys(&self, s: &Schema<'_>, bank: &str) -> Result<Vec<String>> {
-        Self::bank_file_keys_on(&mut *self.acquire().await?, s, bank).await
-    }
-
     async fn bank_file_keys_on(
         conn: &mut sqlx::PgConnection,
         s: &Schema<'_>,
@@ -661,18 +654,6 @@ impl PgStore {
         Ok(keys)
     }
 
-    /// Read a bank's raw overrides, or an empty object for an unknown bank.
-    ///
-    /// # Errors
-    ///
-    /// Propagates database and row decoding errors.
-    pub async fn get_config_overrides(&self, s: &Schema<'_>, bank: &str) -> Result<JsonObject> {
-        let mut conn = self.acquire().await?;
-        Ok(config_row(&mut conn, s, bank, false)
-            .await?
-            .unwrap_or_default())
-    }
-
     /// Set the raw overrides on an existing bank.
     ///
     /// # Errors
@@ -716,20 +697,6 @@ impl PgStore {
     /// Propagates database errors.
     pub async fn resolve_alias(&self, s: &Schema<'_>, id: &str) -> Result<Option<String>> {
         Ok(self.resolve_bank(s, id).await?.map(|(bank, _, _)| bank))
-    }
-
-    /// List a bounded page with live watermarks and alias search, sorted by most recent write.
-    /// # Errors
-    /// Propagates store errors or rejects invalid pagination.
-    pub async fn list_bank_summaries(
-        &self,
-        s: &Schema<'_>,
-        offset: i64,
-        limit: i64,
-        search: Option<&str>,
-    ) -> Result<(Vec<BankListRow>, i64)> {
-        self.list_bank_summaries_scoped(s, offset, limit, search, None)
-            .await
     }
 
     /// List only permitted bank IDs or aliases, filtering before pagination and counting.

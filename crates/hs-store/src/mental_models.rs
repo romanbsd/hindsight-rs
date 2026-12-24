@@ -778,26 +778,6 @@ async fn retracted_model_ids(
         .collect())
 }
 
-// Compare a relational reconciliation that performs citation deduplication and
-// the complete missing-memory join in PostgreSQL.
-#[cfg(test)]
-async fn retracted_model_ids_setwise(
-    conn: &mut PgConnection,
-    s: &Schema<'_>,
-    bank: &str,
-    models: &[&str],
-) -> Result<HashSet<String>> {
-    let mut retracted = HashSet::new();
-    let table = s.qualify("mental_models");
-    let facts = s.qualify("memory_units");
-    for chunk in models.chunks(8192) {
-        let matches: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("WITH cited AS MATERIALIZED (SELECT id AS model_id,unnest(hs_citation_ids) AS memory_id FROM {table} WHERE bank_id=$1 AND id=ANY($2) AND cardinality(hs_citation_ids)>0), distinct_ids AS (SELECT DISTINCT memory_id FROM cited), missing AS (SELECT d.memory_id FROM distinct_ids d WHERE NOT EXISTS (SELECT 1 FROM {facts} f WHERE f.bank_id=$1 AND f.id=d.memory_id)) SELECT DISTINCT c.model_id FROM cited c JOIN missing m USING(memory_id)")))
-            .bind(bank).bind(chunk).fetch_all(&mut *conn).await.map_err(db)?;
-        retracted.extend(matches);
-    }
-    Ok(retracted)
-}
-
 // Leaf tag order and compound AND/OR order do not change either SQL or Rust
 // freshness predicates. Hash ordering is only a canonical grouping aid: key
 // equality still compares every tag, match mode and nested predicate.
@@ -1078,9 +1058,9 @@ async fn missing_citations(
 }
 
 #[cfg(test)]
-mod scope_benchmarks {
+mod tests {
     use super::*;
-    use sqlx::Connection;
+
     #[test]
     fn canonical_freshness_scopes_preserve_predicate() {
         let original = TagFilter {
@@ -1121,103 +1101,5 @@ mod scope_benchmarks {
         }
         canonicalize_scope(&mut permutation);
         assert_eq!(normalized, permutation);
-    }
-    #[tokio::test]
-    #[ignore = "paired PostgreSQL 18 release-mode citation reconciliation benchmark"]
-    async fn benchmark_setwise_reconciliation() {
-        let url = std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap();
-        let mut conn = PgConnection::connect(&url).await.unwrap();
-        let name = format!("hs_cite_bench_{}", Uuid::new_v4().simple());
-        let schema = Schema::new(&name).unwrap();
-        let table = schema.qualify("mental_models");
-        let facts = schema.qualify("memory_units");
-        let mut tx = conn.begin().await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {facts}(bank_id text,id uuid,PRIMARY KEY(bank_id,id)); INSERT INTO {facts} SELECT 'bank',md5(i::text)::uuid FROM generate_series(1,20000) i; CREATE TABLE {table}(bank_id text,id text,hs_citation_ids uuid[],PRIMARY KEY(bank_id,id)); INSERT INTO {table} SELECT 'bank',i::text,array_agg(md5(j::text)::uuid) FROM generate_series(1,1500) i CROSS JOIN LATERAL (SELECT (i*37+k)%20000+1 j FROM generate_series(1,40) k UNION ALL SELECT 20001 WHERE i%60=0 UNION ALL SELECT 20002 WHERE i%73=0) items GROUP BY i; ANALYZE {table}; ANALYZE {facts}" ))).execute(&mut *tx).await.unwrap();
-        let ids = (1..=1500).map(|i| i.to_string()).collect::<Vec<_>>();
-        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        for slice in [&ids[..75], &ids[..]] {
-            for _ in 0..3 {
-                let start = std::time::Instant::now();
-                let old = retracted_model_ids(&mut tx, &schema, "bank", slice)
-                    .await
-                    .unwrap();
-                let previous = start.elapsed();
-                let start = std::time::Instant::now();
-                let candidate = retracted_model_ids_setwise(&mut tx, &schema, "bank", slice)
-                    .await
-                    .unwrap();
-                let elapsed = start.elapsed();
-                assert_eq!(old, candidate);
-                assert_eq!(old.len(), if slice.len() == 1500 { 45 } else { 2 });
-                eprintln!(
-                    "{} model citation reconciliation, {} retracted: {previous:?} vs {elapsed:?}",
-                    slice.len(),
-                    old.len()
-                );
-            }
-        }
-        tx.rollback().await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "paired PostgreSQL 18 release-mode scope grouping benchmark"]
-    async fn benchmark_canonical_freshness_scopes() {
-        let url = std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap();
-        let mut conn = PgConnection::connect(&url).await.unwrap();
-        let name = format!("hs_scope_bench_{}", Uuid::new_v4().simple());
-        let s = Schema::new(&name).unwrap();
-        let table = s.qualify("memory_units");
-        let mut tx = conn.begin().await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{name}\"; CREATE TABLE {table}(bank_id text,fact_type text,updated_at timestamptz,tags varchar[]); INSERT INTO {table} SELECT 'bank','world',TIMESTAMPTZ '2026-01-01',ARRAY['a','b','c','d','e','f']::varchar[] FROM generate_series(1,500); CREATE INDEX ON {table}(bank_id,updated_at DESC); ANALYZE {table}" ))).execute(&mut *tx).await.unwrap();
-        let models = (0..360)
-            .map(|i| FreshnessRow {
-                id: i.to_string(),
-                tags: None,
-                trigger: Value::Null,
-                seen: if i % 3 == 0 {
-                    Timestamp::UNIX_EPOCH
-                } else {
-                    "2090-01-01T00:00:00Z".parse().unwrap()
-                },
-                last_refreshed_at: Timestamp::UNIX_EPOCH,
-            })
-            .collect::<Vec<_>>();
-        let scopes = models
-            .iter()
-            .enumerate()
-            .map(|(i, model)| {
-                let mut tags = ["a", "b", "c", "d", "e", "f"].map(str::to_owned);
-                let mut permutation = i;
-                for j in (1..6).rev() {
-                    tags.swap(j, permutation % (j + 1));
-                    permutation /= j + 1;
-                }
-                (
-                    model,
-                    TagFilter {
-                        tags: tags.into(),
-                        mode: TagsMatch::AllStrict,
-                        groups: Vec::new(),
-                    },
-                    vec![FactType::World],
-                )
-            })
-            .collect::<Vec<_>>();
-        let start = std::time::Instant::now();
-        let old = group_scopes(scopes.clone());
-        let count = old.len();
-        let expected = query_changed_groups(&mut tx, &s, "bank", old)
-            .await
-            .unwrap();
-        let previous = start.elapsed();
-        let start = std::time::Instant::now();
-        let actual = changed_models(&mut tx, &s, "bank", scopes).await.unwrap();
-        let candidate = start.elapsed();
-        assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 120);
-        eprintln!(
-            "360 equivalent permutations, {count} previous groups vs 1: {previous:?} vs {candidate:?}"
-        );
-        tx.rollback().await.unwrap();
     }
 }

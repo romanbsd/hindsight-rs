@@ -800,13 +800,6 @@ async fn maintenance_reaps_crashed_worker_and_prunes_expired_operations() {
         .bind(expired_export).bind(json!({"storage_key": archive})).execute(store.pool()).await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table}(operation_id,bank_id,operation_type,status,task_payload,worker_id,claimed_at) VALUES($1,'bank','future_fixture_task','processing','{{}}','hs-rs:crashed-fixture',now()-interval '2 days')")))
         .bind(stranded).execute(store.pool()).await.unwrap();
-    assert!(
-        store
-            .schemas_with_expired_rows(hs_store::RetentionTable::Operations, 1)
-            .await
-            .unwrap()
-            .contains(&schema.as_str().to_owned())
-    );
     let worker = Worker::new(engine)
         .unwrap()
         .with_schemas(vec![schema.as_str().to_owned()])
@@ -930,7 +923,8 @@ async fn enqueue_notifications_are_transactional_for_single_and_batch_inserts() 
         Err(Error::BadRequest(_))
     ));
     assert!(matches!(
-        PgStore::insert_batch_retain_in(&mut invalid, &s, "bank", Uuid::new_v4(), &[]).await,
+        PgStore::insert_batch_retain_receipt_in(&mut invalid, &s, "bank", Uuid::new_v4(), &[])
+            .await,
         Err(Error::BadRequest(_))
     ));
     invalid.rollback().await.unwrap();

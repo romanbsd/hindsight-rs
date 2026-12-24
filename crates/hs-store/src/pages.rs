@@ -189,14 +189,6 @@ pub struct PageExportQuery<'a> {
     pub max_history_bytes: usize,
 }
 
-/// One visible page and the history projected for its Markdown log.
-pub struct ExportPage {
-    pub position: usize,
-    pub model: ReflectPage,
-    pub history: Vec<MentalModelHistory>,
-    pub history_bytes: usize,
-}
-
 /// A visible document or one ordered history entry from its export snapshot.
 pub enum ExportRow {
     Page {
@@ -207,86 +199,6 @@ pub enum ExportRow {
         changed_at: Timestamp,
         previous_content: Option<String>,
     },
-}
-
-// Compatibility consumer for callers that still receive complete pages. Both
-// export interfaces use the same row decoder; the page adapter owns its budget.
-struct BufferedExport<T, F> {
-    state: T,
-    visit: F,
-    remaining: usize,
-    page: Option<ExportPage>,
-}
-impl<T, F, Fut> BufferedExport<T, F>
-where
-    T: Send,
-    F: FnMut(T, ExportPage) -> Fut + Send,
-    Fut: Future<Output = Result<(T, usize)>> + Send,
-{
-    fn new(state: T, visit: F, remaining: usize) -> Self {
-        Self {
-            state,
-            visit,
-            remaining,
-            page: None,
-        }
-    }
-    async fn push(mut self, item: ExportRow) -> Result<(Self, usize)> {
-        match item {
-            ExportRow::Page { position, model } => {
-                if let Some(page) = self.page.take() {
-                    (self.state, self.remaining) = (self.visit)(self.state, page).await?;
-                }
-                if model.content.len() > self.remaining {
-                    return Err(Error::BadRequest(
-                        "Page export exceeds the size limit".into(),
-                    ));
-                }
-                self.page = Some(ExportPage {
-                    position,
-                    model,
-                    history: Vec::new(),
-                    history_bytes: 0,
-                });
-            }
-            ExportRow::History {
-                changed_at,
-                previous_content,
-            } => {
-                let page = self
-                    .page
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("Export history arrived without a page"))?;
-                page.history_bytes = page.history_bytes.saturating_add(
-                    previous_content
-                        .as_ref()
-                        .map_or(0, String::len)
-                        .saturating_add(128),
-                );
-                if page.history_bytes > self.remaining {
-                    return Err(Error::BadRequest(
-                        "Page export exceeds the size limit".into(),
-                    ));
-                }
-                page.history.push(MentalModelHistory {
-                    previous_content,
-                    previous_reflect_response: None,
-                    changed_at,
-                    kind: None,
-                    outcome: None,
-                    failure_reason: None,
-                    error_message: None,
-                });
-            }
-        }
-        Ok((self, usize::MAX))
-    }
-    async fn finish(mut self) -> Result<T> {
-        if let Some(page) = self.page.take() {
-            (self.state, _) = (self.visit)(self.state, page).await?;
-        }
-        Ok(self.state)
-    }
 }
 
 // Keep internal revision/citation columns and the raw tsvector out of public model rows.
@@ -1228,88 +1140,6 @@ impl PgStore {
         Ok(state)
     }
 
-    /// Stream visible documents and their ordered history in a single
-    /// statement snapshot. Only one document's history is buffered at a time.
-    /// # Errors
-    /// Returns invalid scopes, cancellation, oversized history or storage errors.
-    pub async fn fold_export_pages<T, F, Fut>(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        query: &PageExportQuery<'_>,
-        ctx: &RequestContext,
-        state: T,
-        visit: F,
-    ) -> Result<T>
-    where
-        T: Send,
-        F: FnMut(T, ExportPage) -> Fut + Send,
-        Fut: Future<Output = Result<(T, usize)>> + Send,
-    {
-        if query.ids.is_empty() {
-            return Ok(state);
-        }
-        let mut conn = self.acquire().await?;
-        let sql = export_rows_query(s, bank, query.ids, None, Some(query.tags))?;
-        let (buffer, _) = Self::fold_export_rows_in(
-            &mut conn,
-            sql,
-            ctx,
-            1,
-            BufferedExport::new(state, visit, query.max_history_bytes),
-            usize::MAX,
-            BufferedExport::push,
-        )
-        .await?;
-        buffer.finish().await
-    }
-
-    /// Prepare the index from narrow metadata and stream bounded document/history
-    /// batches in the same read-only snapshot. The index consumer accounts for
-    /// its bytes before the first document is read.
-    /// # Errors
-    /// Returns invalid scopes, cancellation, size or database errors.
-    #[allow(clippy::too_many_arguments)] // Independent initializer and visitor share one bounded snapshot.
-    pub async fn fold_export_pages_prepared<T, I, F, Fut>(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        query: &PageExportQuery<'_>,
-        ctx: &RequestContext,
-        state: T,
-        initialize: I,
-        visit: F,
-    ) -> Result<T>
-    where
-        T: Send,
-        I: FnOnce(T, Vec<(usize, String)>) -> Result<(T, usize)> + Send,
-        F: FnMut(T, ExportPage) -> Fut + Send,
-        Fut: Future<Output = Result<(T, usize)>> + Send,
-    {
-        let mut conn = self.acquire().await?;
-        let mut tx = conn
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await
-            .map_err(db)?;
-        let buffer = Self::fold_export_rows_prepared_in(
-            &mut tx,
-            s,
-            bank,
-            query,
-            ctx,
-            BufferedExport::new(state, visit, query.max_history_bytes),
-            |mut buffer, index| {
-                (buffer.state, buffer.remaining) = initialize(buffer.state, index)?;
-                Ok((buffer, usize::MAX))
-            },
-            BufferedExport::push,
-        )
-        .await?;
-        let state = buffer.finish().await?;
-        tx.commit().await.map_err(db)?;
-        Ok(state)
-    }
-
     async fn export_index_in(
         conn: &mut PgConnection,
         s: &Schema<'_>,
@@ -1349,40 +1179,6 @@ impl PgStore {
             }
         }
         Ok(index)
-    }
-
-    /// Stream documents and individual history rows using the index's already
-    /// authorized IDs for all follow-up queries in the same read-only snapshot.
-    /// # Errors
-    /// Propagates storage, resource-limit, cancellation and visitor errors.
-    #[allow(clippy::too_many_arguments)] // Consumer and index initializer share the snapshot.
-    pub async fn fold_export_rows_prepared<T, I, F, Fut>(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        query: &PageExportQuery<'_>,
-        ctx: &RequestContext,
-        state: T,
-        initialize: I,
-        visit: F,
-    ) -> Result<T>
-    where
-        T: Send,
-        I: FnOnce(T, Vec<(usize, String)>) -> Result<(T, usize)> + Send,
-        F: FnMut(T, ExportRow) -> Fut + Send,
-        Fut: Future<Output = Result<(T, usize)>> + Send,
-    {
-        let mut conn = self.acquire().await?;
-        let mut tx = conn
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await
-            .map_err(db)?;
-        let state = Self::fold_export_rows_prepared_in(
-            &mut tx, s, bank, query, ctx, state, initialize, visit,
-        )
-        .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(state)
     }
 
     /// Open the tree and backing document export's shared read-only snapshot.
@@ -2082,34 +1878,6 @@ impl PgStore {
             .transpose()
     }
 
-    /// List the requested folder's children, with `None` selecting root nodes.
-    ///
-    /// # Errors
-    ///
-    /// Propagates PostgreSQL and decoding errors.
-    pub async fn list_pages(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        parent: Option<&str>,
-        page: Page,
-    ) -> Result<Paged<KnowledgePage>> {
-        let mut conn = self.acquire().await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT * FROM {} WHERE bank_id=$1 AND parent_id IS NOT DISTINCT FROM $2
-            ORDER BY sort_order,id LIMIT $3 OFFSET $4",
-            s.qualify("knowledge_pages")
-        )))
-        .bind(bank)
-        .bind(parent)
-        .bind(page.limit + 1)
-        .bind(page.offset)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db)?;
-        Ok(page.finish(rows.iter().map(decode_page).collect::<Result<_>>()?))
-    }
-
     /// Resolve just the ranked model IDs to their latest visible page names.
     /// A legacy node with a backing model on a folder or children on a page
     /// needs the full tree visibility algorithm.
@@ -2343,18 +2111,6 @@ impl PgStore {
         .fetch_optional(&mut **tx).await.map_err(|error| page_write_error(error, &page.name))?
         .ok_or_else(|| Error::Conflict("Page ID is already in use".into()))?;
         decode_page(&row)
-    }
-
-    /// Remove a page or folder and its descendants from the bank.
-    ///
-    /// # Errors
-    ///
-    /// Propagates PostgreSQL errors.
-    pub async fn delete_page(&self, s: &Schema<'_>, bank: &str, id: &str) -> Result<bool> {
-        self.with_bank_commit(s, bank, async |tx| {
-            Self::delete_page_in(tx, s, bank, id).await
-        })
-        .await
     }
 
     /// Run the same operation inside the caller's bank commit transaction.

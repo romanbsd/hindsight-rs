@@ -151,20 +151,6 @@ pub struct RecallRankUnit {
 }
 
 impl PgStore {
-    /// Search semantic and native keyword arms in one SQL statement.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid query bounds and propagates database errors.
-    pub async fn semantic_bm25_combined(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        query: &CombinedRecall<'_>,
-    ) -> Result<Vec<RecallCandidate>> {
-        self.semantic_bm25_capped(s, bank, query, 0, 0).await
-    }
-
     /// Apply a global per-arm cap early where it cannot exclude retained candidates.
     /// Keep the semantic head needed for graph seeds even if the cap is smaller.
     /// ANN tuning continues to use the original retrieval budget.

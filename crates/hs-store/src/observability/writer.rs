@@ -53,6 +53,7 @@ enum Pending {
     Flush(oneshot::Sender<()>),
 }
 
+/// Bounded background writer for audit and LLM request rows (D-035, D-109).
 pub(crate) struct ObservabilityWriter {
     sender: Mutex<Option<mpsc::Sender<Pending>>>,
     task: Mutex<Option<JoinHandle<()>>>,

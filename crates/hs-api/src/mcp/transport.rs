@@ -293,7 +293,3 @@ async fn serve(
         Err(error) => match error {},
     }
 }
-
-#[cfg(test)]
-#[path = "auth_bench.rs"]
-mod pass1_bench;

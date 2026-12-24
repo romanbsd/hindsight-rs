@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     Page, Paged, PgFactType, PgStore, PgTx, Schema, db,
     tags::TagFilter,
-    types::{json, moment, optional_json, optional_moment, to_pg_time},
+    types::{json, moment, optional_json, optional_moment},
     vectors::FACT_TYPES,
 };
 
@@ -807,81 +807,6 @@ impl PgStore {
             tracing::warn!(%error, "Could not queue mental models after memory deletion");
         }
         Ok(outcome)
-    }
-
-    /// Return cosine-ranked neighbors, using the same query below the index threshold.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid search bounds and propagates database errors.
-    #[allow(clippy::too_many_arguments)] // The repository signature names each search bound.
-    pub async fn semantic_neighbors(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        embedding: &[f32],
-        fact: FactType,
-        k: i64,
-        min_similarity: f32,
-        exclude: &[MemoryId],
-    ) -> Result<Vec<(MemoryId, f32)>> {
-        if !(1..=10_000).contains(&k)
-            || !(-1.0..=1.0).contains(&min_similarity)
-            || embedding.is_empty()
-            || embedding.iter().any(|value| !value.is_finite())
-        {
-            return Err(Error::BadRequest("Invalid semantic search bounds".into()));
-        }
-        let units = s.qualify("memory_units");
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        crate::vectors::set_ann_tuning(&mut tx, k, self.ann_scan_tuples).await?;
-        let neighbors = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, (1 - (embedding OPERATOR(public.<=>) $1))::real FROM {units}
-             WHERE bank_id=$2 AND fact_type=$3 AND embedding IS NOT NULL AND NOT(id=ANY($4))
-             AND (embedding OPERATOR(public.<=>) $1) <= 1 - $5::float8
-             ORDER BY embedding OPERATOR(public.<=>) $1 LIMIT $6",
-        )))
-        .persistent(false)
-        .bind(Vector::from(embedding.to_vec()))
-        .bind(bank)
-        .bind(PgFactType(fact))
-        .bind(exclude)
-        .bind(f64::from(min_similarity))
-        .bind(k)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(neighbors)
-    }
-
-    /// Fetch temporal neighbors ordered by distance from the requested instant.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid bounds and propagates database errors.
-    pub async fn temporal_neighbors(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        at: Timestamp,
-        window_hours: i32,
-        k: i64,
-    ) -> Result<Vec<(MemoryId, Timestamp)>> {
-        if window_hours < 0 || !(1..=10_000).contains(&k) {
-            return Err(Error::BadRequest("Invalid temporal search bounds".into()));
-        }
-        let units = s.qualify("memory_units");
-        let mut conn = self.acquire().await?;
-        let rows: Vec<(Uuid, time::OffsetDateTime)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, event_date FROM {units} WHERE bank_id=$1
-             AND event_date BETWEEN $2 - make_interval(hours => $3) AND $2 + make_interval(hours => $3)
-             ORDER BY abs(extract(epoch FROM event_date - $2)), id LIMIT $4",
-        ))).bind(bank).bind(to_pg_time(at)?).bind(window_hours).bind(k)
-            .fetch_all(&mut *conn).await.map_err(db)?;
-        rows.into_iter()
-            .map(|(id, at)| Ok((id, crate::from_pg_time(at)?)))
-            .collect()
     }
 }
 

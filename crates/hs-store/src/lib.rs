@@ -65,7 +65,7 @@ pub use mental_models::{
     mental_model_tag_filter, model_tag_filter, optional_trigger,
 };
 pub use migrations::run_migrations;
-pub use observability::{AuditRecord, LlmRequest, LlmRequestWriter, RetentionTable};
+pub use observability::{AuditRecord, LlmRequest, RetentionTable};
 pub use observations::{
     ConsolidationCommit, EncodedObservationRewrites, ObservationRewrite, ObservationTreeRow,
 };
@@ -73,8 +73,8 @@ pub use operations::{
     DeleteOperationOutcome, NewOperation, OperationChild, OperationOutcome, OperationView,
 };
 pub use pages::{
-    AutomaticModelPlan, ExportPage, ExportRow, KnowledgePage, KnowledgePageKind,
-    MentalModelHistory, ModelMutation, ModelPlan, ModelRead, ModelReadDetail, ModelRefreshSchedule,
+    AutomaticModelPlan, ExportRow, KnowledgePage, KnowledgePageKind, MentalModelHistory,
+    ModelMutation, ModelPlan, ModelRead, ModelReadDetail, ModelRefreshSchedule,
     ModelResponseMutation, PageExportQuery, ReflectPage, ReflectPageQuery, ReflectPageRead,
     ReflectToolState, ScopedPageNode,
 };

@@ -485,3 +485,7 @@ pub(super) fn reflect(
         structured,
     )
 }
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+pub(super) mod tests;

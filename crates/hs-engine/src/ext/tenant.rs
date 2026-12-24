@@ -582,7 +582,3 @@ mod tests {
         assert!(built_in_tenant(&config).is_err());
     }
 }
-
-#[cfg(test)]
-#[path = "tenant_bench.rs"]
-mod pass1_bench;

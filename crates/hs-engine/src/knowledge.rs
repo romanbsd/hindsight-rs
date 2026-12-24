@@ -1588,4 +1588,43 @@ fn pack_search(
 }
 
 #[cfg(test)]
-mod benchmarks;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_falls_back_to_a_single_passage_and_trace_explains_outcome() {
+        let c = KnowledgeCandidate {
+            document_id: "doc".into(),
+            filename: None,
+            media_type: "text".into(),
+            tags: Vec::new(),
+            idx: 1,
+            text: Some("answer".into()),
+            page: None,
+            start_ms: None,
+            end_ms: None,
+            media_key: None,
+            vector_score: 1.0,
+            keyword_score: 0.0,
+            primary_score: 1.,
+            role_scores: std::collections::BTreeMap::new(),
+            document_score: 1.,
+            ranking_score: 1.,
+            keyword_terms: std::collections::BTreeMap::new(),
+        };
+        let windows = vec![
+            ("doc".into(), 0, "unrelated filler text".repeat(10)),
+            ("doc".into(), 1, "answer".into()),
+        ];
+        let result = pack_search(
+            "library",
+            &[c],
+            &windows,
+            1,
+            true,
+            hs_core::tokens::Encoding::default(),
+        );
+        assert_eq!(result["results"][0]["text"], "answer");
+        assert_eq!(result["trace"]["budget_steps"][0]["action"], "alone");
+    }
+}

@@ -1,0 +1,585 @@
+{
+  "recall": {
+    "results": [
+      {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "text": "Fact 0",
+        "attachments": [
+          {
+            "id": "a",
+            "hash": "hash",
+            "kind": "image",
+            "media_type": "image/png",
+            "byte_size": 10,
+            "filename": null,
+            "url": "https://example.invalid/a"
+          }
+        ],
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "world",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "scores": null,
+        "context_ref": "c1"
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000002",
+        "text": "Fact 1",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "experience",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": null
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000003",
+        "text": "Fact 2",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "observation",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": null
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000004",
+        "text": "Fact 3",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "world",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c2"
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000005",
+        "text": "Fact 4",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "experience",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c1"
+      }
+    ],
+    "trace": {
+      "steps": [
+        "retrieve"
+      ]
+    },
+    "entities": {
+      "name": {
+        "entity_id": "00000000-0000-0000-0000-000000000063",
+        "canonical_name": "name",
+        "observations": [
+          {
+            "text": "appearance",
+            "mentioned_at": "2026-12-01T00:00:00+00:00"
+          }
+        ]
+      }
+    },
+    "chunks": {
+      "doc_0": {
+        "chunk_text": "document text",
+        "attachments": [
+          {
+            "id": "a",
+            "hash": "hash",
+            "kind": "image",
+            "media_type": "image/png",
+            "byte_size": 10,
+            "filename": null,
+            "url": "https://example.invalid/a"
+          }
+        ],
+        "chunk_index": 0,
+        "truncated": false
+      }
+    },
+    "source_facts": {
+      "00000000-0000-0000-0000-000000000006": {
+        "id": "00000000-0000-0000-0000-000000000006",
+        "text": "Fact 5",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "observation",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c2"
+      },
+      "00000000-0000-0000-0000-000000000007": {
+        "id": "00000000-0000-0000-0000-000000000007",
+        "text": "Fact 6",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "world",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c1"
+      },
+      "00000000-0000-0000-0000-000000000008": {
+        "id": "00000000-0000-0000-0000-000000000008",
+        "text": "Fact 7",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "experience",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c2"
+      },
+      "00000000-0000-0000-0000-000000000009": {
+        "id": "00000000-0000-0000-0000-000000000009",
+        "text": "Fact 8",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "observation",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c1"
+      },
+      "00000000-0000-0000-0000-00000000000a": {
+        "id": "00000000-0000-0000-0000-00000000000a",
+        "text": "Fact 9",
+        "scores": null,
+        "entities": [
+          "Entity"
+        ],
+        "fact_type": "world",
+        "occurred_start": "2025-12-31T19:00:00.123456-05:00",
+        "occurred_end": null,
+        "mentioned_at": "2026-11-30T19:00:00-05:00",
+        "document_id": "doc",
+        "metadata": {
+          "key": "value"
+        },
+        "chunk_id": null,
+        "tags": [
+          "tag"
+        ],
+        "source_fact_ids": null,
+        "proof_count": null,
+        "context_ref": "c2"
+      }
+    },
+    "source_facts_truncated": false,
+    "contexts": {
+      "c1": "context 0",
+      "c2": "context 1"
+    }
+  },
+  "reflect": {
+    "based_on=false,trace=false": {
+      "text": "Answer",
+      "abstained": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "thoughts_tokens": 0
+      },
+      "structured_output": {
+        "answer": "example"
+      },
+      "structured_output_error": "example error"
+    },
+    "based_on=true,trace=false": {
+      "text": "Answer",
+      "abstained": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "thoughts_tokens": 0
+      },
+      "structured_output": {
+        "answer": "example"
+      },
+      "structured_output_error": "example error",
+      "based_on": {
+        "world": [
+          {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "text": "Fact 0",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 0",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "world"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000004",
+            "text": "Fact 3",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 1",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "world"
+          }
+        ],
+        "experience": [
+          {
+            "id": "00000000-0000-0000-0000-000000000002",
+            "text": "Fact 1",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 1",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "experience"
+          }
+        ],
+        "opinion": [],
+        "observation": [
+          {
+            "id": "00000000-0000-0000-0000-000000000003",
+            "text": "Fact 2",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 0",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "observation"
+          }
+        ],
+        "mental-models": [
+          {
+            "id": "model",
+            "text": "summary",
+            "context": null,
+            "fact_type": "mental-models"
+          }
+        ],
+        "directives": [
+          {
+            "id": "rule",
+            "name": "Rule",
+            "content": "Use facts"
+          }
+        ]
+      }
+    },
+    "based_on=false,trace=true": {
+      "text": "Answer",
+      "abstained": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "thoughts_tokens": 0
+      },
+      "structured_output": {
+        "answer": "example"
+      },
+      "structured_output_error": "example error",
+      "tool_trace": [
+        {
+          "tool": "recall",
+          "input": {},
+          "duration_ms": 3,
+          "iteration": 1,
+          "started_at_ms": 42,
+          "reason": null
+        }
+      ],
+      "llm_trace": [
+        {
+          "scope": "agent",
+          "duration_ms": 4,
+          "started_at_ms": 41,
+          "detail": null
+        }
+      ],
+      "directives_applied": [
+        {
+          "id": "rule",
+          "name": "Rule",
+          "content": "Use facts"
+        }
+      ]
+    },
+    "based_on=true,trace=true": {
+      "text": "Answer",
+      "abstained": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "thoughts_tokens": 0
+      },
+      "structured_output": {
+        "answer": "example"
+      },
+      "structured_output_error": "example error",
+      "tool_trace": [
+        {
+          "tool": "recall",
+          "input": {},
+          "duration_ms": 3,
+          "iteration": 1,
+          "started_at_ms": 42,
+          "reason": null
+        }
+      ],
+      "llm_trace": [
+        {
+          "scope": "agent",
+          "duration_ms": 4,
+          "started_at_ms": 41,
+          "detail": null
+        }
+      ],
+      "directives_applied": [
+        {
+          "id": "rule",
+          "name": "Rule",
+          "content": "Use facts"
+        }
+      ],
+      "based_on": {
+        "world": [
+          {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "text": "Fact 0",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 0",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "world"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000004",
+            "text": "Fact 3",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 1",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "world"
+          }
+        ],
+        "experience": [
+          {
+            "id": "00000000-0000-0000-0000-000000000002",
+            "text": "Fact 1",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 1",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "experience"
+          }
+        ],
+        "opinion": [],
+        "observation": [
+          {
+            "id": "00000000-0000-0000-0000-000000000003",
+            "text": "Fact 2",
+            "metadata": {
+              "key": "value"
+            },
+            "context": "context 0",
+            "occurred_start": "2026-01-01T00:00:00.123456+00:00",
+            "occurred_end": null,
+            "mentioned_at": "2026-12-01T00:00:00+00:00",
+            "document_id": "doc",
+            "chunk_id": null,
+            "tags": [
+              "tag"
+            ],
+            "fact_type": "observation"
+          }
+        ],
+        "mental-models": [
+          {
+            "id": "model",
+            "text": "summary",
+            "context": null,
+            "fact_type": "mental-models"
+          }
+        ],
+        "directives": [
+          {
+            "id": "rule",
+            "name": "Rule",
+            "content": "Use facts"
+          }
+        ]
+      }
+    }
+  }
+}

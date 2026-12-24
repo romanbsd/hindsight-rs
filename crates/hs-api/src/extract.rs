@@ -497,103 +497,6 @@ fn finish_query(
     Ok(Value::Object(values))
 }
 
-#[cfg(test)]
-mod body_benchmark {
-    use super::*;
-    use serde::Deserialize;
-    use std::{hint::black_box, time::Instant};
-
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct Item {
-        content: String,
-        tags: Vec<String>,
-        metadata: BTreeMap<String, String>,
-    }
-
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct Body {
-        items: Vec<Item>,
-        #[serde(default)]
-        r#async: bool,
-    }
-
-    #[test]
-    #[ignore = "release benchmark for typed HTTP body candidate"]
-    fn benchmark_http_body() {
-        let body = json!({"items":(0..100).map(|i|json!({"content":format!("{i}: {}","body ".repeat(100)),"tags":["a","b"],"metadata":{"document":"name"}})).collect::<Vec<_>>(),"async":true,"unknown":42});
-        let bytes = serde_json::to_vec(&body).unwrap();
-        let retained = |bytes: &[u8]| -> Body {
-            let mut value: Value = serde_json::from_slice(bytes).unwrap();
-            value
-                .as_object_mut()
-                .unwrap()
-                .retain(|key, _| matches!(key.as_str(), "items" | "async"));
-            deserialize(value, "body").unwrap()
-        };
-        let direct = |bytes: &[u8]| -> Body {
-            let mut parser = serde_json::Deserializer::from_slice(bytes);
-            let result = serde_path_to_error::deserialize(&mut parser).unwrap();
-            parser.end().unwrap();
-            result
-        };
-        assert_eq!(retained(&bytes), direct(&bytes));
-        let start = Instant::now();
-        for _ in 0..1000 {
-            black_box(retained(black_box(&bytes)));
-        }
-        let baseline = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..1000 {
-            black_box(direct(black_box(&bytes)));
-        }
-        eprintln!(
-            "17 direct typed body (valid inputs, excludes ignored-field reporting): {baseline:?} -> {:?}",
-            start.elapsed()
-        );
-        let duplicate = br#"{"items":[],"async":false,"async":true}"#;
-        assert!(retained(duplicate).r#async);
-        assert!(serde_json::from_slice::<Body>(duplicate).is_err());
-    }
-}
-
-#[cfg(test)]
-mod query_tests {
-    use super::*;
-
-    #[test]
-    fn direct_query_preserves_http_repeated_values_and_defaults() {
-        let op = contract::operation("/v1/default/banks/{bank_id}/memories/list", "get");
-        let request = axum::http::Request::builder()
-            .uri("/v1/default/banks/b/memories/list?tags=alpha&tags=two+words&limit=18&offset=2&q=Rust")
-            .body(()).unwrap();
-        let (parts, ()) = request.into_parts();
-        let expected = parse_query(&parts, op, None)
-            .map_err(QueryError::response)
-            .unwrap();
-        let actual = ApiQuery::<Value>::from_values(
-            json!({"tags":["alpha","two words"],"limit":18,"offset":2,"q":"Rust","extra":"ignored"}).as_object().unwrap().clone(), op
-        ).unwrap().0;
-        assert_eq!(actual, expected);
-        let args = json!({"limit":[1,"oops",2]}).as_object().unwrap().clone();
-        assert!(ApiQuery::<Value>::from_values(args, op).is_err());
-        let args = json!({"tags":[],"offset":null})
-            .as_object()
-            .unwrap()
-            .clone();
-        let (parts, ()) = axum::http::Request::builder()
-            .uri("/v1/default/banks/b/memories/list")
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert_eq!(
-            ApiQuery::<Value>::from_values(args, op).unwrap().0,
-            parse_query(&parts, op, None)
-                .map_err(QueryError::response)
-                .unwrap()
-        );
-    }
-}
-
 /// Common HTTP/MCP authorization. The validator's scope comes from the
 /// authenticated request, never from client-supplied query arguments.
 pub(crate) async fn authorize_operation(
@@ -636,4 +539,42 @@ pub(crate) async fn authorize_operation(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[test]
+    fn direct_query_preserves_http_repeated_values_and_defaults() {
+        let op = contract::operation("/v1/default/banks/{bank_id}/memories/list", "get");
+        let request = axum::http::Request::builder()
+            .uri("/v1/default/banks/b/memories/list?tags=alpha&tags=two+words&limit=18&offset=2&q=Rust")
+            .body(()).unwrap();
+        let (parts, ()) = request.into_parts();
+        let expected = parse_query(&parts, op, None)
+            .map_err(QueryError::response)
+            .unwrap();
+        let actual = ApiQuery::<Value>::from_values(
+            json!({"tags":["alpha","two words"],"limit":18,"offset":2,"q":"Rust","extra":"ignored"}).as_object().unwrap().clone(), op
+        ).unwrap().0;
+        assert_eq!(actual, expected);
+        let args = json!({"limit":[1,"oops",2]}).as_object().unwrap().clone();
+        assert!(ApiQuery::<Value>::from_values(args, op).is_err());
+        let args = json!({"tags":[],"offset":null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (parts, ()) = axum::http::Request::builder()
+            .uri("/v1/default/banks/b/memories/list")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            ApiQuery::<Value>::from_values(args, op).unwrap().0,
+            parse_query(&parts, op, None)
+                .map_err(QueryError::response)
+                .unwrap()
+        );
+    }
 }

@@ -327,18 +327,6 @@ impl PgStore {
         Ok(())
     }
 
-    /// Persist a reference, rejecting collisions between different full hashes.
-    /// # Errors
-    /// Propagates PostgreSQL errors or conflicting short identifiers.
-    pub async fn record_attachment_in(
-        tx: &mut PgTx,
-        s: &Schema<'_>,
-        attachment: &StoredAttachment,
-    ) -> Result<()> {
-        Self::attachment_write_states_in(tx, s, &[attachment]).await?;
-        Self::insert_attachment_records_in(tx, s, &[attachment]).await
-    }
-
     /// Resolve incoming keys in one query, checking both stored and in-batch short-ID collisions.
     /// Must run under the same bank lock as any subsequent attachment write.
     /// # Errors
@@ -644,18 +632,6 @@ impl PgStore {
             RETURNING storage_key), native_delete AS (DELETE FROM {} WHERE storage_key IN (SELECT storage_key FROM removed))
             SELECT storage_key FROM removed",s.qualify("file_storage"))))
             .bind(bank).bind(document).fetch_all(&mut **tx).await.map_err(db)
-    }
-
-    /// Collect source and inline-attachment keys before deleting documents.
-    /// # Errors
-    /// Propagates database errors.
-    pub async fn document_file_keys(
-        &self,
-        s: &Schema<'_>,
-        bank: &str,
-        ids: &[String],
-    ) -> Result<Vec<String>> {
-        Self::document_file_keys_on(&mut *self.acquire().await?, s, bank, ids).await
     }
 
     /// Collect file keys inside a locked document mutation transaction.
