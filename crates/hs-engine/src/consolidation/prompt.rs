@@ -736,17 +736,21 @@ mod tests {
         }
     }
 
+    fn uncapped_sources() -> HindsightConfig {
+        HindsightConfig {
+            consolidation_source_facts_max_tokens: -1,
+            consolidation_source_facts_max_tokens_per_observation: -1,
+            ..Default::default()
+        }
+    }
+
     #[test]
     #[ignore = "release prompt serialization benchmark"]
     fn benchmark_streamed_prompt_rows() {
         use std::{hint::black_box, time::Instant};
         for count in [8, 128, 512] {
             let (facts, observations, sources) = rendering_fixture(count);
-            let config = HindsightConfig {
-                consolidation_source_facts_max_tokens: -1,
-                consolidation_source_facts_max_tokens_per_observation: -1,
-                ..Default::default()
-            };
+            let config = uncapped_sources();
             let settings = super::super::scope::ScopePolicy::new(&config).resolve(&[]);
             let zone = TimeZone::get("Asia/Tokyo").unwrap();
             let old = baseline_observation_rows(
@@ -842,11 +846,7 @@ mod tests {
         use std::{hint::black_box, time::Instant};
         for count in [8, 128, 512] {
             let (facts, observations, sources) = rendering_fixture(count);
-            let config = HindsightConfig {
-                consolidation_source_facts_max_tokens: -1,
-                consolidation_source_facts_max_tokens_per_observation: -1,
-                ..Default::default()
-            };
+            let config = uncapped_sources();
             let settings = super::super::scope::ScopePolicy::new(&config).resolve(&[]);
             let zone = TimeZone::get("Asia/Tokyo").unwrap();
             let templates = Templates::new(&config).unwrap();

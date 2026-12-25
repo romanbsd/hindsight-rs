@@ -15,6 +15,19 @@ async fn request(f: &common::Fixture, method: Method, path: &str, body: Option<V
     value
 }
 
+/// Wait for the watcher's first check of a session and expect no thought from it.
+async fn wait_for_silent_check(f: &common::Fixture, path: &str) {
+    loop {
+        let detail = request(f, Method::GET, path, None).await;
+        if detail["checked_count"] == 1 {
+            assert_eq!(detail["outcomes"]["silent"], 1, "{detail}");
+            assert_eq!(detail["thoughts"], json!([]));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 and pgvector"]
 #[allow(clippy::too_many_lines)] // Exercise the related session routes through one fixture lifecycle.
@@ -393,14 +406,7 @@ async fn watcher_checks_once_delivers_until_ack_and_records_feedback() {
             assert_eq!(detail["thoughts"][0]["feedback"]["reason"],"applied binary units.");
             assert!(detail["thoughts"][0]["delivered_at"].is_string());
             request(&f,Method::POST,"/sessions/silent",Some(json!({"session":{"document":false,"thoughts":true},"messages":[{"id":"s","role":"user","content":"Please check this unrelated empty watcher case"}]}))).await;
-            loop{
-                let d=request(&f,Method::GET,"/sessions/silent",None).await;
-                if d["checked_count"]==1{
-                    assert_eq!(d["outcomes"]["silent"],1,"{d}");
-                    assert_eq!(d["thoughts"],json!([]));break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_for_silent_check(&f, "/sessions/silent").await;
         }).await;
         shutdown.cancel();
         result
@@ -451,15 +457,7 @@ async fn empty_bank_and_confident_decision_gate_abstain_without_llm() {
     let shutdown = CancellationToken::new();
     let (worker, result) = tokio::join!(worker.run(shutdown.clone()), async {
         let result = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let d = request(&f, Method::GET, "/sessions/empty", None).await;
-                if d["checked_count"] == 1 {
-                    assert_eq!(d["outcomes"]["silent"], 1);
-                    assert_eq!(d["thoughts"], json!([]));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_for_silent_check(&f, "/sessions/empty").await;
             hs_store::bank_commit!(f.store, &schema, "live", async |tx| {
                 let obs = hs_store::NewUnit::new(
                     "The parser configuration for this project allows a binary option.".into(),
@@ -472,15 +470,7 @@ async fn empty_bank_and_confident_decision_gate_abstain_without_llm() {
             .await
             .unwrap();
             request(&f, Method::POST, "/sessions/decision", Some(turn)).await;
-            loop {
-                let d = request(&f, Method::GET, "/sessions/decision", None).await;
-                if d["checked_count"] == 1 {
-                    assert_eq!(d["outcomes"]["silent"], 1, "{d}");
-                    assert_eq!(d["thoughts"], json!([]));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_for_silent_check(&f, "/sessions/decision").await;
         })
         .await;
         shutdown.cancel();

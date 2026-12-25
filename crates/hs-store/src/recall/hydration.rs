@@ -555,6 +555,17 @@ fn hydration_prefix<'a>(
     sql
 }
 
+/// Expand the targets into rows of `req(id,result,chunk)`.
+fn push_requested(sql: &mut QueryBuilder<Postgres>, targets: &[HydrationTarget]) {
+    sql.push("unnest(")
+        .push_bind(targets.iter().map(|r| r.id).collect::<Vec<_>>())
+        .push("::uuid[],")
+        .push_bind(targets.iter().map(|r| r.result).collect::<Vec<_>>())
+        .push("::bool[],")
+        .push_bind(targets.iter().map(|r| r.chunk).collect::<Vec<_>>())
+        .push("::bool[]) req(id,result,chunk)");
+}
+
 fn hydration_roles<'a>(
     s: &Schema<'_>,
     bank: &'a str,
@@ -565,13 +576,9 @@ fn hydration_roles<'a>(
 ) -> QueryBuilder<Postgres> {
     let expand_chunks = mode != HydrationMode::Legacy && include.chunks.is_some();
     let expand_sources = include.source_facts || expand_chunks;
-    let mut sql = QueryBuilder::new("WITH requested AS (SELECT id,result,chunk FROM unnest(");
-    sql.push_bind(targets.iter().map(|r| r.id).collect::<Vec<_>>())
-        .push("::uuid[],")
-        .push_bind(targets.iter().map(|r| r.result).collect::<Vec<_>>())
-        .push("::bool[],")
-        .push_bind(targets.iter().map(|r| r.chunk).collect::<Vec<_>>())
-        .push("::bool[]) req(id,result,chunk))");
+    let mut sql = QueryBuilder::new("WITH requested AS (SELECT id,result,chunk FROM ");
+    push_requested(&mut sql, targets);
+    sql.push(")");
     if !expand_sources && !shared_relations {
         // Only the requested IDs need loading. The final join still enforces bank
         // visibility; coalesce duplicate root requests without a first unit join.
@@ -1405,12 +1412,10 @@ mod tests {
         targets: &[HydrationTarget],
         include: &'a HydrateOptions,
     ) -> Result<QueryBuilder<Postgres>> {
-        let mut sql = QueryBuilder::new(
-            "WITH roots AS (SELECT req.*,m.source_memory_ids,m.fact_type FROM unnest(",
-        );
-        sql.push_bind(targets.iter().map(|r|r.id).collect::<Vec<_>>()).push("::uuid[],")
-            .push_bind(targets.iter().map(|r|r.result).collect::<Vec<_>>()).push("::bool[],")
-            .push_bind(targets.iter().map(|r|r.chunk).collect::<Vec<_>>()).push("::bool[]) req(id,result,chunk) JOIN ")
+        let mut sql =
+            QueryBuilder::new("WITH roots AS (SELECT req.*,m.source_memory_ids,m.fact_type FROM ");
+        push_requested(&mut sql, targets);
+        sql.push(" JOIN ")
             .push(s.qualify("memory_units")).push(" m ON m.id=req.id AND m.bank_id=").push_bind(bank)
             .push("), roles AS (SELECT id,result,chunk,false AS source FROM roots), needed AS (SELECT id,bool_or(result) AS result,bool_or(chunk) AS chunk,bool_or(source) AS source FROM roles GROUP BY id)");
         push_hydration_columns(&mut sql, HydrationMode::Response, false);
@@ -1517,16 +1522,15 @@ mod tests {
         SourceSelection { ids, truncated }
     }
 
-    #[tokio::test]
-    #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
-    async fn indexed_attachments_match_scan() {
+    /// A migrated schema with one bank, and the configured document count up to `max`.
+    async fn attachment_store(prefix: &str, max: i32) -> (PgStore, String, i32) {
         let config = hs_core::config::HindsightConfig {
             database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
             db_pool_min_size: 0,
             ..Default::default()
         };
         let store = PgStore::connect(&config).await.unwrap();
-        let name = format!("hs_attachment_plan_{}", Uuid::new_v4().simple());
+        let name = format!("{prefix}_{}", Uuid::new_v4().simple());
         let schema = Schema::new(&name).unwrap();
         store.migrate(&schema).await.unwrap();
         store
@@ -1537,7 +1541,15 @@ mod tests {
             .ok()
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(8)
-            .clamp(8, 500);
+            .clamp(8, max);
+        (store, name, count)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+    async fn indexed_attachments_match_scan() {
+        let (store, name, count) = attachment_store("hs_attachment_plan", 500).await;
+        let schema = Schema::new(&name).unwrap();
         let targets = seed_attachment_fixture(&store, &schema, count).await;
         for with_chunks in [false, true] {
             let include = HydrateOptions {
@@ -1584,24 +1596,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "paired HTTP attachment hydration benchmark, requires PostgreSQL 18"]
     async fn http_attachment_hydration_matches_scan() {
-        let config = hs_core::config::HindsightConfig {
-            database_url: Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap()),
-            db_pool_min_size: 0,
-            ..Default::default()
-        };
-        let store = PgStore::connect(&config).await.unwrap();
-        let name = format!("hs_http_attach_{}", Uuid::new_v4().simple());
+        let (store, name, count) = attachment_store("hs_http_attach", 100).await;
         let schema = Schema::new(&name).unwrap();
-        store.migrate(&schema).await.unwrap();
-        store
-            .ensure_bank(&schema, "bank", &crate::BankDefaults::default())
-            .await
-            .unwrap();
-        let count = std::env::var("HINDSIGHT_ATTACHMENT_BENCH_DOCS")
-            .ok()
-            .and_then(|value| value.parse::<i32>().ok())
-            .unwrap_or(8)
-            .clamp(8, 100);
         let targets = seed_attachment_fixture(&store, &schema, count).await;
         compare_http_chunk_attachments(&store, &schema, count).await;
         compare_http_memory_attachments(&store, &schema, &targets, count).await;

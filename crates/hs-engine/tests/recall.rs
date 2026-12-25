@@ -1,3 +1,5 @@
+mod support;
+
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -16,6 +18,7 @@ use hs_engine::{
 use hs_models::embed::{Embedder, ProviderInfo};
 use hs_store::{BankDefaults, NewEntity, NewLink, NewUnit, PgStore, Schema, Vector};
 use serde_json::{Value, json};
+use support::clean;
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
@@ -47,22 +50,11 @@ impl Embedder for Embeddings {
 
 async fn fixture(settings: Value) -> (MemoryEngine, Arc<PgStore>, Arc<Embeddings>, RequestContext) {
     let mut config: HindsightConfig = serde_json::from_value(settings).unwrap();
-    config.database_url =
-        Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("set HINDSIGHT_STORAGE_TEST_URL"));
-    config.db_pool_min_size = 0;
     config.db_pool_max_size = 8;
     config.vector_index_min_rows = 0;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let schema = format!("hs_recall_{}", Uuid::new_v4().simple());
-    let name = Schema::new(&schema).unwrap();
-    store.migrate(&name).await.unwrap();
-    store.ensure_embedding_dimension(&name, 3).await.unwrap();
     let embedder = Arc::new(Embeddings::default());
-    let engine = MemoryEngine::new(store.clone(), Arc::new(config), embedder.clone()).unwrap();
-    let ctx = RequestContext {
-        schema: Some(schema),
-        ..Default::default()
-    };
+    let (engine, store, ctx) =
+        support::engine("hs_recall", Box::new(config), embedder.clone()).await;
     (engine, store, embedder, ctx)
 }
 
@@ -88,16 +80,6 @@ async fn seed(store: &PgStore, s: &Schema<'_>, facts: &[NewUnit]) -> Vec<Uuid> {
     })
     .await
     .unwrap()
-}
-
-async fn clean(store: &PgStore, s: &Schema<'_>) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(s.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 
 #[tokio::test]
@@ -164,7 +146,7 @@ async fn hybrid_arms_temporal_spreading_fuzzy_tags_and_stage_floors() {
             .is_empty()
     );
     assert_eq!(previous, embedder.0.load(Ordering::Relaxed));
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -255,7 +237,7 @@ async fn observation_provenance_chunks_and_document_tags_have_independent_budget
     assert_eq!(returned.text, provenance.text);
     assert!(returned.scores.is_some());
     assert!(provenance.scores.is_none());
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -325,7 +307,7 @@ async fn large_observation_provenance_selects_payloads_after_budgeting() {
             "independent chunk"
         );
     }
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -378,7 +360,7 @@ async fn large_chunk_recall_preserves_rank_order_and_independent_fact_budget() {
     assert!(chunk.truncated);
     assert!(hs_core::tokens::Encoding::O200kBase.count(&chunk.text) <= 5);
     assert_eq!(embedder.0.load(Ordering::Relaxed), 0);
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -477,7 +459,7 @@ async fn decision_rank_prune_and_dedup_honor_request_overrides() {
         engine.recall("bank", rejected, &ctx).await,
         Err(Error::BadRequest(_))
     ));
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -559,7 +541,7 @@ async fn large_pruned_decision_pool_deduplicates_only_survivors() {
     let result = engine.recall("bank", req, &ctx).await.unwrap();
     assert_eq!(result.results.len(), 1);
     assert_eq!(repeat_count.load(Ordering::Relaxed), 1);
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -580,7 +562,7 @@ async fn capped_completed_arms_respect_global_candidate_limit() {
     let count = response.trace.unwrap()["candidate_count"].as_u64().unwrap();
     assert!((1..=4).contains(&count));
     assert_ne!(response.results.len(), 0);
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 async fn seed_hybrid(store: &PgStore, s: &Schema<'_>) -> Vec<Uuid> {
@@ -729,7 +711,7 @@ async fn observation_graph_crosses_shared_source_entities() {
         Some(&["Alice".to_owned()][..])
     );
     assert_eq!(result.entities.unwrap()["Alice"].observations.len(), 0);
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 // Run separately with TEXT2DATE_WEIGHTS or the pinned cache. CI's offline database
@@ -773,7 +755,7 @@ async fn native_temporal_recall() {
         result.results.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![ids[0]]
     );
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }
 
 #[tokio::test]
@@ -832,5 +814,5 @@ async fn cross_encoder_scores_and_decision_error_fallback() {
     );
     assert!(result.results[0].scores.unwrap().reranker.unwrap() > 0.8);
     assert_eq!(result.trace.unwrap()["reranker_provider"], "cohere");
-    clean(&store, &s).await;
+    clean(&store, &ctx).await;
 }

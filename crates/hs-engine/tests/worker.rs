@@ -1,4 +1,6 @@
 //! Live worker and operation lifecycle contracts (PostgreSQL 18 + loopback).
+mod support;
+
 use hmac::{Hmac, KeyInit, Mac};
 use hs_core::{
     Error, RequestContext, Result,
@@ -21,6 +23,7 @@ use std::{
     },
     time::Duration,
 };
+use support::clean;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wiremock::{
@@ -87,35 +90,13 @@ async fn fixture(
         settings["maintenance_start_jitter_seconds"] = json!(60);
     }
     settings["worker_shutdown_drain_seconds"] = json!(0.05);
-    let mut config: HindsightConfig = serde_json::from_value(settings).unwrap();
-    config.database_url = Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap());
-    config.db_pool_min_size = 0;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let name = format!("hs_worker_{}", Uuid::new_v4().simple());
-    let schema = Schema::new(&name).unwrap();
-    store.migrate(&schema).await.unwrap();
-    store.ensure_embedding_dimension(&schema, 3).await.unwrap();
+    let config: HindsightConfig = serde_json::from_value(settings).unwrap();
     let embed = Arc::new(EmbedFixture::default());
-    let engine =
-        Arc::new(MemoryEngine::new(store.clone(), Arc::new(config), embed.clone()).unwrap());
-    let ctx = RequestContext {
-        schema: Some(name),
-        ..Default::default()
-    };
-    (engine, store, embed, ctx)
+    let (engine, store, ctx) = support::engine("hs_worker", Box::new(config), embed.clone()).await;
+    (Arc::new(engine), store, embed, ctx)
 }
 fn item(id: &str, text: &str) -> RetainItem {
     serde_json::from_value(json!({"document_id":id,"content":text})).unwrap()
-}
-async fn clean(store: &PgStore, ctx: &RequestContext) {
-    let schema = Schema::from_context(ctx).unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(schema.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 async fn wait_status(store: &PgStore, s: &Schema<'_>, id: Uuid, status: OperationStatus) {
     tokio::time::timeout(Duration::from_secs(20), async {

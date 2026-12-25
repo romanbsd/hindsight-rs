@@ -1,4 +1,6 @@
 //! Doc 09 engine CRUD, tree scope, export and directive contracts.
+mod support;
+
 use std::{
     io::{Cursor, Read},
     sync::Arc,
@@ -19,6 +21,7 @@ use hs_engine::{
 use hs_models::embed::{Embedder, ProviderInfo};
 use hs_store::{NewUnit, Page, PgStore, Schema, tags::TagFilter};
 use serde_json::json;
+use support::clean;
 use uuid::Uuid;
 
 struct EmbeddingFixture;
@@ -50,30 +53,13 @@ impl Embedder for EmbeddingFixture {
 }
 
 async fn fixture() -> (MemoryEngine, Arc<PgStore>, RequestContext) {
-    let mut config: HindsightConfig = serde_json::from_value(json!({
+    let config: HindsightConfig = serde_json::from_value(json!({
         "llm":{"provider":"none"},
         "page_default_trigger":{"budget":"high","mode":"delta"},
         "enable_mental_model_history":true
     }))
     .unwrap();
-    config.database_url =
-        Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("PostgreSQL18 fixture"));
-    config.db_pool_min_size = 0;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let name = format!("hs_crud_{}", Uuid::new_v4().simple());
-    let schema = Schema::new(&name).unwrap();
-    store.migrate(&schema).await.unwrap();
-    store.ensure_embedding_dimension(&schema, 3).await.unwrap();
-    let engine =
-        MemoryEngine::new(store.clone(), Arc::new(config), Arc::new(EmbeddingFixture)).unwrap();
-    (
-        engine,
-        store,
-        RequestContext {
-            schema: Some(name),
-            ..Default::default()
-        },
-    )
+    support::engine("hs_crud", Box::new(config), Arc::new(EmbeddingFixture)).await
 }
 fn scope(tag: &str) -> TagFilter {
     TagFilter {
@@ -89,16 +75,6 @@ fn request(name: &str, tag: &str) -> CreateMentalModel {
         tags: vec![tag.into()],
         ..Default::default()
     }
-}
-async fn clean(store: &PgStore, ctx: &RequestContext) {
-    let schema = Schema::from_context(ctx).unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(schema.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 
 #[tokio::test]

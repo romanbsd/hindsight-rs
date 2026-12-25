@@ -34,6 +34,14 @@ fn reflect_mock_reply(request: &wiremock::Request, finished: &Value) -> Response
     ResponseTemplate::new(200).set_body_json(reply)
 }
 
+fn use_mock_reflect(config: &mut hs_core::config::HindsightConfig, provider: &MockServer) {
+    config.retain_extraction_mode = "chunks".into();
+    config.enable_observations = false;
+    config.enable_temporal_retrieval = false;
+    config.enable_reranking = false;
+    config.reflect_llm = serde_json::from_value(json!({"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"})).unwrap();
+}
+
 async fn server(
     fixture: &common::Fixture,
 ) -> (
@@ -278,14 +286,11 @@ async fn tool_catalog_and_engine_lifecycle() {
         .mount(&provider)
         .await;
     let fixture = common::fixture_with(|config| {
-        config.enable_kb=false;
+        config.enable_kb = false;
         config.mcp_instructions = Some("  Prefer concise facts.  ".into());
-        config.retain_extraction_mode = "chunks".into();
-        config.enable_observations = false;
-        config.enable_temporal_retrieval = false;
-        config.enable_reranking = false;
-        config.reflect_llm = serde_json::from_value(json!({"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"})).unwrap();
-    }).await;
+        use_mock_reflect(config, &provider);
+    })
+    .await;
     let (uri, stop, task) = server(&fixture).await;
     let client = connect(format!("{uri}/mcp/"), None, Some("work")).await;
     assert_catalog(
@@ -746,12 +751,9 @@ async fn trace_only_preserves_directives_and_provider_inputs() {
         .await;
     let fixture = common::fixture_with(|config| {
         config.mcp_stateless = true;
-        config.retain_extraction_mode = "chunks".into();
-        config.enable_observations = false;
-        config.enable_temporal_retrieval = false;
-        config.enable_reranking = false;
-        config.reflect_llm = serde_json::from_value(json!({"provider":"openai","base_url":format!("{}/v1",provider.uri()),"api_key":"fixture","model":"fixture"})).unwrap();
-    }).await;
+        use_mock_reflect(config, &provider);
+    })
+    .await;
     let (uri, stop, task) = server(&fixture).await;
     let client = connect(format!("{uri}/mcp/trace/"), None, None).await;
     let retained = successful(

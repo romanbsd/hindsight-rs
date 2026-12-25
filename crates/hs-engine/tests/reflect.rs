@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -21,6 +23,7 @@ use hs_models::embed::{Embedder, ProviderInfo};
 use hs_store::{BankDefaults, PgStore, Schema};
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use support::clean;
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
@@ -76,29 +79,15 @@ async fn fixture_with_embedder(
     settings["enable_reranking"] = json!(false);
     settings["retain_extraction_mode"] = json!("chunks");
     let mut config: HindsightConfig = serde_json::from_value(settings).unwrap();
-    config.database_url =
-        Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("set HINDSIGHT_STORAGE_TEST_URL"));
-    config.db_pool_min_size = 0;
     config.db_pool_max_size = 8;
     config.vector_index_min_rows = 0;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let schema = format!("hs_reflect_{}", Uuid::new_v4().simple());
-    let s = Schema::new(&schema).unwrap();
-    store.migrate(&s).await.unwrap();
-    store.ensure_embedding_dimension(&s, 3).await.unwrap();
+    let (engine, store, ctx) = support::engine("hs_reflect", Box::new(config), embedder).await;
+    let s = Schema::from_context(&ctx).unwrap();
     store
         .ensure_bank(&s, "bank", &BankDefaults::default())
         .await
         .unwrap();
-    let engine = MemoryEngine::new(store.clone(), Arc::new(config), embedder).unwrap();
-    (
-        engine,
-        store,
-        RequestContext {
-            schema: Some(schema),
-            ..Default::default()
-        },
-    )
+    (engine, store, ctx)
 }
 
 fn completion(content: &str) -> ResponseTemplate {
@@ -107,6 +96,51 @@ fn completion(content: &str) -> ResponseTemplate {
     "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
     "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
     )
+}
+
+/// One turn that makes native tool calls, given as `(id, name, arguments)`.
+fn native_calls(calls: &[(&str, &str, &str)]) -> ResponseTemplate {
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|(id, name, arguments)| {
+            json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_json(json!({
+        "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
+        "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":calls},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+    }))
+}
+
+fn context_overflow() -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}))
+}
+
+/// Recall the large document first. The next turn overflows, so recovery has to
+/// use a smaller synthesis window.
+fn recall_then_overflow(messages: usize) -> ResponseTemplate {
+    if messages == 2 {
+        let arguments = json!({"query":"compiler","max_tokens":8000,"max_chunk_tokens":8000});
+        completion(&call("recall", arguments).to_string())
+    } else {
+        context_overflow()
+    }
+}
+
+/// An engine whose bank holds a document too large for one synthesis window.
+async fn large_document(provider: &MockServer) -> (MemoryEngine, Arc<PgStore>, RequestContext) {
+    let (engine, store, ctx) = fixture(
+        provider,
+        json!({"reflect_max_context_tokens":8000,"retain_chunk_size":2300,"enable_observations":false}),
+    )
+    .await;
+    let content = (0..1200)
+        .map(|i| format!("The compiler builds package number {i} with optimized code."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    retain(&engine, &ctx, "compiler", &content, &[]).await;
+    (engine, store, ctx)
 }
 
 async fn script(provider: &MockServer, replies: Vec<Value>) {
@@ -151,17 +185,6 @@ fn observation_search() -> Value {
 }
 fn request(query: &str) -> ReflectRequest {
     serde_json::from_value(json!({"query":query,"include":{"facts":{},"tool_calls":{}}})).unwrap()
-}
-
-async fn clean(store: &PgStore, ctx: &RequestContext) {
-    let s = Schema::from_context(ctx).unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(s.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 
 async fn directive(
@@ -566,16 +589,20 @@ async fn mixed_terminal_batch_retains_recall_trace_and_new_citations() {
         let done = json!({"answer":"The compiler is Rust [f1].", "answer_found":false,"memory_ids":["f1"]}).to_string();
         let recall = json!({"query":"compiler","max_tokens":1000}).to_string();
         let calls = AtomicUsize::new(0);
-        Mock::given(method("POST")).and(path("/v1/chat/completions"))
-            .respond_with(move |_: &Request| if calls.fetch_add(1, Ordering::Relaxed)==0 {
-                completion(&call("search_mental_models", json!({"query":"compiler"})).to_string())
-            } else { ResponseTemplate::new(200).set_body_json(json!({
-                "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
-                "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
-                    {"id":"done","type":"function","function":{"name":"done","arguments":done}},
-                    {"id":"recall","type":"function","function":{"name":"recall","arguments":recall}}
-                ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
-            })) }).expect(2).mount(&provider).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |_: &Request| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    completion(
+                        &call("search_mental_models", json!({"query":"compiler"})).to_string(),
+                    )
+                } else {
+                    native_calls(&[("done", "done", &done), ("recall", "recall", &recall)])
+                }
+            })
+            .expect(2)
+            .mount(&provider)
+            .await;
         let (engine, store, ctx) = fixture(&provider, json!({"enable_observations":false})).await;
         let id = retain(&engine, &ctx, "compiler", "The compiler is Rust.", &[]).await;
         let schema = Schema::from_context(&ctx).unwrap();
@@ -632,16 +659,20 @@ async fn terminal_expansion_preserves_source_uuid_visibility_with_and_without_ra
         let answer = format!("Source evidence {source_id} [f1].");
         let done = json!({"answer":answer,"memory_ids":["f1"],"answer_found":true}).to_string();
         let calls = AtomicUsize::new(0);
-        Mock::given(method("POST")).and(path("/v1/chat/completions"))
-            .respond_with(move |_: &Request| if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                completion(&call("search_mental_models", json!({"query":"compiler"})).to_string())
-            } else { ResponseTemplate::new(200).set_body_json(json!({
-                "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
-                "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
-                    {"id":"expand","type":"function","function":{"name":"expand","arguments":expand}},
-                    {"id":"done","type":"function","function":{"name":"done","arguments":done}}
-                ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
-            })) }).expect(2).mount(&provider).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |_: &Request| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    completion(
+                        &call("search_mental_models", json!({"query":"compiler"})).to_string(),
+                    )
+                } else {
+                    native_calls(&[("expand", "expand", &expand), ("done", "done", &done)])
+                }
+            })
+            .expect(2)
+            .mount(&provider)
+            .await;
         let mut req = request("Compiler");
         req.include.tool_calls.as_mut().unwrap().output = raw_output;
         let result = engine.reflect("bank", req, &ctx).await.unwrap();
@@ -667,16 +698,7 @@ async fn native_parallel_calls_observation_sources_and_trace_without_outputs() {
         match attempts.fetch_add(1,std::sync::atomic::Ordering::Relaxed) {
         0 => completion(&observation_search().to_string()),
         1 => completion(&recall_search().to_string()),
-        2 => {
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
-                "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
-                    {"id":"same-id","type":"function","function":{"name":"recall","arguments":"{\"query\":\"compiler\"}"}},
-                    {"id":"same-id","type":"function","function":{"name":"search_observations","arguments":"{\"query\":\"compiler\"}"}},
-                    {"id":"duplicate","type":"function","function":{"name":"recall","arguments":"{\"query\":\"compiler\",\"reason\":\"Verify a different reasoning note\"}"}}
-                ]},"finish_reason":"tool_calls"}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
-            }))
-        }
+        2 =>  { native_calls(&[("same-id", "recall", "{\"query\":\"compiler\"}"), ("same-id", "search_observations", "{\"query\":\"compiler\"}"), ("duplicate", "recall", "{\"query\":\"compiler\",\"reason\":\"Verify a different reasoning note\"}")]) }
         _ => completion(&call("done",json!({"answer":"The compiler is Rust.","memory_ids":["f1"],"observation_ids":["o1"],"answer_found":true})).to_string())
         }
     }).expect(4).mount(&provider).await;
@@ -943,28 +965,26 @@ async fn context_overflow_retries_with_text_synthesis() {
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
 async fn large_tool_results_are_mapped_and_reduced() {
     let provider = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(|request: &Request| {
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let user = messages.last().unwrap()["content"].to_string();
-        if user.contains("List every claim") {
-            completion("- The compiler builds packages (memory_ids: f1).").set_delay(Duration::from_millis(150))
-        } else if user.contains("## Retrieved Evidence") || user.contains("## Retrieved Data (synthesize") {
-            completion("The compiler builds packages.")
-        } else if messages.len() == 2 {
-            completion(&call("recall",json!({"query":"compiler","max_tokens":8000,"max_chunk_tokens":8000})).to_string())
-        } else {
-            // Let the context-overflow recovery use a smaller synthesis
-            // window if the provider cannot accommodate the next turn.
-            ResponseTemplate::new(400).set_body_json(json!({"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}))
-        }
-    }).mount(&provider).await;
-    let (engine,store,ctx) = fixture(&provider,json!({"reflect_max_context_tokens":8000,"retain_chunk_size":2300,"enable_observations":false})).await;
-    let content = (0..1200)
-        .map(|i| format!("The compiler builds package number {i} with optimized code."))
-        .collect::<Vec<_>>()
-        .join("\n");
-    retain(&engine, &ctx, "compiler", &content, &[]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let user = messages.last().unwrap()["content"].to_string();
+            if user.contains("List every claim") {
+                completion("- The compiler builds packages (memory_ids: f1).")
+                    .set_delay(Duration::from_millis(150))
+            } else if user.contains("## Retrieved Evidence")
+                || user.contains("## Retrieved Data (synthesize")
+            {
+                completion("The compiler builds packages.")
+            } else {
+                recall_then_overflow(messages.len())
+            }
+        })
+        .mount(&provider)
+        .await;
+    let (engine, store, ctx) = large_document(&provider).await;
     let answer = engine
         .reflect("bank", request("What does the compiler do?"), &ctx)
         .await
@@ -1001,43 +1021,49 @@ async fn large_tool_results_are_mapped_and_reduced() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+#[allow(clippy::too_many_lines)] // One provider script drives the failed map, its retry and the reduction.
 async fn one_failed_map_is_retried_and_large_claims_are_reduced_without_replaying_siblings() {
     let provider = MockServer::start().await;
     let maps = AtomicUsize::new(0);
     let stall_reduction = Arc::new(AtomicBool::new(false));
     let stall = stall_reduction.clone();
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(move |request: &Request| {
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let user = messages.last().unwrap()["content"].to_string();
-        if user.contains("List every claim") {
-            if maps.fetch_add(1, Ordering::Relaxed) == 0 {
-                ResponseTemplate::new(400).set_body_json(json!({"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}))
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let user = messages.last().unwrap()["content"].to_string();
+            if user.contains("List every claim") {
+                if maps.fetch_add(1, Ordering::Relaxed) == 0 {
+                    context_overflow()
+                } else {
+                    completion(
+                        &"- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).\n"
+                            .repeat(1_600),
+                    )
+                }
+            } else if user.contains("Merge repeated claims") {
+                assert!(user.contains("Compiler builds packages"));
+                if stall.load(Ordering::Relaxed) {
+                    completion(
+                        &"- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).\n"
+                            .repeat(1000),
+                    )
+                } else {
+                    completion(
+                        "- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).",
+                    )
+                }
+            } else if user.contains("## Retrieved Evidence (synthesize") {
+                assert!(user.contains("Compiler builds packages"));
+                completion("Compiler builds packages.")
             } else {
-                completion(&"- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).\n".repeat(1_600))
+                recall_then_overflow(messages.len())
             }
-        } else if user.contains("Merge repeated claims") {
-            assert!(user.contains("Compiler builds packages"));
-            if stall.load(Ordering::Relaxed) {
-                completion(&"- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).\n".repeat(1000))
-            } else {
-                completion("- Compiler builds packages (mentioned_at: 2026-12-19; memory_ids: f1).")
-            }
-        } else if user.contains("## Retrieved Evidence (synthesize") {
-            assert!(user.contains("Compiler builds packages"));
-            completion("Compiler builds packages.")
-        } else if messages.len() == 2 {
-            completion(&call("recall",json!({"query":"compiler","max_tokens":8000,"max_chunk_tokens":8000})).to_string())
-        } else {
-            ResponseTemplate::new(400).set_body_json(json!({"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}))
-        }
-    }).mount(&provider).await;
-    let (engine,store,ctx) = fixture(&provider,json!({"reflect_max_context_tokens":8000,"retain_chunk_size":2300,"enable_observations":false})).await;
-    let content = (0..1200)
-        .map(|i| format!("The compiler builds package number {i} with optimized code."))
-        .collect::<Vec<_>>()
-        .join("\n");
-    retain(&engine, &ctx, "compiler", &content, &[]).await;
+        })
+        .mount(&provider)
+        .await;
+    let (engine, store, ctx) = large_document(&provider).await;
     let answer = engine
         .reflect("bank", request("What does the compiler do?"), &ctx)
         .await

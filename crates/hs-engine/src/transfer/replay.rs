@@ -1596,17 +1596,22 @@ mod tests {
         samples.sort_unstable();
         samples[samples.len() / 2].as_secs_f64() * 1000.
     }
-    #[tokio::test]
-    #[ignore = "release PostgreSQL 18 paired observation preparation benchmark"]
-    #[allow(clippy::too_many_lines)] // Keep the shared fixture and both timed code paths together.
-    async fn benchmark_transfer_pass2_deferred_observations() {
-        let mut config: HindsightConfig =
+    async fn bench_engine(
+        prefix: &str,
+    ) -> (
+        MemoryEngine,
+        Arc<PgStore>,
+        Arc<CountedEmbedder>,
+        RequestContext,
+    ) {
+        let mut config: Box<HindsightConfig> =
             serde_json::from_value(json!({"llm":{"provider":"none"},"reranker_provider":"none"}))
                 .unwrap();
-        config.database_url = Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap());
+        config.database_url =
+            Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("PostgreSQL 18 fixture"));
         config.db_pool_min_size = 0;
-        config.database_schema = format!("transfer_obs_{}", Uuid::new_v4().simple());
-        let config = Arc::new(config);
+        config.database_schema = format!("{prefix}_{}", Uuid::new_v4().simple());
+        let config: Arc<HindsightConfig> = Arc::from(config);
         let s = Schema::new(&config.database_schema).unwrap();
         let store = Arc::new(PgStore::connect(&config).await.unwrap());
         store.migrate(&s).await.unwrap();
@@ -1624,6 +1629,15 @@ mod tests {
             ..Default::default()
         };
         engine.initialize_tenants().await.unwrap();
+        (engine, store, embedder, ctx)
+    }
+
+    #[tokio::test]
+    #[ignore = "release PostgreSQL 18 paired observation preparation benchmark"]
+    #[allow(clippy::too_many_lines)] // Keep the shared fixture and both timed code paths together.
+    async fn benchmark_transfer_pass2_deferred_observations() {
+        let (engine, store, embedder, ctx) = bench_engine("transfer_obs").await;
+        let s = Schema::from_context(&ctx).unwrap();
         let fixture = include_bytes!("../../../hs-api/tests/fixtures/transfer_v1_python.zip");
         let rows = super::super::archive::decode(fixture, &ctx.cancel)
             .unwrap()
@@ -1712,31 +1726,9 @@ mod tests {
     #[ignore = "release PostgreSQL 18 paired document preparation benchmark"]
     #[allow(clippy::too_many_lines)] // The three timing variants share one isolated fixture and parity assertion.
     async fn benchmark_transfer_skip_preflight_and_document_embeddings() {
-        let mut config: HindsightConfig =
-            serde_json::from_value(json!({"llm":{"provider":"none"},"reranker_provider":"none"}))
-                .unwrap();
-        config.database_url =
-            Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("PostgreSQL 18 fixture"));
-        config.db_pool_min_size = 0;
-        config.database_schema = format!("hs_transfer_bench_{}", Uuid::new_v4().simple());
-        let config = Arc::new(config);
-        let s = Schema::new(&config.database_schema).unwrap();
-        let store = Arc::new(PgStore::connect(&config).await.unwrap());
-        store.migrate(&s).await.unwrap();
-        store.ensure_embedding_dimension(&s, 3).await.unwrap();
-        let embedder = Arc::new(CountedEmbedder::default());
-        let engine = MemoryEngine::with_extensions(
-            store.clone(),
-            config.clone(),
-            embedder.clone(),
-            crate::ext::ExtensionSet::default(),
-        )
-        .unwrap();
-        let ctx = RequestContext {
-            schema: Some(config.database_schema.clone()),
-            ..Default::default()
-        };
-        engine.initialize_tenants().await.unwrap();
+        let (engine, store, embedder, ctx) = bench_engine("hs_transfer_bench").await;
+        let s = Schema::from_context(&ctx).unwrap();
+        let config = engine.config.clone();
         let bank = "prepare-bench";
         store
             .ensure_bank(&s, bank, &hs_store::BankDefaults::default())

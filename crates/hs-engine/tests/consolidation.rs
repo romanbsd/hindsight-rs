@@ -1,4 +1,6 @@
 //! Doc 08 contracts against a disposable PostgreSQL 18 database and loopback Rig provider.
+mod support;
+
 use hs_core::{
     RequestContext, Result,
     config::HindsightConfig,
@@ -16,6 +18,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use support::clean;
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
@@ -67,36 +70,13 @@ async fn fixture_with_embedder(
         .unwrap()
         .extend(settings.as_object().unwrap().clone());
     let mut config: HindsightConfig = serde_json::from_value(config).unwrap();
-    config.database_url =
-        Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("disposable PostgreSQL database"));
-    config.db_pool_min_size = 0;
     config.db_pool_max_size = 8;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let schema = format!("hs_consolidation_{}", Uuid::new_v4().simple());
-    store.migrate(&Schema::new(&schema).unwrap()).await.unwrap();
-    store
-        .ensure_embedding_dimension(&Schema::new(&schema).unwrap(), 3)
-        .await
-        .unwrap();
-    let engine = Arc::new(MemoryEngine::new(store.clone(), Arc::new(config), embedder).unwrap());
-    let context = RequestContext {
-        schema: Some(schema),
-        ..Default::default()
-    };
-    (engine, store, context)
+    let (engine, store, context) =
+        support::engine("hs_consolidation", Box::new(config), embedder).await;
+    (Arc::new(engine), store, context)
 }
 fn schema(context: &RequestContext) -> Schema<'_> {
     Schema::new(context.schema.as_deref().unwrap()).unwrap()
-}
-async fn clean(store: &PgStore, ctx: &RequestContext) {
-    let schema = schema(ctx);
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(schema.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 fn response(value: &Value) -> ResponseTemplate {
     completion(&value.to_string())

@@ -1212,14 +1212,20 @@ impl BankConfigStore for PausedStore {
     }
 }
 
+/// A resolver whose first load of an existing bank waits after reading its snapshot.
+async fn paused_resolver(ctx: &RequestContext) -> (Arc<PausedStore>, ConfigResolver) {
+    let store = Arc::new(PausedStore::default());
+    store.mutate("bank", ctx, true, Box::new(Ok)).await.unwrap();
+    store.pause_first_load.store(true, Ordering::Relaxed);
+    let resolver = ConfigResolver::new(Arc::new(HindsightConfig::default()), store.clone(), None);
+    (store, resolver)
+}
+
 #[tokio::test]
 async fn simultaneous_cache_misses_share_a_load() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let ctx = RequestContext::default();
-        let store = Arc::new(PausedStore::default());
-        store.mutate("bank", &ctx, true, Box::new(Ok)).await.unwrap();
-        store.pause_first_load.store(true, Ordering::Relaxed);
-        let resolver = ConfigResolver::new(Arc::new(HindsightConfig::default()), store.clone(), None);
+        let (store, resolver) = paused_resolver(&ctx).await;
         let first = resolver.resolve("bank", &ctx);
         let wait_and_read = async {
             store.snapshot_taken.notified().await;
@@ -1243,14 +1249,7 @@ async fn simultaneous_cache_misses_share_a_load() {
 async fn in_flight_read_cannot_repopulate_a_written_bank() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let ctx = RequestContext::default();
-        let store = Arc::new(PausedStore::default());
-        store
-            .mutate("bank", &ctx, true, Box::new(Ok))
-            .await
-            .unwrap();
-        store.pause_first_load.store(true, Ordering::Relaxed);
-        let resolver =
-            ConfigResolver::new(Arc::new(HindsightConfig::default()), store.clone(), None);
+        let (store, resolver) = paused_resolver(&ctx).await;
         let first = resolver.resolve("bank", &ctx);
         let write_and_read = async {
             store.snapshot_taken.notified().await;

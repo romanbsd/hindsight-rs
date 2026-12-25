@@ -1,3 +1,5 @@
+mod support;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,6 +20,7 @@ use hs_store::{
     RetainProbe, Schema, UnitListQuery, Vector,
 };
 use serde_json::{Value, json};
+use support::clean;
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
@@ -84,33 +87,11 @@ async fn fixture(settings: Value) -> (MemoryEngine, Arc<PgStore>, Arc<Embeddings
             "retain fixtures must use a loopback LLM"
         );
     }
-    config.database_url =
-        Some(std::env::var("HINDSIGHT_STORAGE_TEST_URL").expect("set HINDSIGHT_STORAGE_TEST_URL"));
-    config.db_pool_min_size = 0;
     config.db_pool_max_size = 8;
-    let store = Arc::new(PgStore::connect(&config).await.unwrap());
-    let schema = format!("hs_retain_{}", Uuid::new_v4().simple());
-    let name = Schema::new(&schema).unwrap();
-    store.migrate(&name).await.unwrap();
-    store.ensure_embedding_dimension(&name, 3).await.unwrap();
     let embedder = Arc::new(Embeddings::default());
-    let engine = MemoryEngine::new(store.clone(), Arc::new(config), embedder.clone()).unwrap();
-    let context = RequestContext {
-        schema: Some(schema),
-        ..Default::default()
-    };
+    let (engine, store, context) =
+        support::engine("hs_retain", Box::new(config), embedder.clone()).await;
     (engine, store, embedder, context)
-}
-
-async fn clean(store: &PgStore, ctx: &RequestContext) {
-    let schema = Schema::from_context(ctx).unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {} CASCADE",
-        hs_store::quote_ident(schema.as_str())
-    )))
-    .execute(store.pool())
-    .await
-    .unwrap();
 }
 
 fn item(value: Value) -> RetainItem {

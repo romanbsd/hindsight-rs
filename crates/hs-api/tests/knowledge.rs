@@ -93,6 +93,14 @@ impl OperationValidator for KnowledgePolicy {
     }
 }
 
+fn model_reply(content: &Value) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":content.to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}))
+}
+
+fn sixty_days() -> Value {
+    json!({"call":{"name":"done","arguments":{"answer":"Sixty days.","answer_found":true}}})
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector"]
 async fn knowledge_specific_validator_applies_before_kind_and_list_pagination() {
@@ -414,26 +422,40 @@ async fn knowledge_explicitly_disabled_and_partial_ingest_failure() {
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
 async fn linked_knowledge_is_read_before_reflect_can_finish() {
     use wiremock::{
-        Mock, MockServer, Request, ResponseTemplate,
+        Mock, MockServer, Request,
         matchers::{method, path},
     };
     let provider = MockServer::start().await;
     let turns = AtomicUsize::new(0);
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(move |request:&Request|{
-        let n=turns.fetch_add(1,Ordering::SeqCst);
-        let message=String::from_utf8_lossy(&request.body);
-        let args=if n==0 {
-            // A linked knowledge bank must force a recall before offering done.
-            assert!(message.contains("recall"));
-            json!({"call":{"name":"recall","arguments":{"query":"What is the refund policy?"}}})
-        }else{
-            assert!(message.contains("authoritative product documentation"),"{message}");
-            assert!(message.contains("Refunds accepted within sixty days."),"{message}");
-            assert!(!message.contains("Confidential refund exception"),"{message}");
-            json!({"call":{"name":"done","arguments":{"answer":"Sixty days.","answer_found":true}}})
-        };
-        ResponseTemplate::new(200).set_body_json(json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":args.to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}))
-    }).expect(2).mount(&provider).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &Request| {
+            let n = turns.fetch_add(1, Ordering::SeqCst);
+            let message = String::from_utf8_lossy(&request.body);
+            let args = if n == 0 {
+                // A linked knowledge bank must force a recall before offering done.
+                assert!(message.contains("recall"));
+                json!({"call":{"name":"recall","arguments":{"query":"What is the refund policy?"}}})
+            } else {
+                assert!(
+                    message.contains("authoritative product documentation"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("Refunds accepted within sixty days."),
+                    "{message}"
+                );
+                assert!(
+                    !message.contains("Confidential refund exception"),
+                    "{message}"
+                );
+                sixty_days()
+            };
+            model_reply(&args)
+        })
+        .expect(2)
+        .mount(&provider)
+        .await;
     let policy = Arc::new(KnowledgePolicy::default());
     let f=common::fixture_with_extensions(|config|{
         config.enable_kb=true;config.kb_embeddings_provider="text".into();config.enable_temporal_retrieval=false;
@@ -587,7 +609,7 @@ fn text_pdf() -> Vec<u8> {
 async fn linked_pdf_picture_is_sent_only_to_vision_capable_reflect() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::{
-        Mock, MockServer, Request, ResponseTemplate,
+        Mock, MockServer, Request,
         matchers::{method, path},
     };
     for vision in [true, false] {
@@ -599,9 +621,9 @@ async fn linked_pdf_picture_is_sent_only_to_vision_capable_reflect() {
             let args=if n==0{json!({"call":{"name":"recall","arguments":{"query":"What is the PDF policy?"}}})}else{
                 assert!(message.contains("PDF policy is sixty days"),"{message}");
                 assert_eq!(message.contains("data:image/jpeg;base64,"),vision,"{message}");
-                json!({"call":{"name":"done","arguments":{"answer":"Sixty days.","answer_found":true}}})
+                sixty_days()
             };
-            ResponseTemplate::new(200).set_body_json(json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":args.to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}))
+            model_reply(&args)
         }).expect(2).mount(&provider).await;
         let f=common::fixture_with(|config|{
             config.enable_kb=true;config.kb_embeddings_provider="text".into();config.enable_temporal_retrieval=false;config.enable_reranking=false;config.enable_observations=false;
