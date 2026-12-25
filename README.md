@@ -295,6 +295,8 @@ Open `http://localhost:9999`. If the data-plane API uses API-key authentication,
 
 ## Migrate from Python Hindsight
 
+For a single-tenant Docker container with its embedded database, `make agent ui` followed by `scripts/migrate-docker-hindsight.py` does all of this on a local PostgreSQL 18; `--rehearse` leaves the container running. For other deployments, follow the steps below.
+
 The Rust server adopts the existing PostgreSQL schema in place. Existing bank IDs, documents, memories, observations, embeddings, model pages, and operation records can stay in the database. A migration should use a separate test copy first, with the same reference-compatible configuration.
 
 1. **Prepare the source.** The target requires PostgreSQL 18 with pgvector. If your source uses an older PostgreSQL release, plan a supported database upgrade or transfer from a backup before Rust adoption. Record the existing tenant schemas, authentication, provider and embedding configuration, and file-storage location. Review [Doc 19](docs/19-deviations.md) for unsupported providers, advanced routing, custom Python extensions, and other compatibility differences.
