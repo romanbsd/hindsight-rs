@@ -566,4 +566,5 @@ async fn observations_inherit_entity_mentions_from_compatible_sources_once() {
     assert_eq!(response["total"], 2);
     assert_eq!(mentions("Alice"), 3);
     assert_eq!(mentions("Secret"), 1);
+    router.cleanup().await;
 }
