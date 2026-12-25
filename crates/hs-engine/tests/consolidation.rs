@@ -1859,6 +1859,92 @@ async fn doc17_manual_request_joins_processing_sweep_without_losing_continuation
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn manual_request_joins_a_just_finished_sweep_unless_facts_arrived() {
+    let server = MockServer::start().await;
+    let (engine, store, ctx) = fixture(&server, json!({"enable_auto_consolidation":false})).await;
+    let settled = retain(
+        &engine,
+        &ctx,
+        vec![item("Settled source", "2025-01-01T00:00:00Z", &[], None)],
+    )
+    .await;
+    let schema = schema(&ctx);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET consolidated_at=clock_timestamp() WHERE id=ANY($1)",
+        schema.qualify("memory_units")
+    )))
+    .bind(&settled)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let task = ConsolidationTask {
+        caller_requested: true,
+        ..Default::default()
+    };
+    let submit = || engine.submit_consolidation_result("bank", task.clone(), &ctx);
+    // Run a claimed sweep up to its saved result, without marking it completed.
+    let sweep = async || {
+        let claimed = store
+            .claim_batch(&schema, "worker", &["consolidation".into()], 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let outcome = engine
+            .run_queued_consolidation("bank", &claimed, &ctx)
+            .await
+            .unwrap();
+        assert_eq!((outcome.considered, outcome.more), (0, false));
+        claimed.operation_id
+    };
+    let finish = async |id| {
+        let outcome = OperationOutcome::Completed(serde_json::Map::new());
+        assert!(
+            store
+                .finish_operation(&schema, "bank", id, "worker", &outcome)
+                .await
+                .unwrap()
+        );
+    };
+
+    let (first, joined) = submit().await.unwrap();
+    assert!(!joined);
+    assert_eq!(sweep().await, first);
+    assert_eq!(submit().await.unwrap(), (first, true));
+
+    // The rest of the burst can arrive just after the sweep completed.
+    finish(first).await;
+    assert_eq!(submit().await.unwrap(), (first, true));
+
+    // A later request is a new run.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET completed_at=completed_at-interval '2 seconds' WHERE operation_id=$1",
+        schema.qualify("async_operations")
+    )))
+    .bind(first)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let (second, joined) = submit().await.unwrap();
+    assert!(!joined);
+    assert_ne!(second, first);
+
+    // Facts committed after the sweep's final backlog check need another run.
+    assert_eq!(sweep().await, second);
+    finish(second).await;
+    retain(
+        &engine,
+        &ctx,
+        vec![item("Late source", "2025-01-02T00:00:00Z", &[], None)],
+    )
+    .await;
+    let (third, joined) = submit().await.unwrap();
+    assert!(!joined);
+    assert_ne!(third, second);
+    clean(&store, &ctx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
 async fn doc17_empty_consolidation_skips_model_sweep_but_drains_persisted_refresh_tags() {
     let server = MockServer::start().await;
     let (engine, store, ctx) = fixture(&server, json!({"enable_auto_consolidation":false})).await;

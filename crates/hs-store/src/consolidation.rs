@@ -515,6 +515,9 @@ impl PgStore {
                 .bind(bank).bind(id).bind(Json(merged)).execute(&mut **tx).await.map_err(db)?;
             return Ok((id, true));
         }
+        if join_running && let Some(id) = Self::finished_sweep_in(tx, s, bank).await? {
+            return Ok((id, true));
+        }
         let id = Uuid::new_v4();
         Self::insert_operation_in(
             tx,
@@ -529,6 +532,40 @@ impl PgStore {
         )
         .await?;
         Ok((id, false))
+    }
+
+    /// Find a manual full-bank sweep that just finished and left nothing to
+    /// consolidate (D-086). An empty sweep takes a few milliseconds, so requests from
+    /// one burst can arrive after it has completed and would each start another.
+    ///
+    /// The one-second window only decides which operation answers the request. The
+    /// backlog check under the bank lock ensures that no pending fact is skipped.
+    async fn finished_sweep_in(
+        tx: &mut PgTx,
+        s: &Schema<'_>,
+        bank: &str,
+    ) -> Result<Option<OperationId>> {
+        let id = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT operation_id FROM {}
+             WHERE bank_id=$1 AND operation_type='consolidation'
+               AND (status='processing' OR (status='completed' AND completed_at>=clock_timestamp()-interval '1 second'))
+               AND task_payload ? 'round_outcome'
+               AND coalesce(task_payload->>'caller_requested','false')='true'
+               AND coalesce(task_payload->'observation_scopes','null'::jsonb)='null'::jsonb
+             ORDER BY created_at DESC,operation_id LIMIT 1",
+            s.qualify("async_operations")
+        )))
+        .bind(bank)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        if id.is_some()
+            && Self::has_consolidation_backlog_in(tx, s, bank, &crate::tags::TagFilter::default())
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(id)
     }
 
     /// Verify bank incarnation and optional worker operation before writing.
