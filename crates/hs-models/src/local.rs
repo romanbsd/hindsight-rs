@@ -104,6 +104,43 @@ fn open_environment() -> Result<Environment> {
         .map_err(anyhow::Error::new)?)
 }
 
+/// Text bytes in one CPU forward pass, padding included. Larger passes are slower
+/// on CPU, and ONNX Runtime keeps the memory of the largest pass it has run.
+const CPU_PASS_BYTES: usize = 4_000;
+
+/// Whether a `local` model must run on the CPU. macOS always does, as in the
+/// reference: Core ML compiles and keeps a plan for every input shape.
+const fn cpu_only(force_cpu: bool) -> bool {
+    force_cpu || cfg!(target_os = "macos")
+}
+
+/// Padded bytes allowed in one pass. GPU builds keep full batches unless the
+/// session is limited to the CPU.
+const fn pass_bytes(cpu: bool) -> usize {
+    if cpu || cfg!(not(feature = "cuda")) {
+        CPU_PASS_BYTES
+    } else {
+        usize::MAX
+    }
+}
+
+/// Group input positions into forward passes, longest first. A pass is padded to
+/// its longest input, so similar lengths share one. Padding is masked, so the
+/// grouping does not change results beyond float rounding (D-061).
+fn passes(lengths: &[usize], batch_size: usize, max_bytes: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(lengths[index]));
+    let mut rest = order.as_slice();
+    let mut passes = Vec::new();
+    while let Some(&longest) = rest.first() {
+        let fit = max_bytes / lengths[longest].max(1);
+        let (pass, tail) = rest.split_at(fit.clamp(1, batch_size.max(1)).min(rest.len()));
+        passes.push(pass.to_vec());
+        rest = tail;
+    }
+    passes
+}
+
 pub(crate) async fn embedder(config: &HindsightConfig) -> Result<Arc<dyn Embedder>> {
     let config = config.clone();
     let embedder = tokio::task::spawn_blocking(move || LocalEmbedder::open(&config))
@@ -120,11 +157,21 @@ struct LocalEmbedder {
 
 struct EmbeddingOptions {
     batch_size: usize,
+    pass_bytes: usize,
     query_prefix: String,
     passage_prefix: String,
     pooling: Pooling,
     normalize: bool,
     output_name: Option<String>,
+}
+
+fn check_count(actual: usize, expected: usize) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(Error::Upstream(format!(
+        "ONNX model returned {actual} results for {expected} inputs"
+    )))
 }
 
 fn user_embedding_graph(
@@ -182,7 +229,7 @@ fn embedding_session(
         return Err(Error::BadRequest(
             "ONNX embedding device must be cpu or cuda".into(),
         ));
-    } else if onnx || config.embeddings_local_force_cpu {
+    } else if onnx || cpu_only(config.embeddings_local_force_cpu) {
         settings = settings.with_auto_device(AutoDevicePolicy::PreferCPU);
     }
 
@@ -219,6 +266,7 @@ impl LocalEmbedder {
                             config.embeddings_onnx_batch_size,
                             "ONNX embedding batch size",
                         )?,
+                        pass_bytes: pass_bytes(config.embeddings_onnx_device == "cpu"),
                         query_prefix: config.embeddings_onnx_query_prefix.clone(),
                         passage_prefix: config.embeddings_onnx_passage_prefix.clone(),
                         pooling,
@@ -245,6 +293,7 @@ impl LocalEmbedder {
                     )?,
                     EmbeddingOptions {
                         batch_size: 32,
+                        pass_bytes: pass_bytes(cpu_only(config.embeddings_local_force_cpu)),
                         query_prefix: String::new(),
                         passage_prefix: String::new(),
                         pooling: Pooling::Cls,
@@ -325,42 +374,53 @@ impl EmbeddingOptions {
         model: &mut TextEmbedding,
         texts: &[S],
     ) -> Result<Vec<Vec<f32>>> {
+        let texts: Vec<&str> = texts.iter().map(AsRef::as_ref).collect();
+        let lengths: Vec<usize> = texts.iter().map(|text| text.len()).collect();
+        let mut vectors = vec![Vec::new(); texts.len()];
+        for pass in passes(&lengths, self.batch_size, self.pass_bytes) {
+            let batch: Vec<&str> = pass.iter().map(|&index| texts[index]).collect();
+            let output = self.run_pass(model, &batch)?;
+            check_count(output.len(), pass.len())?;
+            for (index, vector) in pass.into_iter().zip(output) {
+                vectors[index] = vector;
+            }
+        }
+        Ok(vectors)
+    }
+
+    fn run_pass(&self, model: &mut TextEmbedding, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if self.normalize && self.output_name.is_none() {
             return Ok(model
-                .embed(texts, Some(self.batch_size))
+                .embed(texts, Some(texts.len()))
                 .context("computing embeddings")?);
         }
         let mut vectors = Vec::with_capacity(texts.len());
-        for texts in texts.chunks(self.batch_size) {
-            let output = model
-                .transform(texts, Some(self.batch_size))
-                .context("computing embedding outputs")?;
-            for batch in output.into_raw() {
-                let order = match &self.output_name {
-                    Some(name) => batch
-                        .outputs
-                        .iter()
-                        .position(|(key, _)| key == name)
-                        .ok_or_else(|| {
-                            Error::BadRequest(
-                                "ONNX embedding graph has no configured output".into(),
-                            )
-                        })?,
-                    None => ["sentence_embedding", "last_hidden_state"]
-                        .iter()
-                        .find_map(|name| batch.outputs.iter().position(|(key, _)| key == name))
-                        .unwrap_or(0),
-                };
-                let values = batch
-                    .select_and_pool_output(&&OutputKey::ByOrder(order), Some(self.pooling.clone()))
-                    .context("pooling ONNX embedding outputs")?;
-                for row in values.rows() {
-                    let mut vector = row.to_vec();
-                    if self.normalize {
-                        normalize_vector(&mut vector);
-                    }
-                    vectors.push(vector);
+        let output = model
+            .transform(texts, Some(texts.len()))
+            .context("computing embedding outputs")?;
+        for batch in output.into_raw() {
+            let order = match &self.output_name {
+                Some(name) => batch
+                    .outputs
+                    .iter()
+                    .position(|(key, _)| key == name)
+                    .ok_or_else(|| {
+                        Error::BadRequest("ONNX embedding graph has no configured output".into())
+                    })?,
+                None => ["sentence_embedding", "last_hidden_state"]
+                    .iter()
+                    .find_map(|name| batch.outputs.iter().position(|(key, _)| key == name))
+                    .unwrap_or(0),
+            };
+            let values = batch
+                .select_and_pool_output(&&OutputKey::ByOrder(order), Some(self.pooling.clone()))
+                .context("pooling ONNX embedding outputs")?;
+            for row in values.rows() {
+                let mut vector = row.to_vec();
+                if self.normalize {
+                    normalize_vector(&mut vector);
                 }
+                vectors.push(vector);
             }
         }
         Ok(vectors)
@@ -407,6 +467,7 @@ struct LocalReranker {
     model_name: String,
     model: Arc<Mutex<TextRerank>>,
     batch_size: usize,
+    pass_bytes: usize,
     timeout: Duration,
 }
 
@@ -467,7 +528,8 @@ impl LocalReranker {
             settings =
                 settings.with_intra_threads(positive_size(threads, "ONNX reranker threads")?);
         }
-        if onnx || config.reranker_local_force_cpu {
+        let cpu = onnx || cpu_only(config.reranker_local_force_cpu);
+        if cpu {
             settings = settings.with_auto_device(AutoDevicePolicy::PreferCPU);
         }
         let graph = UserDefinedRerankingModel::new(graph, tokenizer);
@@ -479,6 +541,7 @@ impl LocalReranker {
             model_name,
             model: Arc::new(Mutex::new(model)),
             batch_size,
+            pass_bytes: pass_bytes(cpu),
             timeout,
         })
     }
@@ -495,25 +558,38 @@ impl Reranker for LocalReranker {
                 let mut model = self.model.clone().lock_owned().await;
                 let query = query.to_owned();
                 let docs = docs.to_vec();
-                let count = docs.len();
-                let batch_size = self.batch_size;
-                tokio::task::spawn_blocking(move || -> Result<Vec<f64>> {
-                    let hits = model
-                        .rerank(query, docs, false, Some(batch_size))
-                        .context("scoring rerank candidates")?;
-                    let mut scores = vec![0.0; count];
-                    for hit in hits {
-                        let score = scores.get_mut(hit.index).ok_or_else(|| {
-                            Error::Upstream(
-                                "ONNX reranker returned an invalid document index".into(),
-                            )
-                        })?;
-                        *score = f64::from(hit.score);
+                let lengths: Vec<usize> = docs.iter().map(|doc| query.len() + doc.len()).collect();
+                let passes = passes(&lengths, self.batch_size, self.pass_bytes);
+                // Dropped with this future on timeout or disconnect, so the blocking
+                // task stops after its current pass and releases the model.
+                let caller = Arc::new(());
+                let waiting = Arc::downgrade(&caller);
+                let scores = tokio::task::spawn_blocking(move || -> Result<Vec<f64>> {
+                    let mut scores = vec![0.0; docs.len()];
+                    for pass in passes {
+                        if waiting.strong_count() == 0 {
+                            return Err(Error::Upstream("Local rerank was abandoned".into()));
+                        }
+                        let batch: Vec<&str> =
+                            pass.iter().map(|&index| docs[index].as_str()).collect();
+                        let hits = model
+                            .rerank(query.as_str(), &batch, false, Some(batch.len()))
+                            .context("scoring rerank candidates")?;
+                        check_count(hits.len(), pass.len())?;
+                        for hit in hits {
+                            let index = *pass.get(hit.index).ok_or_else(|| {
+                                Error::Upstream(
+                                    "ONNX reranker returned an invalid document index".into(),
+                                )
+                            })?;
+                            scores[index] = f64::from(hit.score);
+                        }
                     }
                     Ok(scores)
                 })
-                .await
-                .context("running ONNX reranker")?
+                .await;
+                drop(caller);
+                scores.context("running ONNX reranker")?
             };
             let scores = tokio::time::timeout(self.timeout, inference)
                 .await
@@ -521,5 +597,29 @@ impl Reranker for LocalReranker {
             Ok(scored(self.provider, scores))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passes_group_similar_lengths_within_both_limits() {
+        assert_eq!(passes(&[], 32, 100).len(), 0);
+        // One oversized input runs alone; the rest fill passes, longest first.
+        assert_eq!(
+            passes(&[10, 500, 40, 0, 50], 3, 100),
+            [vec![1], vec![4, 2], vec![0, 3]]
+        );
+        // The configured batch size still caps a pass of short inputs.
+        assert_eq!(passes(&[1; 5], 2, 100).len(), 3);
+        assert_eq!(passes(&[7, 9, 8], 32, usize::MAX), [vec![1, 2, 0]]);
+    }
+
+    #[test]
+    fn macos_never_selects_core_ml() {
+        assert!(cpu_only(true));
+        assert_eq!(cpu_only(false), cfg!(target_os = "macos"));
     }
 }

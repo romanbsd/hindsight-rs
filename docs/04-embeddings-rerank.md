@@ -89,6 +89,15 @@ Runtime CUDA distribution (D-061). Hugging Face downloads occur only when the
 configured graph and tokenizer are absent from the cache. A model directory
 can be used for offline inference.
 
+On macOS the `local` provider always runs on the CPU, as the reference does;
+Core ML compiles and keeps a plan for every input shape. Inputs are grouped
+longest first, so similar lengths share a padded forward pass, and results are
+returned in input order. The configured batch size is an upper limit: on the
+CPU a pass also holds at most 4,000 bytes of padded text unless a single input
+is longer. ONNX Runtime keeps the memory of the largest pass it has run, so
+this bounds memory as well as padding. A local rerank stops after its current
+pass when its caller times out or disconnects (D-061).
+
 ## 3. Decision model
 
 `decide::DecisionModel` handles the operation-specific `typesafe` and

@@ -15,11 +15,12 @@ PAIRED_CONTRACTS = {
     "bounded_file_reads_match_single_reads",
     "http_attachment_hydration_matches_scan",
 }
-# The date corpus runs in the release build job. The local-model numerical
-# comparison requires supplied assets and runs via its dedicated selector.
+# The date corpus runs in the release build job. The local-model tests require
+# supplied assets and run via their dedicated selector.
 OTHER_GATES = {
     "pinned_python_query_analyzer_golden",
     "local_models_match_python_reference",
+    "grouped_passes_keep_input_order_and_stop_when_abandoned",
 }
 
 

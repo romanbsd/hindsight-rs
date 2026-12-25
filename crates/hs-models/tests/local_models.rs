@@ -116,6 +116,61 @@ async fn local_models_match_python_reference() {
     println!("50 documents: minimum cosine {min_cosine:.6}; reranker Spearman {correlation:.6}");
 }
 
+/// Inputs are regrouped by length, so results must still follow the input order,
+/// and an abandoned rerank must not keep the model busy.
+#[tokio::test]
+#[ignore = "requires the pinned ONNX model directories"]
+async fn grouped_passes_keep_input_order_and_stop_when_abandoned() {
+    let root = PathBuf::from(
+        std::env::var_os("HINDSIGHT_MODEL_PARITY_DIR").expect("set HINDSIGHT_MODEL_PARITY_DIR"),
+    );
+    let config: HindsightConfig = serde_json::from_value(json!({
+        "embeddings_local_model":root.join("bge-small-en-v1.5"),
+        "embeddings_local_force_cpu":true,
+        "reranker_local_model":root.join("hs-rerank-1"),
+        "reranker_local_force_cpu":true,
+    }))
+    .unwrap();
+    let texts: Vec<String> = (0..12)
+        .map(|n| {
+            format!(
+                "Note {n}: {}",
+                "the kiln fires blue glaze ".repeat(n * 7 % 12 + 1)
+            )
+        })
+        .collect();
+
+    let embedder = embed::from_config(&config).await.unwrap();
+    let together = embedder.embed_documents(&texts).await.unwrap();
+    let reranker = rerank::from_config(&config).await.unwrap();
+    let scores = reranker.rerank("blue glaze", &texts).await.unwrap().scores;
+    for (index, text) in texts.iter().enumerate() {
+        let one = std::slice::from_ref(text);
+        let alone = embedder.embed_documents(one).await.unwrap();
+        assert!(
+            cosine(&together[index], &alone[0]) > 0.99999,
+            "text {index}"
+        );
+        let alone = reranker.rerank("blue glaze", one).await.unwrap().scores;
+        assert!((scores[index] - alone[0]).abs() < 1e-3, "text {index}");
+    }
+
+    let many = vec![texts[5].repeat(4); 3_000];
+    let abandoned = reranker.rerank("blue glaze", &many);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), abandoned)
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reranker.rerank("blue glaze", &texts[..1]),
+    )
+    .await
+    .expect("the abandoned rerank still holds the model")
+    .unwrap();
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     let dot = a
