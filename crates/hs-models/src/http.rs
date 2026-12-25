@@ -229,10 +229,11 @@ impl ModelHttp {
             let Some(delay) = delay else {
                 return Err(error);
             };
-            tracing::debug!(
+            tracing::warn!(
                 provider = self.provider,
                 attempt,
                 ?delay,
+                error = format_args!("{error:#}"),
                 "Retrying model request"
             );
             tokio::time::sleep(delay).await;

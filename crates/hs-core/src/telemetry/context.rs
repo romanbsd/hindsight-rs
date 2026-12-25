@@ -615,6 +615,7 @@ impl ModelCall {
 impl Drop for ModelCall {
     fn drop(&mut self) {
         if !self.finished {
+            tracing::info!(provider=%self.provider,model=%self.model,scope=%self.scope,elapsed=?self.start.elapsed(),"Model call abandoned");
             self.record(false, ModelUsage::default(), None, Some("Cancelled"));
         }
     }

@@ -1143,7 +1143,10 @@ impl MemoryEngine {
                 tracing::warn!(error=%err,"Session watcher check failed");
                 (String::new(), Vec::new(), None, true)
             }
-            Err(_) => (String::new(), Vec::new(), None, true),
+            Err(_) => {
+                tracing::warn!("Session watcher check timed out");
+                (String::new(), Vec::new(), None, true)
+            }
         };
         let ids = memories
             .iter()

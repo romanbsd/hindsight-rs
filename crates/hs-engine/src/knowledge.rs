@@ -410,12 +410,22 @@ impl MemoryEngine {
             // reading statistics; denied rows cannot affect the reported total.
             let mut visible = Vec::new();
             for id in ids {
-                if let Ok(scope) = self
+                match self
                     .authorize_knowledge_bank(&id, "list_knowledge_banks", false, false, &ctx)
                     .await
-                    && require_whole_bank(&scope).is_ok()
                 {
-                    visible.push(id);
+                    Ok(scope) if require_whole_bank(&scope).is_ok() => visible.push(id),
+                    Ok(_)
+                    | Err(
+                        Error::Unauthorized(..)
+                        | Error::Forbidden(_)
+                        | Error::NotFound(_)
+                        | Error::Rejected { .. }
+                        | Error::Cancelled,
+                    ) => {}
+                    Err(error) => {
+                        tracing::warn!(bank = %id, %error, "Knowledge bank omitted: access check failed");
+                    }
                 }
             }
             allowed = Some(visible);
@@ -799,7 +809,9 @@ impl MemoryEngine {
                     prepared = Some(split);
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) if text_only && is_pdf => {}
+                Err(error) if text_only && is_pdf => {
+                    tracing::warn!(%error, "PDF layout parsing failed; using plain text");
+                }
                 Err(error) => return Err(error),
             }
         }

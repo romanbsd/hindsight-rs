@@ -343,15 +343,24 @@ impl Worker {
         let mut schemas = self.schemas().await?;
         for name in schemas.iter() {
             let schema = Schema::new(name)?;
-            if let Err(error) = store
+            match store
                 .reclaim_worker_claims(&schema, &self.id, Some(self.retries), None)
                 .await
-                && !missing_relation(&error)
             {
-                return Err(error);
+                Ok(0) => {}
+                Ok(reclaimed) => {
+                    tracing::info!(
+                        schema = schema.as_str(),
+                        reclaimed,
+                        "Recovered interrupted operations"
+                    );
+                }
+                Err(error) if missing_relation(&error) => {}
+                Err(error) => return Err(error),
             }
         }
         self.status.ready.store(true, Ordering::Relaxed);
+        tracing::info!(worker = %self.id, schemas = schemas.len(), "Worker started");
         let background_stop = CancellationToken::new();
         let (wake_tx, mut wake_rx) = mpsc::channel(WAKE_CAPACITY);
         let listener = tokio::spawn(listen(store.clone(), wake_tx, background_stop.clone()));
@@ -443,6 +452,14 @@ impl Worker {
         };
         background_stop.cancel();
         self.status.ready.store(false, Ordering::Relaxed);
+        match &result {
+            Ok(()) => {
+                tracing::info!(worker = %self.id, active = state.tasks.len(), "Worker stopping");
+            }
+            Err(error) => {
+                tracing::error!(worker = %self.id, active = state.tasks.len(), %error, "Worker stopping after an error");
+            }
+        }
         let mut drain_error = None;
         let drain = tokio::time::timeout(self.drain, async {
             while !state.tasks.is_empty() {
@@ -460,6 +477,10 @@ impl Worker {
         })
         .await;
         if drain.is_err() {
+            tracing::warn!(
+                unfinished = state.tasks.len(),
+                "Worker drain timed out; releasing unfinished operations"
+            );
             task_cancel.cancel();
             state.tasks.shutdown().await;
         }
@@ -790,10 +811,15 @@ async fn listen(store: Arc<PgStore>, wake: mpsc::Sender<Option<String>>, stop: C
     loop {
         let result =
             tokio::select! {()=stop.cancelled()=>return,result=store.listen_work()=>result};
-        if let Ok(mut listener) = result {
-            let _ = wake.try_send(None);
-            loop {
-                tokio::select! {()=stop.cancelled()=>return,result=listener.recv()=>match result {Ok(schema)=>{if wake.try_send(schema).is_err()&&wake.is_closed(){return}},Err(error)=>{tracing::warn!(%error,"Worker notification listener reconnecting");break}}}
+        match result {
+            Ok(mut listener) => {
+                let _ = wake.try_send(None);
+                loop {
+                    tokio::select! {()=stop.cancelled()=>return,result=listener.recv()=>match result {Ok(schema)=>{if wake.try_send(schema).is_err()&&wake.is_closed(){return}},Err(error)=>{tracing::warn!(%error,"Worker notification listener reconnecting");break}}}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Worker notification listener could not connect; retrying");
             }
         }
         tokio::select! {()=stop.cancelled()=>return,()=tokio::time::sleep(Duration::from_secs(1))=>{}}
@@ -911,14 +937,23 @@ async fn execute_claim(
     tokio::pin!(execution);
     let result = tokio::select! {
         biased;
-        ()=cancel.cancelled()=>{ctx.cancel.cancel();return Ok(())},
+        ()=cancel.cancelled()=>{
+            ctx.cancel.cancel();
+            tracing::info!(operation_id=%op.operation_id,operation=%op.operation_type,bank=%op.bank_id,"Operation stopped before it finished");
+            return Ok(())
+        },
         result=&mut execution=>result,
     };
     ctx.cancel.cancel();
+    let mut cause = None;
     let transition = match result {
         Ok(transition) => transition,
-        Err(error) => failure(&engine.config, op, &error)?,
+        Err(error) => {
+            cause = Some(error.to_string());
+            failure(&engine.config, op, &error)?
+        }
     };
+    log_unfinished(op, &transition.outcome, cause.as_deref(), started.elapsed());
     let completion = matches!(transition.outcome, OperationOutcome::Completed(_));
     let audit_status = match &transition.outcome {
         OperationOutcome::Completed(_) => "ok",
@@ -939,6 +974,13 @@ async fn execute_claim(
                 .is_ok_and(|row| {
                     row.is_some_and(|row| row.status == hs_core::types::OperationStatus::Completed)
                 }));
+    if complete {
+        tracing::info!(operation_id=%op.operation_id,operation=%op.operation_type,bank=%op.bank_id,elapsed=?started.elapsed(),"Operation completed");
+    } else if let Err(error) = &result {
+        tracing::error!(operation_id=%op.operation_id,operation=%op.operation_type,bank=%op.bank_id,%error,"Could not record the operation outcome");
+    } else if completion {
+        tracing::warn!(operation_id=%op.operation_id,operation=%op.operation_type,bank=%op.bank_id,"Operation finished but its completion was not accepted");
+    }
     if complete || (audit_status != "deferred" && result.as_ref().is_ok_and(|committed| *committed))
     {
         let outcome = match audit_status {
@@ -966,6 +1008,36 @@ async fn execute_claim(
         event.finish(status);
     }
     result.map(|_| ())
+}
+
+/// Report an operation that did not complete. The reason is also stored on its row,
+/// but operators watch the log.
+fn log_unfinished(
+    op: &AsyncOperation,
+    outcome: &OperationOutcome,
+    cause: Option<&str>,
+    elapsed: Duration,
+) {
+    let (id, operation, bank) = (&op.operation_id, &op.operation_type, &op.bank_id);
+    match outcome {
+        OperationOutcome::Completed(_) => {}
+        OperationOutcome::Failed(error) => {
+            tracing::error!(operation_id=%id,%operation,%bank,retries=op.retry_count,?elapsed,error,"Operation failed");
+        }
+        OperationOutcome::Cancelled(_) => {
+            tracing::info!(operation_id=%id,%operation,%bank,?elapsed,"Operation cancelled");
+        }
+        OperationOutcome::Retry {
+            at,
+            message: Some(error),
+            ..
+        } => {
+            tracing::warn!(operation_id=%id,%operation,%bank,retries=op.retry_count,?elapsed,retry_at=%at,error,"Operation will retry");
+        }
+        OperationOutcome::Retry { at, .. } => {
+            tracing::info!(operation_id=%id,%operation,%bank,retry_at=%at,cause,"Operation deferred");
+        }
+    }
 }
 
 async fn apply_transition(
@@ -1325,10 +1397,60 @@ mod tests {
         assert!(!provider_unreachable(&Error::Upstream("fixture".into())));
     }
 
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn typed_deferrals_and_failures_preserve_retry_budget() {
-        let config = HindsightConfig::default();
-        let mut op = AsyncOperation {
+    fn unfinished_operations_report_their_reason() {
+        let logged = |outcome: OperationOutcome, cause: Option<&str>| {
+            let output = Captured::default();
+            let writer = output.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                log_unfinished(&operation(), &outcome, cause, Duration::from_secs(1));
+            });
+            let bytes = output.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+        let retry = |message: Option<&str>| OperationOutcome::Retry {
+            at: Timestamp::now(),
+            message: message.map(str::to_owned),
+            consume_retry: true,
+        };
+        let failed = logged(OperationOutcome::Failed("wall-clock timeout".into()), None);
+        for part in [
+            "ERROR",
+            "wall-clock timeout",
+            "operation=retain",
+            "bank=bank",
+        ] {
+            assert!(failed.contains(part), "{part} missing from {failed}");
+        }
+        let retried = logged(retry(Some("model unreachable")), None);
+        assert!(retried.contains("WARN") && retried.contains("model unreachable"));
+        // Deferrals store no message, so their cause would otherwise be lost.
+        let deferred = logged(retry(None), Some("rate limited"));
+        assert!(deferred.contains("INFO") && deferred.contains("rate limited"));
+        assert_eq!(
+            logged(OperationOutcome::Completed(JsonObject::new()), None),
+            ""
+        );
+    }
+
+    fn operation() -> AsyncOperation {
+        AsyncOperation {
             operation_id: Uuid::nil(),
             bank_id: "bank".into(),
             operation_type: "retain".into(),
@@ -1344,7 +1466,13 @@ mod tests {
             task_payload: None,
             next_retry_at: None,
             serialization_key: None,
-        };
+        }
+    }
+
+    #[test]
+    fn typed_deferrals_and_failures_preserve_retry_budget() {
+        let config = HindsightConfig::default();
+        let mut op = operation();
         let conflict = failure(&config, &op, &Error::Replan).unwrap();
         assert_eq!(conflict.metadata["append_conflict_defers"], 1);
         assert!(matches!(

@@ -336,6 +336,11 @@ impl ServerHandler for Server {
         .await;
         let status = if result.is_ok() { "ok" } else { "error" };
         finish_tool_audit(audit, &result, status);
+        if let Err(error) = &result
+            && error.status().is_server_error()
+        {
+            tracing::error!(tool=name,bank=%audit_bank,error=?error.0,"MCP tool failed");
+        }
         tracing::info!(tool=name,bank=%audit_bank,status,duration_ms=started.elapsed().as_millis(),"mcp tool");
         Ok(match result {
             Ok(value) => value.into_result(false),

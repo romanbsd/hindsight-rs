@@ -118,9 +118,11 @@ impl PgStore {
                     .fetch_optional(&mut *conn),
             )
             .await;
-            let mut value = match result {
-                Ok(result) => result.map_err(db)?.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
+            let mut value = if let Ok(result) = result {
+                result.map_err(db)?.unwrap_or(Value::Null)
+            } else {
+                tracing::warn!(bank, statistic = key, "Bank statistic timed out");
+                Value::Null
             };
             // The JSON aggregate's two quoted memories carry known timestamp fields.
             if let Some(timestamp) = value.get("time").and_then(Value::as_str) {

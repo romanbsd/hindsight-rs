@@ -18,16 +18,17 @@ impl BacklogMonitor {
             let mut previous = Counts::new();
             loop {
                 let result = tokio::select! {()=cancelled.cancelled()=>return,result=collect(&pool,per_bank)=>result};
-                if let Ok(current) = result {
-                    for (key, count) in &current {
-                        record(&telemetry, key, *count);
+                match result {
+                    Ok(current) => {
+                        for (key, count) in &current {
+                            record(&telemetry, key, *count);
+                        }
+                        for key in previous.keys().filter(|key| !current.contains_key(*key)) {
+                            record(&telemetry, key, 0);
+                        }
+                        previous = current;
                     }
-                    for key in previous.keys().filter(|key| !current.contains_key(*key)) {
-                        record(&telemetry, key, 0);
-                    }
-                    previous = current;
-                } else {
-                    tracing::debug!("Backlog metrics refresh failed");
+                    Err(error) => tracing::warn!(%error, "Backlog metrics refresh failed"),
                 }
                 tokio::select! {()=cancelled.cancelled()=>return,()=tokio::time::sleep(Duration::from_secs(30))=>{}}
             }

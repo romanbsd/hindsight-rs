@@ -125,7 +125,9 @@ impl Reranker for FailoverReranker {
             match member.rerank(query, docs).await {
                 Ok(scores) => return Ok(scores),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) => tracing::debug!("Rerank member failed, trying the next member"),
+                Err(error) => {
+                    tracing::warn!(%error, "Rerank member failed, trying the next member");
+                }
             }
         }
         Rrf.rerank(query, docs).await

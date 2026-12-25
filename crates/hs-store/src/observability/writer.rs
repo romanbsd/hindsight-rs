@@ -208,8 +208,10 @@ async fn persist(pool: &PgPool, telemetry: &Telemetry, batch: &[Box<Entry>]) {
                 group.llm.len() as u64,
             );
         }
-        if !group.audit.is_empty() && insert_audit(pool, &schema, &group.audit).await.is_err() {
-            tracing::warn!(schema = schema.as_str(), "Audit batch write failed");
+        if !group.audit.is_empty()
+            && let Err(error) = insert_audit(pool, &schema, &group.audit).await
+        {
+            tracing::warn!(schema=schema.as_str(),error_type=?error.as_database_error().and_then(sqlx::error::DatabaseError::code),"Audit batch write failed");
             telemetry.counter(
                 "hindsight_audit_log_dropped_total",
                 &[],
@@ -217,14 +219,9 @@ async fn persist(pool: &PgPool, telemetry: &Telemetry, batch: &[Box<Entry>]) {
             );
         }
         if !group.patches.is_empty()
-            && attach_memories(pool, &schema, &group.patches)
-                .await
-                .is_err()
+            && let Err(error) = attach_memories(pool, &schema, &group.patches).await
         {
-            tracing::warn!(
-                schema = schema.as_str(),
-                "LLM trace memory association failed"
-            );
+            tracing::warn!(schema=schema.as_str(),error_type=?error.as_database_error().and_then(sqlx::error::DatabaseError::code),"LLM trace memory association failed");
             telemetry.counter(
                 "hindsight_llm_trace_dropped_total",
                 &[],

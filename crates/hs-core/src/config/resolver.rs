@@ -562,12 +562,16 @@ impl ConfigResolver {
 
     async fn parent(&self, ctx: &RequestContext) -> Arc<HindsightConfig> {
         if let Some(tenant) = &self.tenant {
-            if let Ok(overrides) = tenant.overrides(ctx).await {
-                let mut config = Arc::clone(&self.global);
-                overlay(active_overrides(normalize(overrides), None), &mut config);
-                return config;
+            match tenant.overrides(ctx).await {
+                Ok(overrides) => {
+                    let mut config = Arc::clone(&self.global);
+                    overlay(active_overrides(normalize(overrides), None), &mut config);
+                    return config;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not load tenant configuration overrides");
+                }
             }
-            tracing::warn!("Could not load tenant configuration overrides");
         }
         Arc::clone(&self.global)
     }

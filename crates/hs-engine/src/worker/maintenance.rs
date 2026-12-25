@@ -256,10 +256,13 @@ async fn reap(engine: &MemoryEngine, schemas: &[String], ctx: &RequestContext) -
             u64::try_from(limit).map_err(anyhow::Error::from)?,
         ))
         .map_err(anyhow::Error::from)?;
-    engine
+    let reclaimed = engine
         .store
         .reclaim_stale_workers(schemas, cutoff, config.worker_max_retries.max(0), ctx)
         .await?;
+    if reclaimed > 0 {
+        tracing::warn!(reclaimed, "Reclaimed operations from stopped workers");
+    }
     Ok(())
 }
 pub(super) async fn graph_task(

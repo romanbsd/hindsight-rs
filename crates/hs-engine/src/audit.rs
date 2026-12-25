@@ -328,11 +328,12 @@ impl crate::MemoryEngine {
             return None;
         }
         let (config, unavailable) = if allowed(&self.config, action) {
-            if let Ok(config) = self.resolver.resolve(bank, ctx).await {
-                (config, false)
-            } else {
-                tracing::warn!(%bank,"Audit configuration resolution failed; using deployment default");
-                (self.config.clone(), true)
+            match self.resolver.resolve(bank, ctx).await {
+                Ok(config) => (config, false),
+                Err(error) => {
+                    tracing::warn!(%bank,%error,"Audit configuration resolution failed; using deployment default");
+                    (self.config.clone(), true)
+                }
             }
         } else {
             (self.config.clone(), false)

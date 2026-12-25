@@ -371,7 +371,8 @@ impl Tools<'_> {
                         });
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Ok(_) | Err(_) => {}
+                Err(error) => tracing::warn!(%bank, %error, "Knowledge picture skipped"),
+                Ok(_) => {}
             }
         }
         Ok(())

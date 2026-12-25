@@ -13,6 +13,17 @@ Python references: `metrics.py` (instrument names), `tracing.py` (OTLP),
 `HINDSIGHT_API_LOG_FORMAT` (text|json). Request id in every span. Never log API keys,
 webhook secrets, or LLM payloads above debug.
 
+Every failure that the server handles itself is logged where it is handled:
+
+- **Worker operations:** one line per outcome with operation ID, type and bank. Completed
+  and deferred are `info`, a retry is `warn` with its reason and time, and a final failure
+  is `error`. The same reason is stored on the operation row.
+- **Model calls:** a failed call is `warn` with provider, model, scope, elapsed time and
+  failure kind (`timeout`, `connection`, `provider_error`, ...). Provider reply bodies can
+  quote the prompt, so they are left out.
+- **Fallbacks:** skipped or degraded work (reranker failover, tenant overrides, metrics
+  refresh) is `warn` with the error.
+
 ## 2. Metrics
 
 Exposed at `GET /metrics` in Prometheus text format. The HTTP slice uses `metrics` with `metrics-exporter-prometheus` and a per-server recorder (D-094); remaining metrics land here.

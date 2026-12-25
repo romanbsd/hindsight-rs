@@ -19,18 +19,19 @@ pub async fn model_call(
         .model
         .as_deref()
         .or_else(|| model.id())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     let mut call = ModelCall::start(
         scope,
         model.name(),
-        model_name,
+        &model_name,
         Some(request.chat_history.len()),
     );
     let span = tracing::info_span!(
         "hindsight.llm.call",
         "gen_ai.operation.name" = "chat",
         "gen_ai.provider.name" = model.name(),
-        "gen_ai.request.model" = model_name,
+        "gen_ai.request.model" = model_name.as_str(),
         scope
     );
     call.capture_input(|limit| messages(&request, limit));
@@ -38,7 +39,19 @@ pub async fn model_call(
         "request",
         || json!({"temperature":request.temperature,"max_tokens":request.max_tokens}),
     );
+    let started = std::time::Instant::now();
     let result = model.call(request).instrument(span).await;
+    if let Some((failure, status)) = failure(&result) {
+        tracing::warn!(
+            provider = model.name(),
+            model = model_name.as_str(),
+            scope,
+            failure,
+            status,
+            elapsed = ?started.elapsed(),
+            "Model call failed"
+        );
+    }
     if let Ok(reply) = &result {
         let usage = trace_usage(&reply.usage);
         call.info("finish_reason", || {
@@ -53,6 +66,31 @@ pub async fn model_call(
         call.finish(false, ModelUsage::default(), |_| Value::Null);
     }
     result
+}
+/// Name a failed call without the provider's reply, which can quote the request.
+fn failure(
+    result: &Result<CompletionResponse, ProviderError>,
+) -> Option<(&'static str, Option<u16>)> {
+    let error = match result {
+        Ok(reply) if super::completion_policy(reply).is_err() => {
+            return Some(("content_filter", None));
+        }
+        Ok(reply) => return reply.error.is_some().then_some(("incomplete_reply", None)),
+        Err(error) => error,
+    };
+    let status = error.provider_response_status().map(|code| code.as_u16());
+    let ProviderError::Http(transport) = error else {
+        return Some(("provider_error", status));
+    };
+    let transport: &(dyn std::error::Error + 'static) = transport.as_ref();
+    let cause = std::iter::successors(Some(transport), |error| error.source())
+        .find_map(|error| error.downcast_ref::<reqwest::Error>());
+    let kind = match cause {
+        Some(error) if error.is_timeout() => "timeout",
+        Some(error) if error.is_connect() => "connection",
+        _ => "transport",
+    };
+    Some((kind, status))
 }
 // Rig normalizes every provider's output to include reasoning. Hindsight's
 // history reports visible output and reasoning as separate counters.
@@ -138,6 +176,29 @@ fn append(body: &mut String, remaining: &mut usize, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_calls_are_named_without_the_reply_body() {
+        let kind = |error: reqwest::Error| {
+            let transport = rig_core::http_client::Error::Transient(Box::new(error));
+            failure(&Err(ProviderError::Http(std::sync::Arc::new(transport))))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let silent = client.get(&url).send().await.unwrap_err();
+        assert_eq!(kind(silent), Some(("timeout", None)));
+        drop(listener);
+        let refused = client.get(&url).send().await.unwrap_err();
+        assert_eq!(kind(refused), Some(("connection", None)));
+        let quoted = ProviderError::Provider("secret prompt".into());
+        assert_eq!(failure(&Err(quoted)), Some(("provider_error", None)));
+    }
+
     #[test]
     fn rig_inclusive_usage_is_split_into_visible_and_reasoning() {
         let mut usage = super::super::Usage::new();
