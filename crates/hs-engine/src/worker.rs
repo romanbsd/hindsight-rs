@@ -10,6 +10,7 @@ use hs_core::{
     config::HindsightConfig,
     types::{AsyncOperation, JsonObject},
 };
+use hs_models::llm::ProviderError;
 use hs_store::{OperationOutcome, PgStore, Schema, missing_relation};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -1097,6 +1098,24 @@ fn after(delay: Duration) -> Result<Timestamp> {
         .checked_add(delay)
         .map_err(|error| anyhow::Error::from(error).into())
 }
+/// Whether no connection to the LLM provider could be opened. Failures after connecting
+/// (timeouts, dropped requests, error replies) are excluded: the input itself may cause
+/// them, so they must keep consuming the retry budget (D-117).
+fn provider_unreachable(error: &Error) -> bool {
+    let Error::Other(error) = error else {
+        return false;
+    };
+    // Rig leaves the transport error out of its source chain.
+    let Some(ProviderError::Http(transport)) = error.downcast_ref::<ProviderError>() else {
+        return false;
+    };
+    let transport: &(dyn std::error::Error + 'static) = transport.as_ref();
+    std::iter::successors(Some(transport), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    })
+}
 fn failure(config: &HindsightConfig, op: &AsyncOperation, error: &Error) -> Result<Transition> {
     let message = error
         .to_string()
@@ -1128,6 +1147,25 @@ fn failure(config: &HindsightConfig, op: &AsyncOperation, error: &Error) -> Resu
             message: None,
             consume_retry: false,
         },
+        // D-117: the queued input is durable, so wait for the model to come back.
+        _ if op.operation_type == "retain" && provider_unreachable(error) => {
+            let count = op
+                .result_metadata
+                .get("provider_outage_defers")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(1);
+            metadata.insert("provider_outage_defers".into(), json!(count));
+            // Jitter scales by 0.5–1.5, so a wait never exceeds five minutes.
+            let delay = 15_u64
+                .saturating_mul(1_u64 << count.saturating_sub(1).min(4))
+                .min(200);
+            OperationOutcome::Retry {
+                at: after(jitter(delay))?,
+                message: Some(message),
+                consume_retry: false,
+            }
+        }
         Error::Overloaded(_) => {
             let count = op
                 .result_metadata
@@ -1259,6 +1297,32 @@ mod tests {
         let full = limits.available(&slots([1, 0, 0, 1, 0, 1]));
         assert_eq!(full.total, 0);
         assert_eq!(full.probe_types(&all).as_ref(), [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn only_unopened_provider_connections_count_as_outages() {
+        let provider = |error: reqwest::Error| {
+            Error::Other(anyhow::Error::new(ProviderError::Http(Arc::new(
+                rig_core::http_client::Error::Transient(Box::new(error)),
+            ))))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // The listener accepts the connection but never answers.
+        let timeout = reqwest::Client::new()
+            .get(&url)
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!provider_unreachable(&provider(timeout)));
+        drop(listener);
+        let refused = reqwest::get(&url).await.unwrap_err();
+        assert!(provider_unreachable(&provider(refused)));
+        // Another service being down is not a model outage.
+        let refused = reqwest::get(&url).await.unwrap_err();
+        assert!(!provider_unreachable(&Error::Other(refused.into())));
+        assert!(!provider_unreachable(&Error::Upstream("fixture".into())));
     }
 
     #[test]

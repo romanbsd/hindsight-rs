@@ -70,8 +70,10 @@ async fn fixture(
     Arc<EmbedFixture>,
     RequestContext,
 ) {
-    settings["llm"] = json!({"provider":"none"});
-    settings["retain_extraction_mode"] = json!("chunks");
+    if settings.get("llm").is_none() {
+        settings["llm"] = json!({"provider":"none"});
+        settings["retain_extraction_mode"] = json!("chunks");
+    }
     settings["enable_observations"] = json!(false);
     settings["worker_poll_interval_ms"] = json!(5000);
     if settings.get("worker_slot_reservations").is_none() {
@@ -473,6 +475,96 @@ async fn claim_fencing_retry_parent_and_shutdown_release() {
         .unwrap();
     assert_eq!(row.retry_count, 1);
     assert!(row.result_metadata.contains_key("last_retry_error"));
+    clean(&store, &ctx).await;
+}
+
+/// D-117: queued memories outlive a model outage of any length.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18 and loopback"]
+async fn retain_waits_for_an_unreachable_model_without_spending_retries() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let (engine, store, _, ctx) = fixture(json!({
+        "worker_max_retries":0,
+        "llm":{"provider":"openai","model":"fixture","api_key":"fixture",
+            "base_url":format!("http://{address}/v1")},
+    }))
+    .await;
+    let s = Schema::from_context(&ctx).unwrap();
+    let id = engine
+        .submit_async_retain(
+            "bank",
+            vec![item("outage", "Alice installed the package.")],
+            RetainOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap()[0];
+    let worker = Worker::new(engine)
+        .unwrap()
+        .with_schemas(vec![s.as_str().to_owned()])
+        .unwrap();
+    for defers in 1..=2 {
+        let stop = CancellationToken::new();
+        let (run, row) = tokio::join!(worker.run(stop.clone()), async {
+            let row = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let row = store.get_operation(&s, "bank", id).await.unwrap().unwrap();
+                    assert_ne!(row.status, OperationStatus::Failed);
+                    if row.next_retry_at.is_some() && row.status == OperationStatus::Pending {
+                        break row;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            stop.cancel();
+            row
+        });
+        run.unwrap();
+        assert_eq!(row.retry_count, 0);
+        assert_eq!(row.result_metadata["provider_outage_defers"], defers);
+        assert!(row.task_payload.is_some());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET next_retry_at=NULL WHERE operation_id=$1",
+            s.qualify("async_operations")
+        )))
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    let model = MockServer::builder()
+        .listener(std::net::TcpListener::bind(address).unwrap())
+        .start()
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"fixture","object":"chat.completion","created":1,"model":"fixture",
+            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
+                "content":r#"{"facts":[{"what":"Alice installed the package.","fact_kind":"event","fact_type":"world"}]}"#}}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        })))
+        .mount(&model)
+        .await;
+    let stop = CancellationToken::new();
+    let (run, ()) = tokio::join!(worker.run(stop.clone()), async {
+        wait_status(&store, &s, id, OperationStatus::Completed).await;
+        stop.cancel();
+    });
+    run.unwrap();
+    let units: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE bank_id='bank'",
+        s.qualify("memory_units")
+    )))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(units, 1);
     clean(&store, &ctx).await;
 }
 

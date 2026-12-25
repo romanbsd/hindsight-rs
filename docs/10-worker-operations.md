@@ -92,7 +92,8 @@ Operation types and handlers:
   `retry_count+1`, `next_retry_at = now + worker_task_retry_backoff_seconds (60)` until
   `worker_max_retries` (3), then `failed` + `error_message`. Typed deferrals:
   backpressure (`_backpressure_defer_seconds`), append conflict (jittered exponential,
-  `_append_conflict_defer_seconds`) — re-pending without consuming a retry.
+  `_append_conflict_defer_seconds`), and a retain whose LLM provider refuses connections
+  (jittered exponential up to five minutes, D-117) — re-pending without consuming a retry.
 - Parent/child (`batch_retain`): parent completes when all children terminal; failed
   children summarized into parent error (`_summarise_child_error_messages`).
 - Recovery at start: own `processing` rows (same worker_id) → `pending`
