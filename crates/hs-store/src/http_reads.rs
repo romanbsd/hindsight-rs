@@ -1176,13 +1176,16 @@ fn visible_mentions<'a>(
     sql.push(format!("visible AS {materialized}(SELECT id,fact_type,source_memory_ids,tags,coalesce(occurred_start,mentioned_at,event_date) AS seen_at FROM {units} m WHERE m.bank_id=")).push_bind(bank);
     tags.push_sql(sql, "m.tags")?;
     // Direct links are unique and inherited links exist only without direct ones.
+    // Sources are unnested into an equality join: with `id = ANY(array)` the planner
+    // may intersect the tag index once per observation, which takes many seconds.
     sql.push(format!("), visible_mentions AS (
         SELECT m.id AS unit_id,ue.entity_id,m.seen_at FROM visible m JOIN {links} ue ON ue.unit_id=m.id"));
     if let Some(entity) = entity {
         sql.push(" WHERE ue.entity_id=").push_bind(entity);
     }
     sql.push(format!(" UNION ALL
-        SELECT DISTINCT m.id,ue.entity_id,m.seen_at FROM visible m JOIN {units} src ON src.id=ANY(m.source_memory_ids) AND src.bank_id=")).push_bind(bank);
+        SELECT DISTINCT m.id,ue.entity_id,m.seen_at FROM visible m CROSS JOIN LATERAL unnest(m.source_memory_ids) AS source(id)
+        JOIN {units} src ON src.id=source.id AND src.bank_id=")).push_bind(bank);
     sql.push(format!(
         " JOIN {links} ue ON ue.unit_id=src.id WHERE m.fact_type='observation'
         AND (src.tags @> m.tags OR src.tags <@ m.tags)

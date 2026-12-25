@@ -519,3 +519,51 @@ async fn identity_lookup_and_history_preserve_archive_priority_and_source_scope(
     }
     app.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn observations_inherit_entity_mentions_from_compatible_sources_once() {
+    let router = common::fixture().await;
+    let path = "/v1/default/banks/inherited";
+    let (status, response) = request(
+        &router,
+        Method::PATCH,
+        &format!("{path}/config"),
+        Some(json!({"updates":{"retain_extraction_mode":"chunks","enable_observations":false}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, response) = request(
+        &router,
+        Method::POST,
+        &format!("{path}/memories"),
+        Some(json!({"items":[
+            {"content":"first","tags":["one"],"entities":[{"text":"Alice"}],"resolve_entities":false},
+            {"content":"second","tags":["two"],"entities":[{"text":"Alice"},{"text":"Secret"}],"resolve_entities":false},
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    // The first source is listed twice; the second has incompatible tags.
+    let units = Schema::new(&router.schema).unwrap().qualify("memory_units");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {units}(bank_id,text,fact_type,tags,event_date,source_memory_ids)
+         SELECT 'inherited','derived','observation',ARRAY['one'],now(),
+            array_agg(id)||array_agg(id) FILTER (WHERE tags=ARRAY['one']::varchar[])
+         FROM {units} WHERE bank_id='inherited'"
+    )))
+    .execute(router.store.pool())
+    .await
+    .unwrap();
+
+    let (status, response) = request(&router, Method::GET, &format!("{path}/entities"), None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let mentions = |name: &str| {
+        let items = response["items"].as_array().unwrap();
+        let item = items.iter().find(|item| item["canonical_name"] == name);
+        item.unwrap()["mention_count"].clone()
+    };
+    assert_eq!(response["total"], 2);
+    assert_eq!(mentions("Alice"), 3);
+    assert_eq!(mentions("Secret"), 1);
+}
