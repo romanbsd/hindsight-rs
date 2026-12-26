@@ -537,6 +537,11 @@ impl MemoryEngine {
                 )
             })
             .await??;
+        if asynchronous {
+            for (_, data) in &prepared {
+                self.check_job_buffers(ingest_buffers(&self.config, data.len()))?;
+            }
+        }
         if !ctx.tag_scope.is_empty() || ctx.write_tag_scope.is_some() {
             let ids: Vec<_> = prepared
                 .iter()
@@ -834,22 +839,29 @@ impl MemoryEngine {
         split: &[passages::Draft],
         title: Option<&str>,
         ctx: &RequestContext,
-    ) -> Result<std::collections::HashMap<usize, Vec<f32>>> {
+    ) -> Result<Vec<Option<Vec<f32>>>> {
         let encoding = self.config.tokenizer_encoding;
-        let mut window_vectors = std::collections::HashMap::new();
+        let mut window_vectors = Vec::new();
         let batch = usize::try_from(self.config.kb_embeddings_batch_size)
             .unwrap_or(32)
             .clamp(1, 128);
-        let groups = passages::text_windows(split);
-        for group_batch in groups.chunks(batch) {
-            let texts: Vec<_> = group_batch.iter().map(|(_, text)| text.clone()).collect();
-            let drafts = passages::text_drafts(&texts, encoding);
+        let mut groups = passages::text_windows(split);
+        if groups.is_empty() {
+            return Ok(window_vectors);
+        }
+        window_vectors.resize_with(split.len(), || None);
+        for group_batch in groups.chunks_mut(batch) {
+            let drafts = passages::text_drafts(
+                group_batch.iter_mut().map(|(_, text)| std::mem::take(text)),
+                encoding,
+            );
             let vectors = self
                 .embed_knowledge_passages(&drafts, title, &[], ctx)
                 .await?;
             for ((range, _), vector) in group_batch.iter().zip(vectors) {
-                for idx in range.clone() {
-                    window_vectors.insert(idx, vector.clone());
+                if let Some((last, others)) = window_vectors[range.clone()].split_last_mut() {
+                    others.fill_with(|| Some(vector.clone()));
+                    *last = Some(vector);
                 }
             }
         }
@@ -871,11 +883,9 @@ impl MemoryEngine {
             let units = passages::split_for_vectors(text, 128, encoding);
             let sentences = passages::sentences(text, encoding);
             for (role, texts) in [("unit", units), ("sentence", sentences)] {
+                let mut texts = texts.into_iter();
                 for start in (0..texts.len()).step_by(batch) {
-                    let parts = passages::text_drafts(
-                        &texts[start..(start + batch).min(texts.len())],
-                        encoding,
-                    );
+                    let parts = passages::text_drafts(texts.by_ref().take(batch), encoding);
                     for (i, vector) in self
                         .embed_knowledge_passages(&parts, title, &[], ctx)
                         .await?
@@ -921,14 +931,14 @@ impl MemoryEngine {
     ) -> Result<()> {
         let is_pdf = source.content_type == "application/pdf";
         let split_started = std::time::Instant::now();
-        let mut split = self.split_source(bank, source, settings, ctx).await?;
+        let split = self.split_source(bank, source, settings, ctx).await?;
         hs_core::telemetry::OperationTrace::phase("split", split_started.elapsed().as_secs_f64());
         let title = passages::title(source, &split);
         let title = title.as_deref();
         let mut window_vectors = if source.media_type == "text" {
             self.embed_windows(&split, title, ctx).await?
         } else {
-            std::collections::HashMap::new()
+            Vec::new()
         };
         // Passage assets have unique attempt keys, so a superseded ingest can clean its own uploads.
         let cloud = self.cloud_files().await?.is_some();
@@ -940,25 +950,29 @@ impl MemoryEngine {
                 .filter(|n| *n > 0)
                 .unwrap_or(32)
                 .min(128);
-            for chunk in split.chunks_mut(batch) {
+            let mut split = split.into_iter();
+            let mut chunk = Vec::with_capacity(batch);
+            while !split.as_slice().is_empty() {
+                chunk.extend(split.by_ref().take(batch));
                 ctx.check_cancelled()?;
                 let embed_started = std::time::Instant::now();
                 let vectors = self
-                    .embed_knowledge_passages(chunk, title, &source.tags, ctx)
+                    .embed_knowledge_passages(&chunk, title, &source.tags, ctx)
                     .await?;
                 hs_core::telemetry::OperationTrace::phase(
                     "embed",
                     embed_started.elapsed().as_secs_f64(),
                 );
-                for (p, embedding) in chunk.iter_mut().zip(vectors) {
+                for (mut p, embedding) in chunk.drain(..).zip(vectors) {
                     let mut extra = Vec::new();
                     if let Some(vector) = window_vectors
-                        .remove(&usize::try_from(p.passage.index).map_err(anyhow::Error::from)?)
+                        .get_mut(usize::try_from(p.passage.index).map_err(anyhow::Error::from)?)
+                        .and_then(Option::take)
                     {
                         extra.push(("window".into(), 0, vector));
                     }
                     if is_pdf {
-                        extra.extend(self.embed_pdf_extras(p, title, batch, ctx).await?);
+                        extra.extend(self.embed_pdf_extras(&mut p, title, batch, ctx).await?);
                     }
                     let mut native = None;
                     if let Some((mime, data)) = p.asset.take() {
@@ -987,8 +1001,8 @@ impl MemoryEngine {
                         p.passage.media_key = Some(key);
                     }
                     writes.push(hs_store::knowledge::PassageWrite {
-                        passage: p.passage.clone(),
-                        modality: p.modality.clone(),
+                        passage: p.passage,
+                        modality: p.modality,
                         embedding,
                         tokens: p.tokens,
                         asset: native,
@@ -1106,25 +1120,54 @@ impl MemoryEngine {
         passage: Option<i32>,
         ctx: &RequestContext,
     ) -> Result<(String, String, Vec<u8>)> {
+        let (filename, mime, key, ctx) = self
+            .knowledge_file_reference(bank, id, passage, ctx)
+            .await?;
+        let data = self
+            .load_bank_file(bank, &key, &ctx)
+            .await?
+            .ok_or_else(|| Error::NotFound("Knowledge file not found".into()))?;
+        Ok((filename, mime, data))
+    }
+
+    /// Stream a visible original or a single passage asset.
+    /// # Errors
+    /// Rejects inaccessible documents and absent or oversized objects.
+    pub async fn knowledge_download(
+        self: &std::sync::Arc<Self>,
+        bank: &str,
+        id: &str,
+        passage: Option<i32>,
+        ctx: &RequestContext,
+    ) -> Result<(String, String, crate::files::Download)> {
+        let (filename, mime, key, ctx) = self
+            .knowledge_file_reference(bank, id, passage, ctx)
+            .await?;
+        let download = self
+            .download_bank_file(bank, &key, None, &ctx)
+            .await?
+            .ok_or_else(|| Error::NotFound("Knowledge file not found".into()))?;
+        Ok((filename, mime, download))
+    }
+    async fn knowledge_file_reference(
+        &self,
+        bank: &str,
+        id: &str,
+        passage: Option<i32>,
+        ctx: &RequestContext,
+    ) -> Result<(String, String, String, RequestContext)> {
         let ctx = self
             .knowledge_access(bank, "get_knowledge_bank_document", false, false, ctx)
             .await?;
         let d = self.visible_knowledge_document(bank, id, &ctx).await?;
         let key = if let Some(index) = passage {
             self.store
-                .knowledge_passages(&self.schema(&ctx)?, bank, id)
+                .passage_media_key(&self.schema(&ctx)?, bank, id, index)
                 .await?
-                .into_iter()
-                .find(|p| p.index == index)
-                .and_then(|p| p.media_key)
         } else {
             d.storage_key
         };
         let key = key.ok_or_else(|| Error::NotFound("Knowledge file not found".into()))?;
-        let data = self
-            .load_bank_file(bank, &key, &ctx)
-            .await?
-            .ok_or_else(|| Error::NotFound("Knowledge file not found".into()))?;
         let mime = if passage.is_some() {
             mime_guess::from_path(&key)
                 .first_raw()
@@ -1133,7 +1176,7 @@ impl MemoryEngine {
         } else {
             d.content_type
         };
-        Ok((d.filename.unwrap_or_else(|| id.into()), mime, data))
+        Ok((d.filename.unwrap_or_else(|| id.into()), mime, key, ctx))
     }
     /// Load a scoped passage picture, normalizing to bounded JPEG for the model.
     pub(crate) async fn knowledge_picture(
@@ -1143,10 +1186,16 @@ impl MemoryEngine {
         index: i32,
         ctx: &RequestContext,
     ) -> Result<Option<Vec<u8>>> {
-        let (_, mime, data) = self.knowledge_file(bank, id, Some(index), ctx).await?;
+        let (_, mime, key, ctx) = self
+            .knowledge_file_reference(bank, id, Some(index), ctx)
+            .await?;
         if !mime.starts_with("image/") {
             return Ok(None);
         }
+        let data = self
+            .load_bank_file(bank, &key, &ctx)
+            .await?
+            .ok_or_else(|| Error::NotFound("Knowledge file not found".into()))?;
         media::rerank_picture(data, true).await
     }
     /// Delete a document and its indexed passages.
@@ -1432,6 +1481,14 @@ fn prepare_sources(
     }
     Ok(prepared)
 }
+pub(crate) fn ingest_buffers(config: &HindsightConfig, source: usize) -> usize {
+    source.saturating_add(
+        usize::try_from(config.kb_ingest_memory_budget_mb)
+            .unwrap_or_default()
+            .saturating_mul(1024 * 1024),
+    )
+}
+
 fn batch_tasks(
     sources: &[KnowledgeSource],
     settings: &Settings,

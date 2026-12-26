@@ -168,8 +168,11 @@ fn messages(request: &CompletionRequest, limit: usize) -> Value {
     Value::Array(output)
 }
 fn append(body: &mut String, remaining: &mut usize, text: &str) {
-    let text = bounded_text(text, *remaining);
-    *remaining = remaining.saturating_sub(text.chars().count());
+    let mut chars = text.chars();
+    while *remaining != 0 && chars.next().is_some() {
+        *remaining -= 1;
+    }
+    let text = &text[..text.len() - chars.as_str().len()];
     body.push_str(text);
 }
 

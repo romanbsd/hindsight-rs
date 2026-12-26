@@ -10,12 +10,12 @@ use hs_core::{
     time::isoformat_utc,
     types::{JsonObject, OperationId, Webhook},
 };
-use hs_engine::worker::validate_webhook_url;
+use hs_engine::worker::{WebhookHttpConfig, validate_webhook_url};
 use hs_store::{ConsolidationTask, OperationView, Page, WebhookPatch};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
@@ -384,24 +384,6 @@ pub(crate) async fn delete_operation(State(state): State<Arc<AppState>>, path: B
 
 type StandardQuery = crate::query::Paging;
 
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-struct HttpConfig {
-    method: String,
-    timeout_seconds: i64,
-    headers: BTreeMap<String, String>,
-    params: BTreeMap<String, String>,
-}
-impl Default for HttpConfig {
-    fn default() -> Self {
-        Self {
-            method: "POST".into(),
-            timeout_seconds: 30,
-            headers: BTreeMap::new(),
-            params: BTreeMap::new(),
-        }
-    }
-}
 fn default_events() -> Vec<String> {
     vec!["consolidation.completed".into()]
 }
@@ -418,22 +400,12 @@ struct CreateWebhook {
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
-    http_config: HttpConfig,
-}
-
-fn config_object(config: &HttpConfig) -> ApiResult<JsonObject> {
-    if !matches!(config.method.to_ascii_uppercase().as_str(), "GET" | "POST")
-        || config.timeout_seconds <= 0
-    {
-        return Err(Error::BadRequest("Invalid webhook HTTP configuration".into()).into());
-    }
-    serde_json::from_value(json!(config))
-        .map_err(|error| Error::BadRequest(error.to_string()).into())
+    http_config: WebhookHttpConfig,
 }
 
 fn webhook_response(hook: Webhook) -> ApiResult<Value> {
     // Public webhook models always redact signing secrets (D-091).
-    let config: HttpConfig = serde_json::from_value(Value::Object(hook.http_config))
+    let config = WebhookHttpConfig::deserialize(Value::Object(hook.http_config))
         .map_err(|error| Error::BadRequest(error.to_string()))?;
     Ok(
         json!({"id":hook.id,"bank_id":hook.bank_id,"url":hook.url,"secret":null,"event_types":hook.event_types,
@@ -457,7 +429,7 @@ async fn create_webhook(
         enabled: request.enabled,
         created_at: now,
         updated_at: now,
-        http_config: config_object(&request.http_config)?,
+        http_config: request.http_config.validated_object()?,
     };
     let (hook, created) = state
         .store
@@ -532,7 +504,7 @@ struct UpdateWebhook {
     secret: Option<Option<String>>,
     event_types: Option<Vec<String>>,
     enabled: Option<bool>,
-    http_config: Option<HttpConfig>,
+    http_config: Option<WebhookHttpConfig>,
 }
 
 async fn update_webhook(
@@ -552,7 +524,7 @@ async fn update_webhook(
         http_config: request
             .http_config
             .as_ref()
-            .map(config_object)
+            .map(WebhookHttpConfig::validated_object)
             .transpose()?,
     };
     if changes.url.is_none()

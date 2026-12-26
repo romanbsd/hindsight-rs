@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use hs_core::{Error, RequestContext, Result};
 use hs_models::knowledge::{KnowledgeInput, normalized, rerank_document, rerank_query, titled};
 use hs_store::knowledge::KnowledgeCandidate;
@@ -96,7 +97,6 @@ impl MemoryEngine {
             .pop()
             .ok_or_else(|| Error::Upstream("Missing query embedding".into()))
     }
-    #[allow(clippy::too_many_lines)] // Request projection, provider scoring and stable rank application share one bounded candidate set.
     pub(super) async fn rerank_knowledge(
         &self,
         bank: &str,
@@ -130,25 +130,24 @@ impl MemoryEngine {
         let query = rerank_query(query, query_picture.as_deref());
         let encoding = self.config.tokenizer_encoding;
         let mut tokens = 0usize;
-        let mut docs = Vec::new();
         let limit = usize::try_from(self.config.kb_reranker_max_tokens).unwrap_or(120_000);
-        for candidate in candidates.iter() {
-            let text = candidate.text.as_deref().unwrap_or_default();
-            tokens = tokens.saturating_add(encoding.count(text));
-            if tokens > limit {
-                break;
-            }
-            if self.config.kb_reranker_images
-                && matches!(candidate.media_type.as_str(), "image" | "document")
-                && let Some(key) = candidate.media_key.as_deref()
-                && let Some(bytes) = self.load_bank_file(bank, key, ctx).await?
-                && let Some(bytes) = super::media::rerank_picture(bytes, false).await?
-            {
-                docs.push(rerank_document(text, Some(&bytes)));
-            } else {
-                docs.push(rerank_document(text, None));
-            }
-        }
+        let eligible = candidates
+            .iter()
+            .take_while(|c| {
+                tokens =
+                    tokens.saturating_add(encoding.count(c.text.as_deref().unwrap_or_default()));
+                tokens <= limit
+            })
+            .count();
+
+        // Ordered buffering keeps provider positions aligned with the token prefix.
+        // The shared image semaphore also caps overlapping requests.
+        let selected = &candidates[..eligible];
+        let docs = stream::iter(0..eligible)
+            .map(|index| self.rerank_candidate(bank, &selected[index], ctx))
+            .buffered(4)
+            .try_collect::<Vec<_>>()
+            .await?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -156,17 +155,67 @@ impl MemoryEngine {
             .knowledge_models
             .rerank(url, model, &query, &docs, ctx)
             .await?;
-        let count = scores.len();
-        let mut positions: Vec<_> = (0..count).collect();
-        positions.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-        let sorted: Vec<_> = positions
-            .into_iter()
-            .map(|i| candidates[i].clone())
-            .collect();
-        candidates[..count].clone_from_slice(&sorted);
+        apply_order(candidates, &scores)?;
         Ok(())
     }
+
+    async fn rerank_candidate(
+        &self,
+        bank: &str,
+        candidate: &KnowledgeCandidate,
+        ctx: &RequestContext,
+    ) -> Result<serde_json::Value> {
+        let text = candidate.text.as_deref().unwrap_or_default();
+        if self.config.kb_reranker_images
+            && matches!(candidate.media_type.as_str(), "image" | "document")
+            && let Some(key) = candidate.media_key.as_deref()
+        {
+            let slot = tokio::select! {
+                ()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),
+                permit=self.image_slots.clone().acquire_owned()=>permit.map_err(|_|Error::Cancelled)?,
+            };
+            if let Some(data) = self.load_bank_file(bank, key, ctx).await?
+                && let Some(picture) =
+                    super::media::prepare_picture(data, false, Some(slot)).await?
+            {
+                return Ok(rerank_document(text, Some(&picture)));
+            }
+        }
+        Ok(rerank_document(text, None))
+    }
 }
+// Scores address only the provider's prefix. Preserve ties, unscored
+// candidates and their owned metadata without cloning the prefix twice.
+fn apply_order<T>(items: &mut [T], scores: &[f64]) -> Result<()> {
+    if scores.len() > items.len() {
+        return Err(Error::Upstream("Too many knowledge reranker scores".into()));
+    }
+    let count = scores.len();
+    let mut positions: Vec<_> = (0..count).collect();
+    positions.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    // Each entry is the destination of the element at that position.
+    let mut destinations = vec![0; count];
+    for (rank, index) in positions.into_iter().enumerate() {
+        destinations[index] = rank;
+    }
+    for i in 0..count {
+        while destinations[i] != i {
+            let next = destinations[i];
+            items.swap(i, next);
+            destinations.swap(i, next);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ranking_preserves_ties_and_the_unscored_suffix() {
+    let mut hits = ["a", "b", "c", "d", "e"];
+    apply_order(&mut hits, &[1., 3., 2., 3.]).unwrap();
+    assert_eq!(hits, ["b", "d", "c", "a", "e"]);
+    assert!(apply_order(&mut hits, &[0.; 6]).is_err());
+}
+
 fn decode(value: &str, name: &str) -> Result<Vec<u8>> {
     let raw = value
         .split_once(',')

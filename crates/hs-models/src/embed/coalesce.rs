@@ -373,21 +373,7 @@ fn transient_embedding_error(error: &Error) -> bool {
 pub fn embedding_call<T: AsRef<str>>(info: &ProviderInfo, scope: &str, texts: &[T]) -> ModelCall {
     let mut call = ModelCall::start(scope, info.provider, &info.model, Some(texts.len()));
     call.capture_input(|limit| {
-        let mut remaining = limit.saturating_add(1);
-        let mut limited = Vec::new();
-        for text in texts {
-            let text = text.as_ref();
-            let end = text
-                .char_indices()
-                .nth(remaining)
-                .map_or(text.len(), |(end, _)| end);
-            let part = &text[..end];
-            limited.push(part);
-            remaining = remaining.saturating_sub(part.chars().count());
-            if remaining == 0 {
-                break;
-            }
-        }
+        let limited = crate::preview::Preview::new(limit).texts(texts.iter().map(AsRef::as_ref));
         json!({"texts":limited})
     });
     call

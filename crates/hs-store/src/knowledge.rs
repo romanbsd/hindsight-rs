@@ -122,6 +122,75 @@ fn stats_query(s: &Schema<'_>) -> String {
         count(*) FILTER(WHERE status='failed') AS failed_count,max(updated_at) AS last_document_at FROM {docs} WHERE bank_id=b.bank_id) statistics WHERE b.kind='knowledge'")
 }
 
+// Publication owns all vectors. Move each into pgvector while keeping borrowed
+// passage fields alive until SQLx has encoded the batch.
+async fn write_passages(
+    tx: &mut PgTx,
+    s: &Schema<'_>,
+    bank: &str,
+    document: &str,
+    passages: &mut [PassageWrite],
+) -> Result<()> {
+    let table_pass = s.qualify("kb_passages");
+    for batch in passages.chunks_mut(128) {
+        let mut insert = QueryBuilder::new(format!(
+            "INSERT INTO {table_pass}(bank_id,document_id,idx,modality,text,page,start_ms,end_ms,media_key,embedding,search_vector) "
+        ));
+        insert.push_values(batch, |mut row, value| {
+            let p = &value.passage;
+            row.push_bind(bank)
+                .push_bind(document)
+                .push_bind(p.index)
+                .push_bind(&value.modality)
+                .push_bind(&p.text)
+                .push_bind(p.page)
+                .push_bind(p.start_ms)
+                .push_bind(p.end_ms)
+                .push_bind(&p.media_key)
+                .push_bind(Vector::from(std::mem::take(&mut value.embedding)));
+            row.push("to_tsvector('simple',coalesce(")
+                .push_bind_unseparated(&p.text)
+                .push_unseparated(",''))");
+        });
+        insert.build().execute(&mut **tx).await.map_err(db)?;
+    }
+    Ok(())
+}
+async fn write_extra_vectors(
+    tx: &mut PgTx,
+    s: &Schema<'_>,
+    bank: &str,
+    document: &str,
+    passages: &mut [PassageWrite],
+) -> Result<()> {
+    let vector_table = s.qualify("kb_passage_vectors");
+    let mut vectors = passages.iter_mut().flat_map(|item| {
+        let index = item.passage.index;
+        item.extra_vectors
+            .drain(..)
+            .map(move |(role, n, embedding)| (index, role, n, embedding))
+    });
+    let mut batch = Vec::with_capacity(128);
+    loop {
+        batch.extend(vectors.by_ref().take(128));
+        if batch.is_empty() {
+            break;
+        }
+        let mut query = QueryBuilder::new(format!(
+            "INSERT INTO {vector_table}(bank_id,document_id,idx,role,n,embedding) "
+        ));
+        query.push_values(batch.drain(..), |mut row, (idx, role, n, embedding)| {
+            row.push_bind(bank)
+                .push_bind(document)
+                .push_bind(idx)
+                .push_bind(role)
+                .push_bind(n)
+                .push_bind(Vector::from(embedding));
+        });
+        query.build().execute(&mut **tx).await.map_err(db)?;
+    }
+    Ok(())
+}
 impl PgStore {
     /// Create a knowledge bank in the same name namespace as memory banks.
     /// # Errors
@@ -242,6 +311,20 @@ impl PgStore {
         .await
         .map_err(db)
     }
+    /// Look up one authorized document's media key without loading text or other passages.
+    /// # Errors
+    /// Propagates storage failures.
+    pub async fn passage_media_key(
+        &self,
+        s: &Schema<'_>,
+        bank: &str,
+        id: &str,
+        index: i32,
+    ) -> Result<Option<String>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND idx=$3 AND media_key IS NOT NULL",s.qualify("kb_passages"))))
+            .bind(bank).bind(id).bind(index).fetch_optional(&mut *self.acquire().await?).await.map_err(db)
+    }
+
     /// Read passages in source order.
     /// # Errors
     /// Propagates database errors.
@@ -432,7 +515,7 @@ impl PgStore {
         s: &Schema<'_>,
         bank: &str,
         source: &KnowledgeSource,
-        passages: Vec<PassageWrite>,
+        mut passages: Vec<PassageWrite>,
         claim: Option<&WorkerClaim>,
     ) -> Result<(bool, Vec<String>)> {
         crate::bank_commit!(self, s,bank,async |tx| {
@@ -446,25 +529,8 @@ impl PgStore {
             for name in ["kb_passages","kb_staged_passages"] {
                 sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify(name)))).bind(bank).bind(&source.document_id).execute(&mut **tx).await.map_err(db)?;
             }
-            let table_pass=s.qualify("kb_passages");
-            for batch in passages.chunks(128) {
-                let mut insert=QueryBuilder::new(format!("INSERT INTO {table_pass}(bank_id,document_id,idx,modality,text,page,start_ms,end_ms,media_key,embedding,search_vector) "));
-                insert.push_values(batch, |mut row, value| {
-                    let p=&value.passage;
-                    row.push_bind(bank).push_bind(&source.document_id).push_bind(p.index).push_bind(&value.modality)
-                       .push_bind(&p.text).push_bind(p.page).push_bind(p.start_ms).push_bind(p.end_ms).push_bind(&p.media_key)
-                       .push_bind(Vector::from(value.embedding.clone()));
-                    row.push("to_tsvector('simple',coalesce(").push_bind_unseparated(&p.text).push_unseparated(",''))");
-                });
-                insert.build().execute(&mut **tx).await.map_err(db)?;
-            }
-            let vector_table=s.qualify("kb_passage_vectors");
-            let vectors:Vec<_>=passages.iter().flat_map(|p|p.extra_vectors.iter().map(move |(role,n,embedding)|(p.passage.index,role,*n,embedding))).collect();
-            for batch in vectors.chunks(128){
-                let mut query=QueryBuilder::new(format!("INSERT INTO {vector_table}(bank_id,document_id,idx,role,n,embedding) "));
-                query.push_values(batch,|mut row,(idx,role,n,embedding)|{row.push_bind(bank).push_bind(&source.document_id).push_bind(idx).push_bind(role).push_bind(n).push_bind(Vector::from((*embedding).clone()));});
-                query.build().execute(&mut **tx).await.map_err(db)?;
-            }
+            write_passages(tx,s,bank,&source.document_id,&mut passages).await?;
+            write_extra_vectors(tx,s,bank,&source.document_id,&mut passages).await?;
             if !retired.is_empty(){
                 sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage")))).bind(&retired).execute(&mut **tx).await.map_err(db)?;
             }

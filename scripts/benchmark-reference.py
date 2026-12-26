@@ -21,6 +21,17 @@ def summarize(samples):
     return {"median_ms": round(statistics.median(ordered) * 1000, 3), "p95_ms": round(ordered[max(0, (len(ordered) * 95 + 99) // 100 - 1)] * 1000, 3)}
 
 
+def fixture_fact(i):
+    return f"Benchmark notebook entry record-{i:04d} contains the distinct topic-{i:04d}."
+
+
+def checked_results(response, expected):
+    texts = [item.text for item in response.results[:10]]
+    if not texts or texts[0] != expected:
+        raise AssertionError(f"Expected {expected!r} at rank one, got {texts[:3]!r}")
+    return texts
+
+
 async def benchmark(output, count):
     from hindsight_client import Hindsight
     from hindsight_system_tests import Stubs, start_hindsight_server, start_stub_server, wait_until_settled
@@ -28,7 +39,7 @@ async def benchmark(output, count):
     from hindsight_system_tests.reflect import reflect_loop
 
     stubs = Stubs()
-    facts = [f"Benchmark notebook entry record-{i:04d} contains the distinct topic-{i:04d}." for i in range(count)]
+    facts = [fixture_fact(i) for i in range(count)]
     stubs.llm.on_step("extract_facts").answers_with(
         lambda request: extracted(*(fact(text) for i, text in enumerate(facts) if f"[record-{i:04d}]" in request.all_text))
     )
@@ -83,9 +94,7 @@ async def benchmark(output, count):
                 started = time.perf_counter()
                 response = await client.arecall(bank_id=bank, query=f"record-{i:04d} topic-{i:04d}", budget="mid", max_tokens=1024)
                 recall.append(time.perf_counter() - started)
-                texts = [item.text for item in response.results]
-                assert any(f"record-{i:04d}" in text for text in texts[:3]), (i, texts)
-                results.append(texts[:10])
+                results.append(checked_results(response, facts[i]))
             reflect = []
             for _ in range(4):
                 started = time.perf_counter()
@@ -100,7 +109,7 @@ async def benchmark(output, count):
             assert (await client.memory.list_memories("benchmark-worker", limit=100)).total == count
             assert (await client.documents.list_documents("benchmark-worker")).total == count
             worker_result = await client.arecall(bank_id="benchmark-worker", query="record-0000 topic-0000", budget="mid")
-            assert any("record-0000" in item.text for item in worker_result.results)
+            checked_results(worker_result, facts[0])
             assert not stubs.llm.unmatched, stubs.llm.unmatched
             assert not stubs.rejected_requests, stubs.rejected_requests
         finally:
@@ -118,6 +127,7 @@ async def benchmark(output, count):
             "llm_calls": len(stubs.llm.calls), "embedding_calls": len(stubs.embeddings.calls),
             "retain_samples_ms": [round(sample * 1000, 3) for sample in latency],
             "recall_samples_ms": [round(sample * 1000, 3) for sample in recall],
+            "expected_rank_one": len(results),
             "retrieved_top_ten": results,
         }
     finally:
@@ -147,7 +157,7 @@ async def verify_migration(output, write_marker):
         client = Hindsight(base_url=server.url)
         try:
             response = await client.arecall(bank_id="benchmark-sync", query="record-0000 topic-0000", budget="mid")
-            assert any("record-0000" in item.text for item in response.results[:3])
+            checked_results(response, fixture_fact(0))
             async with httpx.AsyncClient(base_url=server.url) as http:
                 document = await http.get("/v1/default/banks/benchmark-sync/documents/record-0000")
                 document.raise_for_status()

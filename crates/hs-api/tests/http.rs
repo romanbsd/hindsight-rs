@@ -70,6 +70,63 @@ async fn process_buffer_budget_rejects_oversized_work_and_releases_admission() {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn upload_admission_uses_each_registered_multipart_limit() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt as _;
+    let f = common::fixture_with(|c| {
+        c.process_buffer_budget_mb = 130;
+        c.enable_document_import_api = true;
+        c.enable_document_export_api = true;
+    })
+    .await;
+    let bank = "/v1/default/banks/upload-test";
+    let (status, _, _) = f
+        .request(Method::PUT, bank, Some(json!({"name":"Upload"})))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for suffix in ["transfer/import", "document-transfer"] {
+        // Unknown length, enough room for 128 MiB plus framing. A missing
+        // archive reaches multipart validation instead of failing admission.
+        let body = Body::from_stream(Body::from("--x--\r\n").into_data_stream());
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::post(format!("{bank}/{suffix}"))
+                    .header("Content-Type", "multipart/form-data; boundary=x")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST
+        ));
+    }
+    let (status, body, _) = f
+        .request(
+            Method::POST,
+            &format!("{bank}/document-transfer/export"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("256 MiB"), "{body}");
+    let schema = hs_store::Schema::new(&f.schema).unwrap();
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE operation_type='export_documents'",
+        schema.qualify("async_operations")
+    )))
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(total, 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL 18 + pgvector"]
 async fn input_errors_and_ignored_parameters_match_fastapi_shape() {
     let f = common::fixture().await;

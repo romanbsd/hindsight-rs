@@ -246,19 +246,8 @@ impl KnowledgeModels {
             Some(inputs.len()),
         );
         trace.capture_input(|limit| {
-            let mut remaining = limit.saturating_add(1);
-            let texts = inputs
-                .iter()
-                .map(|input| {
-                    let text = input.text.unwrap_or_default();
-                    let end = text
-                        .char_indices()
-                        .nth(remaining)
-                        .map_or(text.len(), |(end, _)| end);
-                    remaining = remaining.saturating_sub(text[..end].chars().count());
-                    &text[..end]
-                })
-                .collect::<Vec<_>>();
+            let texts = crate::preview::Preview::new(limit)
+                .texts(inputs.iter().map(|input| input.text.unwrap_or_default()));
             json!({"texts":texts})
         });
         let mut usage = hs_core::telemetry::ModelUsage::default();
@@ -436,31 +425,15 @@ impl KnowledgeModels {
         let mut trace =
             hs_core::telemetry::ModelCall::start("rerank", "knowledge", model, Some(count));
         trace.capture_input(|limit| {
-            let mut remaining = limit.saturating_add(1);
-            let mut prefix = |value: &str| {
-                let end = value
-                    .char_indices()
-                    .nth(remaining)
-                    .map_or(value.len(), |(end, _)| end);
-                remaining = remaining.saturating_sub(value[..end].chars().count());
-                value[..end].to_owned()
-            };
-            let q = prefix(
-                query
+            fn text(value: &Value) -> &str {
+                value
                     .as_str()
-                    .or_else(|| query["text"].as_str())
-                    .unwrap_or_default(),
-            );
-            let documents = docs
-                .iter()
-                .map(|doc| {
-                    prefix(
-                        doc.as_str()
-                            .or_else(|| doc["text"].as_str())
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect::<Vec<_>>();
+                    .or_else(|| value["text"].as_str())
+                    .unwrap_or_default()
+            }
+            let mut preview = crate::preview::Preview::new(limit);
+            let q = preview.take(text(query));
+            let documents = preview.texts(docs.iter().map(text));
             json!({"queries":[q],"documents":documents})
         });
         let response = self

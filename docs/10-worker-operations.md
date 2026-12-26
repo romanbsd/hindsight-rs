@@ -68,9 +68,12 @@ Operation types and handlers:
      occur in a direct reservation map, the larger limit applies (D-090).
   2. schemas: all tenant schemas (tenant extension `list_tenants`, else `public`);
      discover schemas at startup, periodic fallback polls and listener reconnects.
-     Refresh the cached list when notifications introduce a new schema. One EXISTS
-     probe per schema finds work for the round-robin fairness pass and its backfill
-     pass. The first pass claims up to one task per pool per schema.
+     Refresh the cached list when notifications introduce a new schema.
+     Workers probe for ready
+     work in groups of up to 32 schemas. With multiple reserved pools, the probe
+     returns ready operation types so both passes can skip empty pools. If a
+     schema disappears, individual probes fall back to all eligible types.
+     Every claim still checks eligibility and uses row locks. The first pass claims up to one task per pool per schema.
   3. per schema, one transaction:
      ```sql
      UPDATE async_operations SET status='processing', worker_id=$w, claimed_at=now(), started_at=now()
@@ -104,7 +107,8 @@ Operation types and handlers:
   The pre-dispatch check and durable-write fencing still apply (D-090).
 - Bulk file, knowledge, export, import and clone operations reserve estimated
   preparation memory from the process-wide buffer budget before dispatch.
-  Waiting respects operation cancellation and its existing execution deadline
+  Jobs larger than the entire configured budget fail before enqueue or at
+  dispatch. Waiting for temporary capacity respects cancellation and the task deadline
   (D-116). See `PROCESS_BUFFER_BUDGET_MB` in the configuration reference.
 - Shutdown (SIGTERM): stop claiming, drain `worker_shutdown_drain_seconds` (20), cancel the
   rest, hand rows back to `pending` (`release_own_tasks`).
@@ -150,7 +154,7 @@ Operation types and handlers:
 - Re-resolve and validate the current DNS answer for every delivery. A bounded,
   idle-expiring client cache reuses connections only for the same validated
   origin, address list and timeout. DNS changes require a newly pinned client
-  (D-091).
+  (D-091). Creation, updates and delivery accept 1–300 seconds, defaulting to 30.
 
 ## 5. Maintenance loops (`maintenance.py`)
 

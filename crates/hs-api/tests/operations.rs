@@ -129,6 +129,14 @@ async fn operations_and_webhooks_are_scoped_and_payloads_redacted() {
             .0,
         StatusCode::BAD_REQUEST
     );
+    let invalid = json!({"url":"https://example.com/events","http_config":{"timeout_seconds":301}});
+    assert_eq!(
+        fixture
+            .request(Method::POST, &webhooks, Some(invalid.clone()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
     let (status, hook, _) = fixture
         .request(
             Method::POST,
@@ -142,11 +150,15 @@ async fn operations_and_webhooks_are_scoped_and_payloads_redacted() {
     assert_eq!(hook["http_config"]["method"], "POST");
     let hook_id: Uuid = hook["id"].as_str().unwrap().parse().unwrap();
     let path = format!("{webhooks}/{hook_id}");
+    assert_eq!(
+        fixture.request(Method::PATCH, &path, Some(invalid)).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let (status, updated, _) = fixture
         .request(
             Method::PATCH,
             &path,
-            Some(json!({"secret":null,"enabled":false})),
+            Some(json!({"secret":null,"enabled":false,"http_config":{"timeout_seconds":300}})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
@@ -346,4 +358,54 @@ async fn consolidation_scope_preview_tree_and_clear() {
     validate_schema("DeleteResponse", &all);
     assert_eq!(all["deleted_count"], 0);
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn worker_readiness_filters_irrelevant_deferred_and_missing_types() {
+    let f = common::fixture().await;
+    let schema = Schema::new(&f.schema).unwrap();
+    f.store
+        .ensure_bank(&schema, "ready-bank", &hs_store::BankDefaults::default())
+        .await
+        .unwrap();
+    let table = schema.qualify("async_operations");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table}(bank_id,operation_type,task_payload,next_retry_at) VALUES
+        ('ready-bank','batch_retain','{{}}',null),
+        ('ready-bank','batch_retain','{{}}',null),
+        ('ready-bank','consolidation','{{}}',now()+interval '1 hour'),
+        ('ready-bank','webhook_delivery','{{}}',null)"
+    )))
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    let names = [f.schema.as_str()];
+    let types = ["consolidation", "retain", "batch_retain"];
+    let ready = f
+        .store
+        .ready_operation_types(&names, &types, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        ready,
+        vec![(f.schema.clone(), Some(vec![String::from("batch_retain")]))]
+    );
+    assert_eq!(
+        f.store
+            .ready_operation_types(&names, &["retain"], true)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    let absent = format!("{}_gone", f.schema);
+    let fallback = f
+        .store
+        .ready_operation_types(&[&absent, &f.schema], &types, true)
+        .await
+        .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].0, f.schema);
+    assert!(fallback[0].1.is_none());
+    f.cleanup().await;
 }

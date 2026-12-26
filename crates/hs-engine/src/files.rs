@@ -19,6 +19,24 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
+/// A size-checked response whose chunks hold their own buffer permits (D-116).
+pub struct Download {
+    /// Byte length from the authenticated metadata lookup.
+    pub size: usize,
+    /// Ordered response data. Dropping the stream prevents subsequent reads.
+    pub chunks: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send>>,
+}
+
+struct DownloadChunk {
+    data: Bytes,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl AsRef<[u8]> for DownloadChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// Filename, declared media type, and bytes of one multipart upload.
 pub struct UploadedFile {
     pub filename: String,
@@ -413,6 +431,140 @@ impl MemoryEngine {
         Ok(())
     }
 
+    /// Stream an authorized immutable object. Acquire each permit before loading
+    /// a slice and release the storage connection before yielding to a slow client.
+    /// # Errors
+    /// Rejects invalid keys, size mismatches, oversized objects and storage failures.
+    pub async fn download_bank_file(
+        self: &Arc<Self>,
+        bank: &str,
+        key: &str,
+        expected: Option<i64>,
+        ctx: &RequestContext,
+    ) -> Result<Option<Download>> {
+        use futures_util::{StreamExt, stream};
+
+        ctx.check_cancelled()?;
+        let schema = self.schema(ctx)?;
+        check_key(&schema, bank, key)?;
+        let cloud = self.cloud_files().await?.cloned();
+        let path = Path::from(key);
+        if expected.is_some_and(|n| !(0..=512 * 1024 * 1024).contains(&n)) {
+            return Err(Error::Conflict("Invalid attachment size".into()));
+        }
+        let Some(size) = self
+            .download_size(&schema, key, cloud.as_deref(), &path, expected)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let total = usize::try_from(size).map_err(anyhow::Error::from)?;
+        let chunk_size = usize::try_from(self.config.process_buffer_budget_mb)
+            .ok()
+            .filter(|n| *n > 0)
+            .map_or(8, |n| n.min(8))
+            * 1024
+            * 1024;
+        let engine = self.clone();
+        let schema = schema.as_str().to_owned();
+        let key = key.to_owned();
+        let read = move |offset: usize| {
+            let (engine, schema, key, path, cloud) = (
+                engine.clone(),
+                schema.clone(),
+                key.clone(),
+                path.clone(),
+                cloud.clone(),
+            );
+            async move {
+                let end = (offset + chunk_size).min(total);
+                let len = end - offset;
+                let permit = engine
+                    .reserve_buffers(
+                        len,
+                        Some(std::time::Duration::from_secs(5)),
+                        &RequestContext::default(),
+                    )
+                    .await?;
+                let data = if total == 0 {
+                    Bytes::new()
+                } else if let Some(cloud) = cloud {
+                    cloud
+                        .get_range(
+                            &path,
+                            u64::try_from(offset).map_err(anyhow::Error::from)?
+                                ..u64::try_from(end).map_err(anyhow::Error::from)?,
+                        )
+                        .await
+                        .map_err(storage_error)?
+                } else {
+                    engine
+                        .store
+                        .native_file_slice(
+                            &Schema::new(&schema)?,
+                            &key,
+                            size,
+                            i32::try_from(offset + 1).map_err(anyhow::Error::from)?,
+                            i32::try_from(len).map_err(anyhow::Error::from)?,
+                        )
+                        .await?
+                        .into()
+                };
+                if data.len() != len {
+                    return Err(Error::Conflict(
+                        "Stored file size changed during download".into(),
+                    ));
+                }
+                Ok(Bytes::from_owner(DownloadChunk {
+                    data,
+                    _permit: permit,
+                }))
+            }
+        };
+        // Resolve first-read failures before committing headers.
+        let first =
+            tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::Cancelled),r=read(0)=>r?};
+        let rest = stream::iter((chunk_size..total).step_by(chunk_size)).then(read);
+        Ok(Some(Download {
+            size: total,
+            chunks: Box::pin(stream::once(async move { Ok(first) }).chain(rest)),
+        }))
+    }
+
+    async fn download_size(
+        &self,
+        schema: &Schema<'_>,
+        key: &str,
+        cloud: Option<&dyn ObjectStore>,
+        path: &Path,
+        expected: Option<i64>,
+    ) -> Result<Option<i32>> {
+        let size = if let Some(cloud) = cloud {
+            match cloud.head(path).await {
+                Ok(meta) => i32::try_from(meta.size).unwrap_or(i32::MAX),
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(storage_error(e)),
+            }
+        } else {
+            let Some(size) = self.store.native_file_size(schema, key).await? else {
+                return Ok(None);
+            };
+            size
+        };
+        if expected.is_some_and(|n| n != i64::from(size)) {
+            return Err(Error::Conflict(
+                "Stored attachment size does not match its reference".into(),
+            ));
+        }
+        if size > 512 * 1024 * 1024 {
+            return Err(Error::BadRequest(
+                "Stored file exceeds the maximum supported size".into(),
+            ));
+        }
+
+        Ok(Some(size))
+    }
+
     /// Load a bank-scoped blob.
     /// # Errors
     /// Rejects cross-tenant or cross-bank keys and propagates storage errors.
@@ -600,6 +752,44 @@ impl MemoryEngine {
         id: &str,
         ctx: &RequestContext,
     ) -> Result<Option<(StoredAttachment, Vec<u8>)>> {
+        let Some((attachment, ctx)) = self.authorized_attachment(bank, id, ctx).await? else {
+            return Ok(None);
+        };
+        let bytes = self
+            .load_expected_bank_bytes(bank, &attachment.storage_key, attachment.byte_size, &ctx)
+            .await?;
+        Ok(bytes.map(|bytes| (attachment, Vec::from(bytes))))
+    }
+
+    /// Stream the asset of a visible attachment after checking its recorded size.
+    /// # Errors
+    /// Propagates access, reference and storage failures.
+    pub async fn attachment_download(
+        self: &Arc<Self>,
+        bank: &str,
+        id: &str,
+        ctx: &RequestContext,
+    ) -> Result<Option<(StoredAttachment, Download)>> {
+        let Some((attachment, ctx)) = self.authorized_attachment(bank, id, ctx).await? else {
+            return Ok(None);
+        };
+        let stream = self
+            .download_bank_file(
+                bank,
+                &attachment.storage_key,
+                Some(attachment.byte_size),
+                &ctx,
+            )
+            .await?;
+        Ok(stream.map(|data| (attachment, data)))
+    }
+
+    async fn authorized_attachment(
+        &self,
+        bank: &str,
+        id: &str,
+        ctx: &RequestContext,
+    ) -> Result<Option<(StoredAttachment, RequestContext)>> {
         let mut ctx = self.context(ctx);
         let schema = self.schema(&ctx)?;
         if !ctx
@@ -617,10 +807,7 @@ impl MemoryEngine {
         else {
             return Ok(None);
         };
-        let bytes = self
-            .load_expected_bank_bytes(bank, &attachment.storage_key, attachment.byte_size, &ctx)
-            .await?;
-        Ok(bytes.map(|bytes| (attachment, Vec::from(bytes))))
+        Ok(Some((attachment, ctx)))
     }
 
     /// Queue one serialized document retain per upload, with file bytes outside task JSON.
@@ -647,6 +834,9 @@ impl MemoryEngine {
         }
         let s = self.schema(&ctx)?;
         let jobs = prepare_file_jobs(&self.config, &s, bank, files, request, &ctx)?;
+        for job in &jobs {
+            self.check_job_buffers(job.data.len())?;
+        }
         let cloud = self.cloud_files().await?;
         let keys = jobs.iter().map(|job| job.key.clone()).collect::<Vec<_>>();
         if let Some(cloud) = cloud {

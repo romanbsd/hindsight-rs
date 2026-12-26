@@ -835,7 +835,8 @@ fn combined_recall_sql<'a>(
     });
     let mut has_arm = false;
     for (fact, semantic) in facts
-        .into_iter()
+        .iter()
+        .copied()
         .flat_map(|fact| active_arms.clone().map(move |semantic| (fact, semantic)))
     {
         if has_arm {
@@ -869,11 +870,19 @@ fn combined_recall_sql<'a>(
             .push(")");
     }
     if batch_keywords {
-        if has_arm {
-            sql.push(" UNION ALL ");
+        // Each type keeps its exact top k. Bounded sorts avoid a full
+        // partitioned sort of the shared lexical hits on large banks.
+        for fact in facts {
+            if has_arm {
+                sql.push(" UNION ALL ");
+            }
+            has_arm = true;
+            sql.push("(SELECT id,fact_type,'keyword'::text AS source,score FROM keyword_scored m CROSS JOIN params p WHERE score>=p.min_keyword");
+            push_type(&mut sql, fact);
+            sql.push(" ORDER BY score DESC,id LIMIT ")
+                .push_bind(limits[1])
+                .push(")");
         }
-        sql.push("SELECT id,fact_type,'keyword'::text AS source,score FROM (SELECT k.*,row_number() OVER(PARTITION BY fact_type ORDER BY score DESC,id) AS position FROM keyword_scored k CROSS JOIN params p WHERE score>=p.min_keyword) ranked_keyword WHERE position<=")
-            .push_bind(limits[1]);
     }
     sql.push(") combined ORDER BY fact_type,source,score DESC,id");
     Ok(sql)

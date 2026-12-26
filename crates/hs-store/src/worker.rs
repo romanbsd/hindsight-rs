@@ -148,13 +148,32 @@ impl PgStore {
     /// # Errors
     /// Rejects invalid schema names and propagates database errors.
     pub async fn schemas_with_work(&self, names: &[&str], types: &[&str]) -> Result<Vec<String>> {
+        Ok(self
+            .ready_operation_types(names, types, false)
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// Return a readiness hint for each schema. When requested, probe each
+    /// eligible type with EXISTS, so queue depth cannot inflate the result.
+    /// Unfiltered probes and individual DDL fallback return None to allow all eligible types.
+    /// # Errors
+    /// Rejects invalid schemas and propagates storage errors.
+    pub async fn ready_operation_types(
+        &self,
+        names: &[&str],
+        types: &[&str],
+        by_type: bool,
+    ) -> Result<Vec<(String, Option<Vec<String>>)>> {
         if names.is_empty() || types.is_empty() {
             return Ok(Vec::new());
         }
         let mut ready = Vec::new();
         for chunk in names.chunks(32) {
-            if chunk.len() >= 4 {
-                let result = self.probe_work_chunk(chunk, types).await;
+            if by_type || chunk.len() >= 4 {
+                let result = self.probe_work_chunk(chunk, types, by_type).await;
                 match result {
                     Ok(rows) => {
                         ready.extend(rows);
@@ -167,7 +186,7 @@ impl PgStore {
             for name in chunk {
                 let schema = Schema::new(name)?;
                 match self.schema_has_work(&schema, types).await {
-                    Ok(true) => ready.push((*name).to_owned()),
+                    Ok(true) => ready.push(((*name).to_owned(), None)),
                     Ok(false) => {}
                     Err(error) if missing_relation(&error) => {}
                     Err(error) => return Err(error),
@@ -177,7 +196,12 @@ impl PgStore {
         Ok(ready)
     }
 
-    async fn probe_work_chunk(&self, names: &[&str], types: &[&str]) -> Result<Vec<String>> {
+    async fn probe_work_chunk(
+        &self,
+        names: &[&str],
+        types: &[&str],
+        by_type: bool,
+    ) -> Result<Vec<(String, Option<Vec<String>>)>> {
         let mut query = sqlx::QueryBuilder::new("WITH eligible AS (SELECT ");
         query.push_bind(types).push("::text[] AS types) ");
         for (index, name) in names.iter().enumerate() {
@@ -185,9 +209,19 @@ impl PgStore {
             if index > 0 {
                 query.push(" UNION ALL ");
             }
-            query.push("SELECT ").push_bind(*name).push("::text FROM eligible WHERE EXISTS (SELECT 1 FROM ")
-                .push(schema.qualify("async_operations"))
-                .push(" WHERE status='pending' AND task_payload IS NOT NULL AND operation_type=ANY(eligible.types) AND (next_retry_at IS NULL OR next_retry_at<=now()))");
+            query.push("SELECT ").push_bind(*name).push("::text,");
+            if by_type {
+                query.push("ARRAY(SELECT kind FROM unnest(eligible.types) tasks(kind) WHERE EXISTS (SELECT 1 FROM ");
+            } else {
+                query.push("NULL::text[] FROM eligible WHERE EXISTS (SELECT 1 FROM ");
+            }
+            query.push(schema.qualify("async_operations"))
+                .push(" WHERE status='pending' AND task_payload IS NOT NULL AND (next_retry_at IS NULL OR next_retry_at<=now()) AND ");
+            if by_type {
+                query.push("operation_type=kind)) FROM eligible");
+            } else {
+                query.push("operation_type=ANY(eligible.types))");
+            }
         }
         // Release locks on other tenants before falling back to the original
         // individual probe when a schema is undergoing DDL.
@@ -198,13 +232,14 @@ impl PgStore {
             .await
             .map_err(db)?;
         let result = query
-            .build_query_scalar()
+            .build_query_as::<(String, Option<Vec<String>>)>()
             .persistent(false)
             .fetch_all(&mut *tx)
             .await;
         match result {
-            Ok(rows) => {
+            Ok(mut rows) => {
                 tx.commit().await.map_err(db)?;
+                rows.retain(|(_, types)| types.as_ref().is_none_or(|values| !values.is_empty()));
                 Ok(rows)
             }
             Err(error) => {

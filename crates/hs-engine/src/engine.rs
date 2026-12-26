@@ -32,6 +32,7 @@ pub struct MemoryEngine {
     pub(crate) structured_schemas: crate::reflect::StructuredSchemaCache,
     pub(crate) recall_models: crate::recall::RecallModels,
     pub(crate) cpu_slots: Arc<Semaphore>,
+    pub(crate) image_slots: Arc<Semaphore>,
     buffer_budget: Option<Arc<Semaphore>>,
     pub(crate) llm_slots: Semaphore,
     pub(crate) db_slots: Semaphore,
@@ -154,11 +155,26 @@ impl MemoryEngine {
             session_decision: OnceCell::new(),
             structured_schemas: crate::reflect::structured_schema_cache(),
             recall_models: crate::recall::RecallModels::default(),
+            // One reranker job can load 512 MiB and decode another 128 MiB.
+            image_slots: Arc::new(Semaphore::new(if buffer_budget == 0 {
+                workers
+            } else {
+                workers.min((buffer_budget / 640).max(1))
+            })),
             cpu_slots,
             buffer_budget: (buffer_budget > 0).then(|| Arc::new(Semaphore::new(buffer_budget))),
             llm_slots,
             db_slots,
         })
+    }
+
+    // D-116: only transient pressure is retryable. Check before staging durable inputs
+    // and again at dispatch in case a worker runs with a smaller budget.
+    pub(crate) fn check_job_buffers(&self, bytes: usize) -> Result<()> {
+        if self.buffer_budget.is_some() {
+            buffer_units(bytes, self.config.process_buffer_budget_mb)?;
+        }
+        Ok(())
     }
 
     /// Reserve an estimated number of bytes from the shared process buffer budget (D-116).
@@ -176,13 +192,8 @@ impl MemoryEngine {
         if bytes == 0 {
             return Ok(None);
         }
-        let units = u32::try_from(bytes.div_ceil(1024 * 1024))
-            .ok()
-            .filter(|units| {
-                u64::from(*units)
-                    <= u64::try_from(self.config.process_buffer_budget_mb).unwrap_or_default()
-            })
-            .ok_or_else(|| Error::Overloaded("Work exceeds the process buffer budget".into()))?;
+        let units = buffer_units(bytes, self.config.process_buffer_budget_mb)
+            .map_err(|e| Error::Overloaded(e.to_string()))?;
         let acquire = async {
             match wait {
                 Some(wait) => tokio::time::timeout(wait, slots.clone().acquire_many_owned(units))
@@ -271,6 +282,18 @@ impl MemoryEngine {
                 .unwrap_or(&self.config.database_schema),
         )
     }
+}
+
+pub(crate) fn buffer_units(bytes: usize, budget_mb: i64) -> Result<u32> {
+    let required = bytes.div_ceil(1024 * 1024);
+    u32::try_from(required)
+        .ok()
+        .filter(|units| i64::from(*units) <= budget_mb)
+        .ok_or_else(|| {
+            Error::BadRequest(format!(
+                "Work needs {required} MiB, exceeding PROCESS_BUFFER_BUDGET_MB={budget_mb}"
+            ))
+        })
 }
 
 fn semaphore(value: i64, name: &str) -> Result<Semaphore> {

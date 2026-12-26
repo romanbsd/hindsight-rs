@@ -528,3 +528,12 @@ coherent detail reads have behavioral assertions in the live or benchmark suites
 ### Shared request-buffer admission (D-116)
 
 The process buffer budget reserves request-body capacity before HTTP and streamable MCP read the body. Unknown-length multipart requests reserve their configured aggregate limit. Bulk file, knowledge and transfer workers use the same capacity with estimated input/preparation weights. The per-request timeout and individual size bounds remain in effect.
+
+Each multipart route enforces the same aggregate cap used for admission, including
+2 MiB for metadata and framing. Downloads reserve up to 8 MiB before each native
+slice or cloud range read. The last owner of each response chunk releases the
+reservation. A smaller positive budget lowers the chunk size. A five-second
+admission timeout before headers returns 503. After headers it interrupts the
+stream, and clients can detect truncation from Content-Length. The budget
+accounts for application payloads. Database drivers, codecs and network buffers
+also consume memory.

@@ -31,7 +31,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub use webhook::validate_webhook_url;
+pub use webhook::{HttpConfig as WebhookHttpConfig, validate_webhook_url};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum TaskKind {
@@ -565,31 +565,55 @@ impl Worker {
             if eligible.is_empty() {
                 return Ok(());
             }
+            let hints = slots
+                .reserved
+                .iter()
+                .filter(|&&count| count > 0)
+                .nth(1)
+                .is_some();
             let available = self
                 .engine
                 .store
-                .schemas_with_work(chunk, &eligible)
+                .ready_operation_types(chunk, &eligible, hints)
                 .await?;
-            let available: HashSet<_> = available.iter().map(String::as_str).collect();
-            for name in chunk
-                .iter()
-                .copied()
-                .filter(|name| available.contains(name))
-            {
+            let mut available: HashMap<_, _> = available.into_iter().collect();
+            // Preserve the worker's rotated order in both passes regardless of
+            // PostgreSQL branch order. SKIP LOCKED still governs every claim.
+            for &name in chunk {
+                let Some(types) = available.remove(name) else {
+                    continue;
+                };
                 if slots.total == 0 || shutdown.is_cancelled() {
                     return Ok(());
                 }
-                ready.push(name);
-                self.claim_schema(state, &Schema::new(name)?, &mut slots, true, cancel)
+                let tenant = Schema::new(name)?;
+                let kinds = types.map(|types| {
+                    let mut selected = [false; TaskKind::ALL.len()];
+                    for wire in types {
+                        if let Some(kind) = TaskKind::parse(&wire) {
+                            selected[kind.index()] = true;
+                        }
+                    }
+                    selected
+                });
+                self.claim_schema(state, &tenant, &mut slots, kinds.as_ref(), true, cancel)
                     .await?;
+                ready.push((name, kinds));
             }
         }
-        for name in ready {
+        for (name, kinds) in ready {
             if slots.total == 0 || shutdown.is_cancelled() {
                 return Ok(());
             }
-            self.claim_schema(state, &Schema::new(name)?, &mut slots, false, cancel)
-                .await?;
+            self.claim_schema(
+                state,
+                &Schema::new(name)?,
+                &mut slots,
+                kinds.as_ref(),
+                false,
+                cancel,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -599,10 +623,14 @@ impl Worker {
         state: &mut Active,
         schema: &Schema<'_>,
         slots: &mut Availability,
+        kinds: Option<&[bool; TaskKind::ALL.len()]>,
         fair: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         for kind in TaskKind::ALL {
+            if kinds.is_some_and(|set| !set[kind.index()]) {
+                continue;
+            }
             let remaining = &mut slots.reserved[kind.index()];
             let limit = (*remaining)
                 .min(slots.total)
@@ -909,19 +937,16 @@ async fn execute_claim(
                             .unwrap_or_default()
                             .saturating_mul(1024 * 1024)
                     });
-                source.saturating_add(
-                    usize::try_from(engine.config.kb_ingest_memory_budget_mb)
-                        .unwrap_or_default()
-                        .saturating_mul(1024 * 1024),
-                )
+                crate::knowledge::ingest_buffers(&engine.config, source)
             }
             TaskKind::DocumentExport
             | TaskKind::DocumentImport
             | TaskKind::BankExport
             | TaskKind::BankImport
-            | TaskKind::BankClone => crate::transfer::MAX_TRANSFER_BYTES.saturating_mul(2),
+            | TaskKind::BankClone => crate::transfer::TRANSFER_BUFFER_BYTES,
             _ => 0,
         };
+        engine.check_job_buffers(bytes)?;
         let _buffers = engine.reserve_buffers(bytes, None, &ctx).await?;
         Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx)).await
     })));
@@ -1486,6 +1511,11 @@ mod tests {
         op.result_metadata = conflict.metadata;
         let second = failure(&config, &op, &Error::Replan).unwrap();
         assert_eq!(second.metadata["append_conflict_defers"], 2);
+        let impossible = crate::engine::buffer_units(256 * 1024 * 1024, 128).unwrap_err();
+        assert!(matches!(
+            failure(&config, &op, &impossible).unwrap().outcome,
+            OperationOutcome::Failed(_)
+        ));
         let overloaded = Error::Overloaded("fixture".into());
         let deferred = failure(&config, &op, &overloaded).unwrap();
         assert_eq!(deferred.metadata["store_backpressure_defers"], 1);

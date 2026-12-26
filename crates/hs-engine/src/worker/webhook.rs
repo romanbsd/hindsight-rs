@@ -12,7 +12,7 @@ use reqwest::{
     Client, Method,
     header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
@@ -211,11 +211,12 @@ impl Sender {
     }
 }
 
-#[derive(Deserialize)]
+/// HTTP delivery settings shared by subscription writes and legacy jobs (D-091).
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
-struct HttpConfig {
+pub struct HttpConfig {
     method: String,
-    timeout_seconds: u64,
+    timeout_seconds: i64,
     headers: BTreeMap<String, String>,
     params: BTreeMap<String, String>,
 }
@@ -227,6 +228,38 @@ impl Default for HttpConfig {
             headers: BTreeMap::new(),
             params: BTreeMap::new(),
         }
+    }
+}
+impl HttpConfig {
+    fn request_settings(&self) -> Result<(Method, Duration)> {
+        let method = match self.method.to_ascii_uppercase().as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            _ => {
+                return Err(Error::BadRequest(
+                    "Webhook method must be GET or POST".into(),
+                ));
+            }
+        };
+        let seconds = u64::try_from(self.timeout_seconds)
+            .ok()
+            .filter(|seconds| (1..=300).contains(seconds))
+            .ok_or_else(|| {
+                Error::BadRequest("Webhook timeout must be between 1 and 300 seconds".into())
+            })?;
+        let timeout = Duration::from_secs(seconds);
+        Ok((method, timeout))
+    }
+
+    /// Validate the settings before persisting a subscription.
+    /// # Errors
+    /// Rejects unsupported methods and timeouts outside 1–300 seconds.
+    pub fn validated_object(&self) -> Result<JsonObject> {
+        self.request_settings()?;
+        let Value::Object(object) = serde_json::to_value(self).map_err(anyhow::Error::from)? else {
+            return Err(anyhow::anyhow!("Expected webhook settings object").into());
+        };
+        Ok(object)
     }
 }
 struct Delivery {
@@ -433,21 +466,7 @@ async fn send_request(sender: &Sender, delivery: Delivery, id: Uuid) -> Result<r
     if !delivery.config.params.is_empty() {
         url.query_pairs_mut().extend_pairs(&delivery.config.params);
     }
-    let method = match delivery.config.method.to_ascii_uppercase().as_str() {
-        "GET" => Method::GET,
-        "POST" => Method::POST,
-        _ => {
-            return Err(Error::BadRequest(
-                "Webhook method must be GET or POST".into(),
-            ));
-        }
-    };
-    if !(1..=300).contains(&delivery.config.timeout_seconds) {
-        return Err(Error::BadRequest(
-            "Webhook timeout must be between 1 and 300 seconds".into(),
-        ));
-    }
-    let timeout = Duration::from_secs(delivery.config.timeout_seconds);
+    let (method, timeout) = delivery.config.request_settings()?;
     let client = sender.client(&url, timeout).await?;
     let headers = headers(&delivery, id, jiff::Timestamp::now().as_second())?;
     let mut request = client.request(method.clone(), url).headers(headers);
@@ -580,6 +599,28 @@ pub(super) async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn webhook_settings_reject_impossible_deliveries_before_storage() {
+        for (timeout, valid) in [
+            (-1, false),
+            (0, false),
+            (1, true),
+            (300, true),
+            (301, false),
+        ] {
+            let config: HttpConfig =
+                serde_json::from_value(json!({"method":"get","timeout_seconds":timeout})).unwrap();
+            assert_eq!(config.request_settings().is_ok(), valid);
+            assert_eq!(config.validated_object().is_ok(), valid);
+        }
+        let settings: HttpConfig = serde_json::from_value(json!({"method":"PUT"})).unwrap();
+        assert!(settings.validated_object().is_err());
+        assert_eq!(
+            HttpConfig::default().validated_object().unwrap()["timeout_seconds"],
+            30
+        );
+    }
+
     #[test]
     fn rejects_private_and_encoded_ip_literals() {
         for url in [

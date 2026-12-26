@@ -172,7 +172,7 @@ config_fields! {
         host: Option<String> = None, "HOST", "Network address on which the API listens.";
         port: u16 = 8888, "PORT", "Server port.";
         http_max_body_size: i64 = 67_108_864, "HTTP_MAX_BODY_SIZE", "Maximum JSON request body bytes.";
-        process_buffer_budget_mb: i64 = 1024, "PROCESS_BUFFER_BUDGET_MB", "Shared process budget for buffered HTTP and MCP request bodies and bulk worker preparation (MiB). Zero disables weighted admission (D-116).";
+        process_buffer_budget_mb: i64 = 1024, "PROCESS_BUFFER_BUDGET_MB", "Shared process budget for HTTP and MCP bodies, download chunks and bulk worker preparation (MiB). Zero disables weighted admission (D-116).";
         http_request_timeout_seconds: Option<f64> = None, "HTTP_REQUEST_TIMEOUT_SECONDS", "Optional global HTTP request timeout in seconds.";
         http_cors_origins: Vec<String> = Vec::new(), "HTTP_CORS_ORIGINS", "Allowed browser origins; empty disables CORS; '*' allows any origin.";
         gzip_min_size: i64 = 1024, "GZIP_MIN_SIZE", "Minimum response bytes for gzip compression; negative disables it.";

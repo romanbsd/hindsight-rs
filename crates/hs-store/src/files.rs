@@ -209,6 +209,45 @@ impl PgStore {
         self.get_file_matching_size(s, key, size, true).await
     }
 
+    /// Get the native byte length without fetching the TOAST payload.
+    /// # Errors
+    /// Propagates storage errors.
+    pub async fn native_file_size(&self, s: &Schema<'_>, key: &str) -> Result<Option<i32>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT octet_length(data) FROM {} WHERE storage_key=$1",
+            s.qualify("file_storage")
+        )))
+        .bind(key)
+        .fetch_optional(&mut *self.acquire().await?)
+        .await
+        .map_err(db)
+    }
+
+    /// Read a slice of an immutable blob using the size checked at admission.
+    /// # Errors
+    /// Rejects a changed or retired object and propagates database errors.
+    pub async fn native_file_slice(
+        &self,
+        s: &Schema<'_>,
+        key: &str,
+        size: i32,
+        start: i32,
+        len: i32,
+    ) -> Result<Vec<u8>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT substr(data,$3,$4) FROM {} WHERE storage_key=$1 AND octet_length(data)=$2",
+            s.qualify("file_storage")
+        )))
+        .bind(key)
+        .bind(size)
+        .bind(start)
+        .bind(len)
+        .fetch_optional(&mut *self.acquire().await?)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| Error::Conflict("Stored file changed during download".into()))
+    }
+
     /// Read a native file only when its byte length is within the supplied limit.
     /// # Errors
     /// Rejects oversized files and propagates database errors.

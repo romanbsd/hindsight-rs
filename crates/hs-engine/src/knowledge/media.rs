@@ -295,9 +295,19 @@ fn flatten(image: DynamicImage) -> DynamicImage {
 /// Produce the reference reranker's bounded JPEG representation of a visual hit
 /// or a query image. Keep the original PNG or image in knowledge storage.
 pub(super) async fn rerank_picture(data: Vec<u8>, query: bool) -> Result<Option<Vec<u8>>> {
+    prepare_picture(data, query, None).await
+}
+
+pub(super) async fn prepare_picture(
+    data: Vec<u8>,
+    query: bool,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Option<Vec<u8>>> {
     tokio::task::spawn_blocking(move || {
         const JUDGE_SIDE: u32 = 1024;
         const SIDES: std::ops::RangeInclusive<u32> = 280..=1568;
+        // Keep the slot until the blocking decoder finishes, even after cancellation.
+        let _permit = permit;
         let Some((_, image)) = raster(&data, 178_000_000, 128 * MIB)? else {
             return Ok(None);
         };

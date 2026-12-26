@@ -26,6 +26,7 @@ pub(crate) fn reference() -> &'static Value {
 #[derive(Default)]
 pub(crate) struct Routes {
     pub router: Router<Arc<AppState>>,
+    pub uploads: BTreeMap<&'static str, usize>,
     pub admissions: BTreeMap<&'static str, AdmissionLane>,
     operations: BTreeSet<(&'static str, &'static str)>,
 }
@@ -350,20 +351,24 @@ impl Routes {
         self.operations.insert((spec_path, "post"));
     }
 
-    /// Multipart handlers enforce their own aggregate byte limits.
+    /// Reserve and enforce the same unknown-length body cap. The handlers
+    /// separately bound file payloads and one MiB of request metadata.
     pub fn post_multipart<H, T>(
         &mut self,
         path: &'static str,
         handler: H,
+        payload_limit: usize,
         lane: Option<AdmissionLane>,
     ) where
         H: Handler<T, Arc<AppState>>,
         T: 'static,
     {
+        let limit = payload_limit.saturating_add(2 * 1024 * 1024);
+        self.uploads.insert(path, limit);
         self.add(
             path,
             "post",
-            routing::post(handler).layer(axum::extract::DefaultBodyLimit::disable()),
+            routing::post(handler).layer(axum::extract::DefaultBodyLimit::max(limit)),
         );
         if let Some(lane) = lane {
             self.admissions.insert(path, lane);

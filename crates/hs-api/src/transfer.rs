@@ -31,12 +31,14 @@ pub(crate) fn register(routes: &mut Routes) {
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/document-transfer",
         import_documents,
+        MAX_TRANSFER_BYTES,
         None,
     );
     routes.post("/v1/default/banks/{bank_id}/transfer/export", export_bank);
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/transfer/import",
         import_bank,
+        MAX_TRANSFER_BYTES,
         None,
     );
     routes.post("/v1/default/banks/{bank_id}/clone", clone_bank);

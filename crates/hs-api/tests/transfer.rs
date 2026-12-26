@@ -859,3 +859,86 @@ async fn native_archive_rolls_back_with_queue_failure() {
     assert_eq!(banks, 0);
     f.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn download_keeps_the_permit_until_the_last_chunk_owner_drops() {
+    use axum::body::HttpBody;
+    use std::{future::poll_fn, pin::Pin, time::Duration};
+    let f = common::fixture_with(|c| c.process_buffer_budget_mb = 1).await;
+    let schema = Schema::new(&f.schema).unwrap();
+    let bank = "slow-download";
+    f.store
+        .ensure_bank(&schema, bank, &hs_store::BankDefaults::default())
+        .await
+        .unwrap();
+    let ctx = RequestContext::default();
+    let one_mb = 1024 * 1024;
+    let mut data = vec![7; one_mb];
+    data.extend_from_slice(b"end");
+    let key = f
+        .engine
+        .store_bank_file(bank, data, "slow-download-bank.zip", &ctx)
+        .await
+        .unwrap();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/default/files/download/{key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(first.len(), one_mb);
+    drop(body);
+    assert!(matches!(
+        f.engine
+            .reserve_buffers(1, Some(Duration::from_millis(10)), &ctx)
+            .await,
+        Err(hs_core::Error::Overloaded(_))
+    ));
+    drop(first);
+    assert!(
+        f.engine
+            .reserve_buffers(one_mb, Some(Duration::from_millis(10)), &ctx)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let stream = f
+        .engine
+        .download_bank_file(bank, &key, None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    // A slow consumer must release the first frame before the next read.
+    let mut body = Body::from_stream(stream.chunks);
+    for expected in [one_mb, 3] {
+        let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(frame.len(), expected);
+        if expected == 3 {
+            assert_eq!(frame.as_ref(), b"end");
+        }
+    }
+    assert!(
+        poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .is_none()
+    );
+    f.cleanup().await;
+}

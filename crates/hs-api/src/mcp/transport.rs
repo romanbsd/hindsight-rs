@@ -218,7 +218,7 @@ async fn serve(
         }
         Err(error) => return error.into_response(),
     };
-    let _buffers = match state.reserve_http_body(&request, &ctx).await {
+    let _buffers = match state.reserve_http_body(&request, None, &ctx).await {
         Ok(permit) => permit,
         Err(error) => return error.into_response(),
     };

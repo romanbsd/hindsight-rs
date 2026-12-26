@@ -184,10 +184,22 @@ tokio::task_local! { static ACTIVE: Arc<OperationTrace>; }
 impl OperationTrace {
     /// Attach the committed memories to every trace row for this retained document.
     pub fn created_memories(document: &str, ids: &[Uuid]) {
+        Self::with_created_ids(document, || std::borrow::Cow::Borrowed(ids));
+    }
+    /// Attach grouped document results without allocating IDs when tracing is off.
+    pub fn created_memory_groups(document: &str, groups: &[Vec<Uuid>]) {
+        Self::with_created_ids(document, || {
+            std::borrow::Cow::Owned(groups.iter().flatten().copied().collect())
+        });
+    }
+    fn with_created_ids<'a>(document: &str, ids: impl FnOnce() -> std::borrow::Cow<'a, [Uuid]>) {
         let _ = ACTIVE.try_with(|ctx| {
-            if ctx.telemetry.trace_detail != TraceDetail::Disabled && !ids.is_empty() {
-                ctx.sink
-                    .attach_memory_ids(&ctx.schema, &ctx.trace_id, document, ids);
+            if ctx.telemetry.trace_detail != TraceDetail::Disabled {
+                let ids = ids();
+                if !ids.is_empty() {
+                    ctx.sink
+                        .attach_memory_ids(&ctx.schema, &ctx.trace_id, document, &ids);
+                }
             }
         });
     }

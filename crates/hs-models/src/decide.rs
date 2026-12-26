@@ -432,22 +432,18 @@ impl DecisionModel {
             Some(questions.len()),
         );
         trace.capture_input(|limit| {
-            let mut remaining = limit.saturating_add(1);
-            let mut prefix = |text: &str| {
-                let end = text
-                    .char_indices()
-                    .nth(remaining)
-                    .map_or(text.len(), |(end, _)| end);
-                remaining = remaining.saturating_sub(text[..end].chars().count());
-                text[..end].to_owned()
-            };
-            let state = prefix(match state {
+            let mut preview = crate::preview::Preview::new(limit);
+            let state = preview.take(match state {
                 DecisionState::Text(text) => text,
                 DecisionState::Object(raw) => raw.get(),
             });
             let questions = questions
                 .iter()
-                .map(|question| json!({"id":question.id,"question":prefix(question.body.get())}))
+                .map_while(|question| {
+                    preview
+                        .next(question.body.get())
+                        .map(|body| json!({"id":question.id,"question":body}))
+                })
                 .collect::<Vec<_>>();
             json!({"state":state,"questions":questions})
         });

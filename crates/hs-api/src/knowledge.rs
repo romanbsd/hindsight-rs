@@ -7,7 +7,6 @@ use crate::{
 };
 use axum::{
     Extension, Json,
-    body::Body,
     extract::{FromRequestParts, Multipart, Path, State},
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -27,6 +26,8 @@ macro_rules! path {
         concat!("/v1/default/knowledge-banks", $suffix)
     };
 }
+const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+
 pub(crate) fn register(routes: &mut Routes) {
     routes.post(BASE, create);
     routes.get(BASE, list);
@@ -39,6 +40,7 @@ pub(crate) fn register(routes: &mut Routes) {
     routes.post_multipart(
         path!("/{bank_id}/files/ingest"),
         ingest_files,
+        MAX_UPLOAD_BYTES,
         Some(AdmissionLane::Retain),
     );
     routes.post(path!("/{bank_id}/ingest"), ingest_text);
@@ -278,7 +280,7 @@ async fn ingest_files(
                 let bytes = crate::files::read_bounded_field(
                     &mut field,
                     &p.ctx,
-                    limit.min(512 * 1024 * 1024usize - total),
+                    limit.min(MAX_UPLOAD_BYTES - total),
                     "Knowledge upload exceeds byte limit",
                     upload_error,
                 )
@@ -356,9 +358,9 @@ async fn delete_document(State(s): State<Arc<AppState>>, KnowledgePath(p): Knowl
 async fn binary(s: &AppState, p: &BankPath, index: Option<i32>) -> ApiResult<Response> {
     let (name, mime, data) = s
         .engine
-        .knowledge_file(&p.bank, p.name("document_id")?, index, &p.ctx)
+        .knowledge_download(&p.bank, p.name("document_id")?, index, &p.ctx)
         .await?;
-    let mut response = Response::new(Body::from(data));
+    let mut response = crate::files::download_response(data);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime)

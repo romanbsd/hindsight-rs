@@ -179,7 +179,7 @@ Environment variables override values in `.env`, followed by the compiled defaul
 | `HINDSIGHT_API_HOST` | `host` | `Option<String>` | Unset | Supported | Network address on which the API listens. |
 | `HINDSIGHT_API_PORT` | `port` | `u16` | `8888` | Supported | Server port. |
 | `HINDSIGHT_API_HTTP_MAX_BODY_SIZE` | `http_max_body_size` | `i64` | `67108864` | Supported | Maximum JSON request body bytes. |
-| `HINDSIGHT_API_PROCESS_BUFFER_BUDGET_MB` | `process_buffer_budget_mb` | `i64` | `1024` | Supported | Shared process budget for buffered HTTP and MCP request bodies and bulk worker preparation (MiB). Zero disables weighted admission (D-116). |
+| `HINDSIGHT_API_PROCESS_BUFFER_BUDGET_MB` | `process_buffer_budget_mb` | `i64` | `1024` | Supported | Shared process budget for HTTP and MCP bodies, download chunks and bulk worker preparation (MiB). Zero disables weighted admission (D-116). |
 | `HINDSIGHT_API_HTTP_REQUEST_TIMEOUT_SECONDS` | `http_request_timeout_seconds` | `Option<f64>` | Unset | Supported | Optional global HTTP request timeout in seconds. |
 | `HINDSIGHT_API_HTTP_CORS_ORIGINS` | `http_cors_origins` | `Vec<String>` | `[]` | Supported | Allowed browser origins; empty disables CORS; '*' allows any origin. |
 | `HINDSIGHT_API_GZIP_MIN_SIZE` | `gzip_min_size` | `i64` | `1024` | Supported | Minimum response bytes for gzip compression; negative disables it. |

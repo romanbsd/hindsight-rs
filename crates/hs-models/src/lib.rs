@@ -8,4 +8,5 @@ pub mod knowledge;
 pub mod llm;
 #[cfg(feature = "local-models")]
 mod local;
+mod preview;
 pub mod rerank;

@@ -44,6 +44,7 @@ pub struct AppState {
     worker_status: Option<Arc<hs_engine::worker::WorkerStatus>>,
     timeout: Option<Duration>,
     body_limit: usize,
+    file_limit: usize,
     base_path: Arc<str>,
     openapi_bytes: axum::body::Bytes,
     pub(crate) mcp_shutdown: tokio_util::sync::CancellationToken,
@@ -118,6 +119,7 @@ impl AppState {
             .ok()
             .filter(|limit| *limit > 0)
             .ok_or_else(|| Error::BadRequest("Invalid HTTP_MAX_BODY_SIZE".into()))?;
+        let file_limit = hs_engine::files::file_upload_limits(&config)?.1;
         let base_path = validated_base_path(&config.base_path)?;
         let openapi_bytes = openapi_bytes(&base_path);
         store.start_runtime_monitor(&config)?;
@@ -133,6 +135,7 @@ impl AppState {
             worker_status: None,
             timeout,
             body_limit,
+            file_limit,
             base_path,
             openapi_bytes,
             mcp_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -173,48 +176,38 @@ impl AppState {
     pub(crate) fn reserve_http_body<'a>(
         &'a self,
         request: &Request,
+        uploads: Option<&BTreeMap<&'static str, usize>>,
         ctx: &'a RequestContext,
     ) -> impl std::future::Future<Output = ApiResult<Option<tokio::sync::OwnedSemaphorePermit>>>
     + Send
     + use<'a> {
-        let bytes = self.request_body_weight(request);
+        let bytes = self.request_body_weight(request, uploads);
         async move {
             self.engine
-                .reserve_buffers(bytes?, Some(Duration::from_secs(5)), ctx)
+                .reserve_buffers(bytes, Some(Duration::from_secs(5)), ctx)
                 .await
                 .map_err(Into::into)
         }
     }
 
-    fn request_body_weight(&self, request: &Request) -> ApiResult<usize> {
+    fn request_body_weight(
+        &self,
+        request: &Request,
+        uploads: Option<&BTreeMap<&'static str, usize>>,
+    ) -> usize {
         if matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
         ) {
-            return Ok(0);
+            return 0;
         }
-        let multipart = request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("multipart/form-data"));
-        // Include multipart metadata and bound unknown-length/chunked bodies
-        // before reading any bytes, avoiding partial-reservation deadlocks.
-        let limit = if multipart {
-            if request
-                .extensions()
-                .get::<MatchedPath>()
-                .is_some_and(|path| path.as_str().ends_with("/files/retain"))
-            {
-                hs_engine::files::file_upload_limits(&self.config)?
-                    .1
-                    .saturating_add(2 * 1024 * 1024)
-            } else {
-                514 * 1024 * 1024
-            }
-        } else {
-            self.body_limit
-        };
+        // Chunked bodies reserve the whole registered cap up front (D-116).
+        let limit = request
+            .extensions()
+            .get::<MatchedPath>()
+            .and_then(|path| uploads?.get(path.as_str()))
+            .copied()
+            .unwrap_or(self.body_limit);
         let length = request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -227,7 +220,7 @@ impl AppState {
                     .upper()
                     .and_then(|value| usize::try_from(value).ok())
             });
-        Ok(length.unwrap_or(limit).min(limit))
+        length.unwrap_or(limit).min(limit)
     }
 
     pub(crate) async fn run_endpoint<T>(
@@ -307,7 +300,7 @@ impl AppState {
     }
 }
 
-fn routes() -> Routes {
+fn routes(file_limit: usize) -> Routes {
     let mut routes = Routes::default();
     routes.get("/health", health);
     routes.get("/health/ready", health);
@@ -316,7 +309,7 @@ fn routes() -> Routes {
     routes.get("/metrics", metrics);
     crate::banks::register(&mut routes);
     crate::dry_run::register(&mut routes);
-    crate::files::register(&mut routes);
+    crate::files::register(&mut routes, file_limit);
     crate::knowledge::register(&mut routes);
     crate::sessions::register(&mut routes);
     crate::transfer::register(&mut routes);
@@ -332,7 +325,7 @@ fn routes() -> Routes {
 #[must_use]
 pub fn openapi() -> &'static Value {
     static DOCUMENT: OnceLock<Value> = OnceLock::new();
-    DOCUMENT.get_or_init(|| routes().openapi())
+    DOCUMENT.get_or_init(|| routes(0).openapi())
 }
 
 fn openapi_bytes(base_path: &str) -> axum::body::Bytes {
@@ -490,10 +483,11 @@ fn panic_response(_: Box<dyn std::any::Any + Send>) -> Response {
 
 // Register the HTTP endpoints and common request middleware.
 pub(crate) fn endpoint_router(state: Arc<AppState>, body_limit: usize) -> Router {
-    let registered = routes();
+    let registered = routes(state.file_limit);
     let middleware_state = MiddlewareState {
         app: state.clone(),
         admitted: Arc::new(registered.admissions),
+        uploads: Arc::new(registered.uploads),
     };
     registered
         .router
@@ -609,6 +603,7 @@ pub(crate) fn context_with_key(
 struct MiddlewareState {
     app: Arc<AppState>,
     admitted: Arc<BTreeMap<&'static str, AdmissionLane>>,
+    uploads: Arc<BTreeMap<&'static str, usize>>,
 }
 async fn request_context(
     State(middleware): State<MiddlewareState>,
@@ -653,7 +648,10 @@ async fn run_request(middleware: &MiddlewareState, request: Request, next: Next)
             Err(error) => return error.into_response(),
         };
     }
-    let _buffers = match state.reserve_http_body(&request, &ctx).await {
+    let _buffers = match state
+        .reserve_http_body(&request, Some(&middleware.uploads), &ctx)
+        .await
+    {
         Ok(permit) => permit,
         Err(error) => return error.into_response(),
     };

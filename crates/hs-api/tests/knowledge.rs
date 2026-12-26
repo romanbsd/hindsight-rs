@@ -283,6 +283,55 @@ async fn knowledge_text_lifecycle_and_scoped_search() {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
+async fn knowledge_reranking_maps_provider_indices_to_the_sent_documents() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let f = common::fixture_with(|config| {
+        config.enable_kb = true;
+        config.kb_embeddings_provider = "text".into();
+        config.kb_reranker_url = Some(format!("{}/rerank", server.uri()));
+        config.kb_reranker_model = Some("fixture".into());
+        config.kb_reranker_api_key = Some("fixture".into());
+    })
+    .await;
+    create(&f).await;
+    let items = json!([
+        {"document_id":"one","text":"Refunds take ten days."},
+        {"document_id":"two","text":"Refunds require a receipt."}
+    ]);
+    let (status, body) = ingest(&f, items, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = request(
+        &f,
+        Method::POST,
+        "/search",
+        Some(json!({
+            "query":"Refunds","enable_reranking":true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = server.received_requests().await.unwrap();
+    let sent = requests[0].body_json::<Value>().unwrap();
+    assert_eq!(sent["top_n"], 2);
+    let hits = body["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["text"], sent["documents"][1]);
+    assert_eq!(hits[1]["text"], sent["documents"][0]);
+    assert_ne!(hits[0]["document_id"], hits[1]["document_id"]);
+    f.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector"]
 async fn knowledge_config_validation_and_durable_ingest_replacement() {
     let f = common::fixture_with(|config| {

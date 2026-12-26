@@ -387,12 +387,14 @@ impl MemoryEngine {
                             )),
                         )
                         .await?;
-                        let memory_ids: Vec<_> =
-                            complete.unit_ids.iter().flatten().copied().collect();
-                        hs_core::telemetry::OperationTrace::created_memories(id, &memory_ids);
+                        let count = complete.unit_ids.iter().map(Vec::len).sum();
+                        hs_core::telemetry::OperationTrace::created_memory_groups(
+                            id,
+                            &complete.unit_ids,
+                        );
                         self.store
                             .telemetry()
-                            .retained_document(bank, &scoped, memory_ids.len());
+                            .retained_document(bank, &scoped, count);
                         position += complete.written + complete.recovered;
                         merge_usage(&mut result.usage, complete.usage);
                         result.processed_content_tokens = result

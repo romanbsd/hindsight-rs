@@ -148,17 +148,9 @@ pub(crate) async fn trace_rerank(
     use tracing::Instrument as _;
     let mut trace = ModelCall::start("rerank", provider, model, Some(docs.len()));
     trace.capture_input(|limit| {
-        let mut remaining = limit.saturating_add(1);
-        let mut prefix = |text: &str| {
-            let end = text
-                .char_indices()
-                .nth(remaining)
-                .map_or(text.len(), |(end, _)| end);
-            remaining = remaining.saturating_sub(text[..end].chars().count());
-            text[..end].to_owned()
-        };
-        let query = prefix(query);
-        let docs = docs.iter().map(|doc| prefix(doc)).collect::<Vec<_>>();
+        let mut preview = crate::preview::Preview::new(limit);
+        let query = preview.take(query);
+        let docs = preview.texts(docs.iter().map(String::as_str));
         json!({"queries":[query],"documents":docs})
     });
     let span = tracing::info_span!(

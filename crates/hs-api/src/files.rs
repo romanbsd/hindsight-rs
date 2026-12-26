@@ -20,10 +20,11 @@ use hs_engine::files::{FileRetainRequest, UploadedFile, file_key_bank};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(crate) fn register(routes: &mut Routes) {
+pub(crate) fn register(routes: &mut Routes, file_limit: usize) {
     routes.post_multipart(
         "/v1/default/banks/{bank_id}/files/retain",
         upload,
+        file_limit,
         Some(AdmissionLane::Retain),
     );
     routes.get(
@@ -147,14 +148,14 @@ async fn attachment(State(state): State<Arc<AppState>>, path: BankPath) -> ApiRe
     let id = path.name("attachment_id")?;
     let Some((attachment, data)) = state
         .engine
-        .retrieve_bank_attachment(&path.bank, id, &path.ctx)
+        .attachment_download(&path.bank, id, &path.ctx)
         .await?
     else {
         return Err(missing("Attachment not found"));
     };
     let mime = HeaderValue::from_str(&attachment.media_type)
         .map_err(|_| Error::BadRequest("Invalid stored media type".into()))?;
-    let mut response = Body::from(data).into_response();
+    let mut response = download_response(data);
     response.headers_mut().insert(header::CONTENT_TYPE, mime);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -205,7 +206,7 @@ async fn download(
     }
     let data = state
         .engine
-        .load_bank_file(&bank, key, &ctx)
+        .download_bank_file(&bank, key, None, &ctx)
         .await?
         .ok_or_else(|| missing("File not found"))?;
     let bank_filename = format!("{bank}-bank.zip");
@@ -216,7 +217,7 @@ async fn download(
             format!("{bank}-documents.zip")
         };
     let header = content_disposition(&filename);
-    let mut response = Body::from(data).into_response();
+    let mut response = download_response(data);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),
@@ -231,6 +232,14 @@ async fn download(
         HeaderValue::from_static("nosniff"),
     );
     Ok(response)
+}
+
+pub(crate) fn download_response(data: hs_engine::files::Download) -> Response {
+    let mut response = Body::from_stream(data.chunks).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(data.size));
+    response
 }
 
 fn content_disposition(filename: &str) -> String {

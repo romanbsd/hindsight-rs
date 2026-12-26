@@ -685,6 +685,117 @@ cargo test --release -p hs-api --lib benchmark_http_send_transaction -- --ignore
 python3 scripts/benchmark-buffer-admission.py
 ```
 
+### Cross-slice follow-up, candidates 6–9
+
+Release measurements used PostgreSQL 18 with pgvector on the same host. These
+short paired experiments used temporary probes, with the existing architecture
+fixture reduced to one bank of each size (1,000 and 100,000 facts, 384 dimensions,
+404,000 links). They supplement the full architecture gate. Times are milliseconds.
+Each pair below gives median / p95 unless otherwise specified.
+
+#### 6. Recall
+
+The large-bank baseline spent 415.6 ms at the median in retrieval, 1.4 ms
+hydrating hits and 0.5 ms ranking them. A broad keyword match spilled a 4,632 KiB
+partition sort to disk. Keep the shared scored rows, then take the exact top k
+per fact type ordered by descending score and ascending ID. This bounds the sort
+for each type. It still scans the shared hits once per type.
+
+| Release workload | Window sort | Per-type limit |
+|---|---:|---:|
+| 1,000 facts, pooled budgets | 11.4 / 13.8 | 11.4 / 13.3 |
+| 100,000 facts, low | 334.7 / 477.6 | 296.0 / 375.7 |
+| 100,000 facts, mid | 403.9 / 570.6 | 298.4 / 334.5 |
+| 100,000 facts, high | 436.5 / 463.4 | 394.4 / 430.9 |
+| One client, mid | 465 / 958 | 386 / 911 |
+| Four clients, mid | 618 / 1,455 | 481 / 895 |
+| Eight clients, mid | 1,191 / 1,927 | 956 / 1,869 |
+
+The serial trial alternated two runs per binary with three warm-ups and nine
+measured queries per budget and bank per run. The concurrent trial used three
+paired runs of six waves per client count with eight database connections.
+A writer began at the start of each run and retained 27 batches of five facts
+in a separate bank. Its overlap was partial. The median of the three batch p95s
+increased from 65.6 to 90.4 ms, with substantial run-to-run variation. Treat that
+tail as unresolved. The first ten ordered IDs agreed for the eight serial topics at all three
+budgets in both banks and all
+234 concurrent recalls. Earlier runs with concurrent compilation had mixed
+tails, so use the table only for this workload.
+
+Three concurrent graph queries beat one UNION ALL with equivalent rows at
+1, 20 and 50 seeds per type. Medians were 0.52, 0.79 and 1.23 ms versus 0.97,
+1.60 and 2.55 ms in 62 alternating samples per size. Keep concurrent retrieval.
+
+#### 7. Download admission
+
+Twelve readers each consumed a 16 MiB native bank export, pausing 5 ms per MiB.
+The process budget was 64 MiB. Peak RSS includes the server, in-process readers,
+database client and fixture setup. Payload permits cover only response data.
+The twelfth completion is the nearest-rank p95 for twelve readers.
+
+| Delivery | Peak RSS (MiB) | Completion (ms) |
+|---|---:|---:|
+| Whole object, original | 473 | 130 / 141 |
+| 4 MiB chunks | 200 | 289 / 291 |
+| 8 MiB chunks, two runs | 283–296 | 169–172 / 182–184 |
+
+Two more paired runs reversed execution order. Whole objects admitted against the
+same budget peaked at 343–345 MiB and finished in 391–392 ms. The 8 MiB runs peaked
+at 283–287 MiB and finished in 193–199 ms. Use 8 MiB or the configured budget
+if smaller. Native reads use byte slices, cloud reads request
+ranges, and clients can consume the next chunk after releasing the previous one.
+
+#### 8. Knowledge
+
+At 2,048 passages the median time to resolve a missing media key on the last
+passage fell from 1.30 to 0.13 ms over 40 reads. The lookup now fetches one
+indexed key. Publication still processes 128 rows per batch. Moving the vectors
+eliminates two explicit float-buffer copies per passage, totalling 6 MiB for
+2,048 passages with one primary and one window vector of 384 floats apiece.
+
+Publication showed no latency win. In a fresh database, each run started with
+empty passage tables, replaced a 128-passage source eight times, then replaced
+a 2,048-passage source eight times. The original and revised binaries alternated
+in A/B/B/A order. The table shows the median / p95 for the larger source.
+The media probe requested the final passage's absent media key 40 times.
+
+| Run | Publication (ms) | Media lookup (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|
+| Original 1 | 225 / 249 | 4.47 / 4.92 | 39.3 |
+| Revised 1 | 228 / 273 | 0.26 / 0.32 | 37.8 |
+| Revised 2 | 277 / 496 | 0.17 / 0.27 | 37.3 |
+| Original 2 | 217 / 538 | 8.30 / 22.51 | 40.2 |
+
+RSS includes the image tests in each process. The write-heavy path remains
+a trade-off. The new code removes copies and bounds the temporary vector list
+to a single batch. Both revised publication medians were higher.
+
+Reading and converting 64 identical 1024 × 768 PNGs took 261, 137 and 79 ms
+at widths one, two and four in six trials per width. Each trial verified equal
+prepared bytes. This measures local preparation, excluding provider inference.
+Ordered buffering preserves provider indexes. A shared semaphore allows at most
+four concurrent candidate conversions, with one at the default 1,024 MiB budget,
+two at 1,280 MiB and four at 2,560 MiB on a host with four available cores.
+
+#### 9. Worker discovery
+
+Twelve schemas each held 20 pending rows per active type. Each of 20 paired
+samples after two warm-ups claimed one row per pool on the fair pass and two
+on backfill. Both variants claimed the expected number in each workload.
+
+| Eligible / active pools | Schema readiness | Type readiness | Claim calls |
+|---|---:|---:|---:|
+| 1 / 1 | 9.67 / 10.76 | 10.01 / 10.62 | 24 → 24 |
+| 4 / 1 | 32.32 / 35.67 | 10.42 / 11.44 | 96 → 24 |
+| 4 / 4 | 37.08 / 40.48 | 37.20 / 40.81 | 96 → 96 |
+| 8 / 1 | 49.74 / 65.28 | 8.73 / 10.61 | 192 → 24 |
+| 8 / 8 | 75.50 / 89.63 | 76.23 / 86.56 | 192 → 192 |
+
+Eight empty pools cost 0.96 vs 1.09 ms at the median. Enable type hints only
+when at least two reserved pools have room. Each probe checks existence, so its
+result is bounded by eligible types. The fair and backfill passes reuse it.
+Operations added after discovery are eligible on the next worker wake-up.
+
 ### Python reference and migration rehearsal
 
 The pinned Python 1.3.2 server and native Rust release each retained 90 distinct
@@ -733,9 +844,29 @@ cover additional schema data.
 `scripts/benchmark-reference.py` accepts the pinned Python binary directory,
 native release binary directory, disposable Python and Rust database URLs, and
 optional adoption/rollback database URLs. It writes per-server JSON and logs and
-prints the retrieval overlap and timing summary.
+prints the retrieval overlap and timing summary. Each server must independently
+return the entire expected fixture fact at rank one for every query. An empty
+response, a substring match or a correct fact lower down fails the run. The
+stricter check passed 90 of 90 on each server in a fresh paired run. Cross-server
+first-result agreement is still reported separately. The queued batch and the
+read of the original fact on both migrated copies also passed the exact check.
 
-### Verification and coverage
+### Follow-up verification
+
+The default and all-feature Rust suites each passed 338 tests. PostgreSQL 18
+passed 254 live tests with the pinned Python archive reader enabled. The
+standard upstream run passed all 502 enabled cases using deterministic providers.
+The local optional-model cases run in a separate gate.
+
+The combined instrumented runs covered 84.85% of executable lines and 87.78%
+of changed executable Rust lines (582/663, including the new preview module).
+Remaining gaps include cloud range reads, stream cancellation and size changes,
+legacy byte-returning download helpers, long knowledge windows, visual reranking
+through an external provider, worker pool selection and defensive error paths.
+The release probes exercised native storage and different reservation mixes.
+Coverage instrumentation excludes manual benchmark probes.
+
+### Prior verification and coverage
 
 - Rust 1.100.1 default and all-feature workspace tests each passed 329 tests.
   The serial PostgreSQL 18 suite passed 246 tests, including replica and

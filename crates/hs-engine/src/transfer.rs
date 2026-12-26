@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+// Both the archive and decoded rows can be live at once, irrespective of ZIP size.
+pub(crate) const TRANSFER_BUFFER_BYTES: usize = MAX_TRANSFER_BYTES * 2;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TransferJob {
@@ -321,6 +324,7 @@ impl MemoryEngine {
         ctx: &RequestContext,
     ) -> Result<OperationId> {
         ctx.check_cancelled()?;
+        self.check_job_buffers(TRANSFER_BUFFER_BYTES)?;
         let id = Uuid::new_v4();
         let mut payload = serde_json::to_value(job).map_err(anyhow::Error::from)?;
         payload["bank_id"] = json!(bank);
@@ -433,6 +437,7 @@ impl MemoryEngine {
         self.authorize_transfer_bank(bank, operation, alternate, true, !existing, &mut ctx)
             .await?;
         require_wide(&ctx)?;
+        self.check_job_buffers(TRANSFER_BUFFER_BYTES)?;
         let cancel = ctx.cancel.clone();
         let (archive, bytes) = crate::engine::bounded_cpu(&self.cpu_slots, move || {
             archive::decode(&bytes, &cancel).map(|archive| (archive, bytes))
