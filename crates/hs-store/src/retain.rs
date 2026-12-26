@@ -7,7 +7,7 @@ use hs_core::{
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::types::Json;
+use sqlx::{Row, types::Json};
 use uuid::Uuid;
 
 use crate::{
@@ -156,22 +156,31 @@ impl PgStore {
         document: &str,
         prior: Option<&DocumentVersion>,
     ) -> Result<()> {
-        let identity = crate::banks::bank_identity_in(tx, s, bank, true).await?;
-        if identity != Some(bank_identity) {
-            return Err(Error::NotFound("Retain bank no longer exists".into()));
-        }
+        // Lock the bank before the optional document, including the absent-document
+        // case. The outer row distinguishes a deleted bank from a new document.
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT content_hash,updated_at FROM {} WHERE bank_id=$1 AND id=$2 FOR UPDATE",
+            "WITH current_bank AS MATERIALIZED (
+                SELECT bank_id FROM {} WHERE bank_id=$1 AND internal_id=$3 FOR KEY SHARE
+             )
+             SELECT d.id IS NOT NULL AS present, d.content_hash, d.updated_at
+             FROM current_bank b LEFT JOIN LATERAL (
+                SELECT id, content_hash, updated_at FROM {}
+                WHERE bank_id=b.bank_id AND id=$2 FOR UPDATE
+             ) d ON true",
+            s.qualify("banks"),
             s.qualify("documents")
         )))
         .bind(bank)
         .bind(document)
+        .bind(bank_identity)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(db)?;
+        .map_err(db)?
+        .ok_or_else(|| Error::NotFound("Retain bank no longer exists".into()))?;
         let current = row
-            .as_ref()
-            .map(crate::documents::decode_version)
+            .try_get::<bool, _>("present")
+            .map_err(db)?
+            .then(|| crate::documents::decode_version(&row))
             .transpose()?;
         if current.as_ref() != prior {
             return Err(Error::Replan);

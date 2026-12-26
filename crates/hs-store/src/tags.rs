@@ -8,6 +8,11 @@ use sqlx::{Postgres, QueryBuilder};
 
 pub(crate) use hs_core::types::MAX_TAG_FILTER_NODES;
 
+/// Only a star in a tag pattern is a wildcard. SQL wildcards stay literal.
+pub(crate) fn tag_pattern(value: &str) -> String {
+    crate::schema::escape_like(value).replace('*', "%")
+}
+
 /// A top-level tag predicate followed by zero or more compound groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TagFilter {

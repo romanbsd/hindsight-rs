@@ -115,6 +115,14 @@ before page rendering so the remaining asset budget is known, with each page's
 owned text moved into its passage. The original image/page bytes are retained for
 retrieval independently of the rerank JPEG projection.
 
+PDF embedding requests share a batch across pages from the same source (D-108).
+The primary passages go first. Text units and sentences share their title, and
+image bands use a separate request without a title. Each request respects
+`KB_EMBEDDINGS_BATCH_SIZE` with an upper bound of 128. The two-page mock provider
+test with a batch size of four verifies four requests and all ten extra vector
+keys. The earlier page loop made seven requests for that input. Role ordinals
+restart on each page. Provider latency depends on the endpoint.
+
 ### Shared-path performance measurements
 
 Paired measurements use identical observable results. Subprocess measurements

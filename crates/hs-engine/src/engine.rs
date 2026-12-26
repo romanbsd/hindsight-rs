@@ -179,7 +179,8 @@ impl MemoryEngine {
 
     /// Reserve an estimated number of bytes from the shared process buffer budget (D-116).
     /// # Errors
-    /// Returns overload if the request exceeds the budget or the admission deadline.
+    /// Timed callers report overload on failed admission. Workers waiting without
+    /// a timeout reject permanently oversized jobs and wait for temporary capacity.
     pub async fn reserve_buffers(
         &self,
         bytes: usize,
@@ -192,8 +193,13 @@ impl MemoryEngine {
         if bytes == 0 {
             return Ok(None);
         }
-        let units = buffer_units(bytes, self.config.process_buffer_budget_mb)
-            .map_err(|e| Error::Overloaded(e.to_string()))?;
+        let units = buffer_units(bytes, self.config.process_buffer_budget_mb).map_err(|error| {
+            if wait.is_some() {
+                Error::Overloaded(error.to_string())
+            } else {
+                error
+            }
+        })?;
         let acquire = async {
             match wait {
                 Some(wait) => tokio::time::timeout(wait, slots.clone().acquire_many_owned(units))

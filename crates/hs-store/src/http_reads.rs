@@ -1080,11 +1080,7 @@ impl PgStore {
         sql.push_bind(bank);
         scope.push_sql(&mut sql, "tags")?;
         if let Some(pattern) = q.filter(|pattern| !pattern.is_empty()) {
-            let pattern = pattern
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-                .replace('*', "%");
+            let pattern = crate::tags::tag_pattern(pattern);
             sql.push(" AND tag ILIKE ").push_bind(pattern);
         }
         sql.push(" GROUP BY tag), page AS (SELECT * FROM counted ORDER BY count DESC,tag LIMIT ")

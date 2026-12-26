@@ -58,6 +58,21 @@ async fn process_buffer_budget_rejects_oversized_work_and_releases_admission() {
         Err(hs_core::Error::Overloaded(_))
     ));
     drop(reservation);
+    // D-116: a job larger than the whole budget cannot succeed on retry.
+    assert!(matches!(
+        fixture
+            .engine
+            .reserve_buffers(1024 * 1024 + 1, None, &ctx)
+            .await,
+        Err(hs_core::Error::BadRequest(_))
+    ));
+    assert!(matches!(
+        fixture
+            .engine
+            .reserve_buffers(1024 * 1024 + 1, Some(std::time::Duration::ZERO), &ctx)
+            .await,
+        Err(hs_core::Error::Overloaded(_))
+    ));
     let (status, _, _) = fixture
         .request(
             Method::PUT,

@@ -79,7 +79,7 @@ pub use pages::{
     ReflectToolState, ScopedPageNode,
 };
 pub use pgvector::{HalfVector, Vector};
-pub use pool::{PgStore, PgTx};
+pub use pool::{PgStore, PgTx, observe_bank_write};
 pub use reflect::{
     PackedChunk, PackedDocument, ReflectExpansion, ReflectExpansions, ReflectMemory,
     ReflectSourceBudget,

@@ -946,7 +946,6 @@ async fn execute_claim(
             | TaskKind::BankClone => crate::transfer::TRANSFER_BUFFER_BYTES,
             _ => 0,
         };
-        engine.check_job_buffers(bytes)?;
         let _buffers = engine.reserve_buffers(bytes, None, &ctx).await?;
         Box::pin(dispatch(engine, sender, kind, &schema, op, &ctx)).await
     })));

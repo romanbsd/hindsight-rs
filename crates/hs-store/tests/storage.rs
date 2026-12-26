@@ -97,6 +97,49 @@ fn chunk(bank: &str, document: &str) -> Chunk {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn retain_snapshot_checks_bank_incarnation_and_optional_document_together() {
+    let (store, name) = fixture().await;
+    let schema = Schema::new(&name).unwrap();
+    bank(&store, &schema, "guard").await;
+    let identity = store
+        .get_bank_identity(&schema, "guard")
+        .await
+        .unwrap()
+        .unwrap();
+    let doc = store
+        .upsert_document(&schema, &document("guard", "saved"))
+        .await
+        .unwrap();
+    let version = hs_store::DocumentVersion::from(&doc);
+    let mut tx = store.begin_bank_commit(&schema, "guard").await.unwrap();
+    let check = async |tx: &mut hs_store::PgTx,
+                       id: &str,
+                       key,
+                       prior: Option<&hs_store::DocumentVersion>| {
+        PgStore::require_retain_snapshot(tx, &schema, "guard", key, id, prior).await
+    };
+    check(&mut tx, "new", identity, None).await.unwrap();
+    check(&mut tx, "saved", identity, Some(&version))
+        .await
+        .unwrap();
+    assert!(matches!(
+        check(&mut tx, "saved", identity, None).await,
+        Err(Error::Replan)
+    ));
+    assert!(matches!(
+        check(&mut tx, "new", identity, Some(&version)).await,
+        Err(Error::Replan)
+    ));
+    assert!(matches!(
+        check(&mut tx, "new", Uuid::new_v4(), None).await,
+        Err(Error::NotFound(_))
+    ));
+    tx.rollback().await.unwrap();
+    clean(&store, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
 #[allow(clippy::too_many_lines)] // All failures and successful normalization exercise one shared document.
 async fn metadata_patch_checks_legacy_scope_and_preserves_noop_units() {
     use hs_store::DocumentPatch;

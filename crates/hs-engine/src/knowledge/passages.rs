@@ -227,10 +227,8 @@ pub(super) fn sentences(text: &str, encoding: Encoding) -> Vec<String> {
     }
     result
 }
-pub(super) fn text_drafts(texts: impl Iterator<Item = String>, encoding: Encoding) -> Vec<Draft> {
-    texts
-        .map(|text| draft(Some(text), None, 0, "text", encoding))
-        .collect()
+pub(super) fn text_draft(text: String, encoding: Encoding) -> Draft {
+    draft(Some(text), None, 0, "text", encoding)
 }
 pub(super) fn band_draft(bytes: Vec<u8>) -> Draft {
     let mut d = draft(None, None, 0, "image", Encoding::default());

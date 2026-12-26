@@ -59,9 +59,29 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Quote a literal pattern fragment for PostgreSQL LIKE/ILIKE with the default escape.
+pub(crate) fn escape_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_escaping_distinguishes_literals_and_tag_globs() {
+        let input = r"α%_\*";
+        assert_eq!(super::escape_like(input), r"α\%\_\\*");
+        assert_eq!(crate::tags::tag_pattern(input), r"α\%\_\\%");
+        assert_eq!(crate::tags::tag_pattern(""), "");
+    }
 
     #[test]
     fn schema_identifiers_cannot_change_statement_structure() {

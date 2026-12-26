@@ -132,15 +132,30 @@ async fn write_passages(
     passages: &mut [PassageWrite],
 ) -> Result<()> {
     let table_pass = s.qualify("kb_passages");
-    for batch in passages.chunks_mut(128) {
+    let mut remaining = passages;
+    while !remaining.is_empty() {
+        let count = crate::files::payload_batch_len(remaining, |item| {
+            item.passage
+                .text
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_add(item.embedding.len().saturating_mul(size_of::<f32>()))
+        });
+        let (batch, rest) = remaining.split_at_mut(count);
+        remaining = rest;
         let mut insert = QueryBuilder::new(format!(
             "INSERT INTO {table_pass}(bank_id,document_id,idx,modality,text,page,start_ms,end_ms,media_key,embedding,search_vector) "
         ));
+        // The search column and stored passage share one text parameter.
+        insert
+            .push("SELECT ")
+            .push_bind(bank)
+            .push(",")
+            .push_bind(document)
+            .push(",p.*,to_tsvector('simple',coalesce(p.text,'')) FROM (");
         insert.push_values(batch, |mut row, value| {
             let p = &value.passage;
-            row.push_bind(bank)
-                .push_bind(document)
-                .push_bind(p.index)
+            row.push_bind(p.index)
                 .push_bind(&value.modality)
                 .push_bind(&p.text)
                 .push_bind(p.page)
@@ -148,10 +163,8 @@ async fn write_passages(
                 .push_bind(p.end_ms)
                 .push_bind(&p.media_key)
                 .push_bind(Vector::from(std::mem::take(&mut value.embedding)));
-            row.push("to_tsvector('simple',coalesce(")
-                .push_bind_unseparated(&p.text)
-                .push_unseparated(",''))");
         });
+        insert.push(") AS p(idx,modality,text,page,start_ms,end_ms,media_key,embedding)");
         insert.build().execute(&mut **tx).await.map_err(db)?;
     }
     Ok(())
@@ -191,6 +204,7 @@ async fn write_extra_vectors(
     }
     Ok(())
 }
+
 impl PgStore {
     /// Create a knowledge bank in the same name namespace as memory banks.
     /// # Errors
@@ -526,11 +540,17 @@ impl PgStore {
             let retired:Vec<String>=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT DISTINCT media_key FROM {} WHERE bank_id=$1 AND document_id=$2 AND media_key IS NOT NULL",s.qualify("kb_passages")))).bind(bank).bind(&source.document_id).fetch_all(&mut **tx).await.map_err(db)?;
             let files:Vec<_>=passages.iter().filter_map(|p|Some((p.passage.media_key.as_deref()?,p.asset.as_deref()?))).collect();
             Self::put_files_in(tx,s,&files).await?;
+            let delete = std::time::Instant::now();
             for name in ["kb_passages","kb_staged_passages"] {
                 sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE bank_id=$1 AND document_id=$2",s.qualify(name)))).bind(bank).bind(&source.document_id).execute(&mut **tx).await.map_err(db)?;
             }
+            hs_core::telemetry::OperationTrace::phase("publish.delete",delete.elapsed().as_secs_f64());
+            let primary = std::time::Instant::now();
             write_passages(tx,s,bank,&source.document_id,&mut passages).await?;
+            hs_core::telemetry::OperationTrace::phase("publish.primary",primary.elapsed().as_secs_f64());
+            let extra = std::time::Instant::now();
             write_extra_vectors(tx,s,bank,&source.document_id,&mut passages).await?;
+            hs_core::telemetry::OperationTrace::phase("publish.extra",extra.elapsed().as_secs_f64());
             if !retired.is_empty(){
                 sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE storage_key=ANY($1)",s.qualify("file_storage")))).bind(&retired).execute(&mut **tx).await.map_err(db)?;
             }
@@ -725,12 +745,7 @@ impl PgStore {
     ) -> Result<(Vec<(String, i64)>, i64)> {
         let mut conn = self.acquire().await?;
         let docs = s.qualify("kb_documents");
-        let pattern = pattern.map(|p| {
-            p.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-                .replace('*', "%")
-        });
+        let pattern = pattern.map(crate::tags::tag_pattern);
         let base = format!(
             "SELECT tag,count(*)::bigint AS count FROM {docs} d CROSS JOIN LATERAL (SELECT DISTINCT unnest(d.tags) AS tag) t WHERE bank_id=$1 AND ($2::text IS NULL OR tag ILIKE $2) GROUP BY tag"
         );

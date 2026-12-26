@@ -714,10 +714,20 @@ for each type. It still scans the shared hits once per type.
 The serial trial alternated two runs per binary with three warm-ups and nine
 measured queries per budget and bank per run. The concurrent trial used three
 paired runs of six waves per client count with eight database connections.
-A writer began at the start of each run and retained 27 batches of five facts
-in a separate bank. Its overlap was partial. The median of the three batch p95s
-increased from 65.6 to 90.4 ms, with substantial run-to-run variation. Treat that
-tail as unresolved. The first ten ordered IDs agreed for the eight serial topics at all three
+A separate-bank writer executed 27 batches of five facts per run. The first
+batch was warm-up. The summary mistakenly treated the median column as the
+tail. The retain rows below report batch times in milliseconds.
+
+| Pair | Original median / p95 | Per-type median / p95 |
+|---|---:|---:|
+| 1 | 55.42 / 62.69 | 90.37 / 161.94 |
+| 2 | 65.62 / 77.76 | 45.14 / 53.65 |
+| 3 | 42.71 / 54.33 | 44.60 / 54.65 |
+
+The median of the three p95s was 62.69 vs 54.65 ms. The reported 65.62 and
+90.37 ms were the largest **medians**. In all six logs the writer finished
+during the one-client wave. The four- and eight-client rows measure read load
+alone. The first ten ordered IDs agreed for the eight serial topics at all three
 budgets in both banks and all
 234 concurrent recalls. Earlier runs with concurrent compilation had mixed
 tails, so use the table only for this workload.
@@ -795,6 +805,182 @@ Eight empty pools cost 0.96 vs 1.09 ms at the median. Enable type hints only
 when at least two reserved pools have room. Each probe checks existence, so its
 result is bounded by eligible types. The fair and backfill passes reuse it.
 Operations added after discovery are eligible on the next worker wake-up.
+
+### Sustained mixed traffic and knowledge publication
+
+Build the release probe once and use a fresh clone per case. The write fixture
+has one 1,000-fact bank and one 100,000-fact bank. Its marker prevents the
+two-million-fact gate from accepting it. These commands require an empty migrated
+`write_seed` with pgvector and a local PostgreSQL 18 server. Set the same
+`PGHOST`, `PGPORT` and `PGUSER` for all commands.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v write_fixture=1 write_seed -f scripts/benchmark-architecture-seed.sql
+cargo build --release --locked -p hs-engine --bench architecture
+probe=$(ls -t target/release/build/hs-engine/*/out/architecture-* | grep -vE '\.(d|o)$' | head -1)
+
+trial() (
+    set -eu
+    db="arch_${1//-/_}_$$"
+    createdb -T write_seed "$db"
+    trap 'dropdb "$db"' EXIT
+    export HINDSIGHT_ARCH_BENCH_DATABASE_URL="postgresql://localhost:${PGPORT:-5432}/$db"
+    HINDSIGHT_ARCH_WRITES="$1" "$probe"
+)
+for clients in 0 1 4 8
+do
+    trial "same-$clients" >"same-$clients.csv"
+    trial "separate-$clients" >"separate-$clients.csv"
+done
+HINDSIGHT_ARCH_SPLIT_POOL=1 trial same-8 >split-same-8.csv
+HINDSIGHT_ARCH_SPLIT_POOL=1 trial separate-8 >split-separate-8.csv
+trial publish >publication.csv
+```
+
+Use Bash. The mixed probe provisions the large bank's three vector indexes
+before warm-up. `HINDSIGHT_ARCH_WRITE_SAMPLES` overrides the 200 measured
+retain batches or ten publications per case. Each client warms up once. A barrier
+starts the measured interval and the recall clients loop until the writer finishes.
+Each retain writes five distinct documents through the real engine with local
+model fixtures. `same` writes into the recall bank and `separate` into its own
+bank in the same database. The split uses six candidate-retrieval connections
+and two primary connections to the same server. Authorization and hydration
+also use the primary.
+
+The `duration` rows hold milliseconds per sample. `mixed` and `publish` report
+median, nearest-rank p95 and count. `pg.acquire` covers pool checkout,
+`pg.bank_lock` includes the advisory-lock round trip, and `pg.body` covers work
+between the lock and commit. `links.post_commit` can include its own checkouts
+and transactions. These phases overlap. Compare per-request totals directly.
+Use the transaction sums for diagnosis.
+
+Publication starts after embedding. The fixture supplies 128 or 2,048 passages
+with one 384-dimensional primary embedding and one window vector each. It checks
+the stored values and full-text vectors after every timed commit. Identical
+replacement forces a retry past normal ready-source deduplication. Partial
+replacement changes one eighth of the passage texts and both embeddings.
+The `wal` rows report cluster-wide WAL bytes between insert positions. Run
+publication alone on a quiet cluster for WAL comparisons.
+
+
+#### Writer and reader tails under sustained traffic
+
+This run used the reduced PostgreSQL 18 fixture on one local machine. Each row
+has 200 five-document retain calls. Recall counts vary because clients stop when
+the writer finishes. The two pool layouts used the same release executable.
+The machine also ran builds and other database probes during parts of the sweep.
+Use these results to diagnose saturation. A deployment decision needs paired
+runs on a quiet machine with the deployment's recall latency budget.
+
+Every timing is p50 / p95 in ms. Checkout and bank-lock entries are sums per
+retain call. The counts at the right are completed recall requests.
+
+| Bank | Readers | Candidate + primary | Retain | Checkout | Bank lock | Recall | Reads |
+|---|---:|---|---:|---:|---:|---:|---:|
+| separate | 1 | 8 shared | 93.7 / 564.6 | 4.2 / 6.7 | 0.8 / 1.3 | 644.6 / 716.5 | 54 |
+| separate | 4 | 8 shared | 377.1 / 1037.4 | 43.5 / 167.6 | 8.3 / 27.2 | 1012.9 / 1439.0 | 344 |
+| separate | 4 | 6 + 2 | 401.8 / 2320.1 | 34.2 / 140.0 | 4.5 / 23.0 | 2452.0 / 4583.8 | 192 |
+| separate | 8 | 8 shared | 4491.4 / 9057.1 | 3139.8 / 6641.8 | 13.4 / 60.7 | 2299.9 / 5927.1 | 2963 |
+| separate | 8 | 6 + 2 | 210.2 / 1546.7 | 11.0 / 66.1 | 1.2 / 7.3 | 3454.3 / 6435.4 | 200 |
+| same | 1 | 8 shared | 112.0 / 404.1 | 4.3 / 37.7 | 0.9 / 8.2 | 651.9 / 1264.7 | 41 |
+| same | 4 | 8 shared | 695.8 / 1555.7 | 96.7 / 271.9 | 20.9 / 57.4 | 1313.0 / 3399.1 | 428 |
+| same | 4 | 6 + 2 | 471.5 / 854.6 | 49.1 / 145.9 | 6.3 / 32.3 | 1832.8 / 2580.2 | 211 |
+| same | 8 | 8 shared | 5558.7 / 10666.7 | 3927.8 / 7562.0 | 7.3 / 48.9 | 3063.3 / 6884.1 | 2720 |
+| same | 8 | 6 + 2 | 222.0 / 409.4 | 8.4 / 52.4 | 1.1 / 7.0 | 2903.9 / 5490.7 | 125 |
+
+With eight clients on the writer's bank, splitting the pool cut checkout p95
+from 7,562 to 52 ms. Retain p95 fell by 96%. The candidate retrieval query
+dominated total SQL time. On separate banks the split hurt recall p95 at both
+concurrency levels, and at four readers both tails rose. Keep the shared
+default. For a saturated installation, test `READ_DATABASE_URL` pointed at
+the primary with `READ_DB_POOL_MAX_SIZE=6`, `DB_POOL_MAX_SIZE=2` and both
+pool minima set to one. Reject a split that breaks the recall budget.
+
+The guarded retain check locks the bank incarnation first, then the optional
+document in one statement. A prepared, one-client PostgreSQL probe of 2,000
+absent-document transactions in A/B/B/A order measured 2.11, 1.72, 1.42 and
+1.46 ms per transaction. A was the two-query form. The release probe also ran
+six 200-batch trials without readers. Each cell shows p50 / p95 in ms.
+
+| Candidate | Outbound | Reverse |
+|---|---:|---:|
+| Two statements | 107 / 522 | 79 / 508 |
+| Combined guard | 98 / 592 | 78 / 517 |
+| Guard and one metadata read ahead | 85 / 575 | 81 / 576 |
+
+The guard saves a round trip per document. End-to-end tail latency varied across
+the two passes. One-ahead preparation was limited to reading the next document's
+metadata. Replay, append and provider calls stayed sequential. The lookahead
+lost on the reverse pass. Production keeps ordered reads. At the p95 of the
+last baseline pass, post-commit links alone used 407 ms. The same run spent
+2 ms at p95 acquiring bank locks.
+
+#### Publication alternatives
+
+The earlier publication probe included document preparation. The new gate
+times the fenced database operation on precomputed input. A release sweep of
+2,048 passages found that the primary inserts and search vectors took 97–190 ms
+at the median, extra vectors took 37–75 ms and deletion took 0.2–16 ms in the
+two baseline passes combined. The primary statement accounts for most of
+the time under the bank lock.
+
+The following A/B/B/A diagnostic used six samples per pass, excluding one
+warm-up per size and case. Values are pooled medians in ms for 2,048 rows.
+The conflict prototype used `ON CONFLICT DO UPDATE … WHERE … IS DISTINCT FROM`
+and removed obsolete passage and vector keys. Its six samples are a separate
+screen. The writer supplied the actual text and both embeddings even on retries.
+
+| Case | Original values | 512-row arrays | Conditional upsert |
+|---|---:|---:|---:|
+| New | 205.6 | 191.3 | 232.0 |
+| Identical | 292.1 | 170.4 | 149.1 |
+| One eighth edited | 156.2 | 166.4 | 133.4 |
+| Full replacement | 174.7 | 155.6 | 162.6 |
+
+The conflict prototype reduced median WAL from 8.24 to 1.65 MiB for identical
+input and from 8.33 to 2.07 MiB for the partial edit. Full replacement went
+from 8.15 to 10.18 MiB and fresh publication was slower. These are local
+insert-position deltas. Other work on the same host affected the tails. An
+identical ready document normally exits during registration, so the favorable
+retry case has limited reach. The store keeps atomic replacement, including
+asset cleanup, extra-vector cascades, stale-source and worker-claim checks.
+
+The SQL experiments also included 128, 512 and 2,048-row array batches, a
+server-side differential rewrite and a binary COPY into a temporary table.
+In the COPY test both paths created the same primary and extra rows, verified
+the embeddings and generated search vectors, and included index maintenance.
+The direct control already had its input in a temporary table. That comparison
+isolates the cost of loading the stage and omits client serialization. Concurrent
+traffic produced long stalls. Neither changing array size nor adding a staging
+table established a repeatable tail improvement.
+
+#### Selected publication path
+
+A 128-row insert now binds the bank and document once per statement and each
+passage text once. The derived table feeds that same text to full-text indexing.
+This cuts the primary statement from 1,408 parameters to 1,026 and removes
+one copy of every text from the wire. Primary writes also share the file
+batcher's 32 MiB budget for text and embedding bytes. A large passage travels
+alone. Additional vectors stay in separate 128-row batches.
+
+A final A/B/B/A release run used fresh clones, five measured samples plus a
+warm-up per cell in each pass. The table pools ten samples per case. Each entry
+gives median / nearest-rank p95 in milliseconds. Here p95 is the maximum.
+The candidate's WAL column is the median in MiB. The original executable lacked
+per-operation LSN markers.
+
+| 2,048 passages | Original | Single bind | WAL MiB |
+|---|---:|---:|---:|
+| New | 249 / 655 | 144 / 190 | 8.11 |
+| Identical | 217 / 331 | 157 / 169 | 8.24 |
+| One eighth edited | 217 / 437 | 205 / 303 | 8.33 |
+| Full replacement | 299 / 852 | 154 / 171 | 8.15 |
+
+Full replacement is especially sensitive to run order. The original pass medians
+were 129 and 629 ms, and the candidate medians were 158 and 138 ms. The pooled
+change overstates what can be attributed to the query. The reduction in bind
+count and duplicated bytes holds for every full batch. These measurements exclude
+source conversion, provider requests and queue delay.
 
 ### Python reference and migration rehearsal
 

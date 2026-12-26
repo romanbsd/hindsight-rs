@@ -750,10 +750,12 @@ impl MemoryEngine {
         prepared: Prepared,
         outcome: &mut Committed,
     ) -> Result<DocumentVersion> {
+        let waiting = std::time::Instant::now();
         let _permit = tokio::select! {
             () = scope.ctx.cancel.cancelled() => return Err(Error::Cancelled),
             permit = self.db_slots.acquire() => permit.map_err(|_| Error::Cancelled)?,
         };
+        hs_core::telemetry::OperationTrace::phase("db.admission", waiting.elapsed().as_secs_f64());
         let phase = self
             .prepare_storage(scope, plan, &prepared, &window)
             .await?;
@@ -1102,6 +1104,7 @@ impl MemoryEngine {
         let streaming = ann.atomic_seeds.is_none();
         let seeds = ann.atomic_seeds.as_deref().unwrap_or(document_ids);
         let excluded = ann.atomic_seeds.as_deref().unwrap_or_default();
+        let started = std::time::Instant::now();
         let result: Result<()> = async {
             for batch in seeds.chunks(1000) {
                 request.ctx.check_cancelled()?;
@@ -1139,6 +1142,10 @@ impl MemoryEngine {
             Ok(())
         }
         .await;
+        hs_core::telemetry::OperationTrace::phase(
+            "links.post_commit",
+            started.elapsed().as_secs_f64(),
+        );
         if let Err(error) = result {
             // D-067: facts are durable. A queued replay can finish a pending refresh.
             tracing::warn!(bank=bank,document=document,%error,"Post-commit link refresh failed");

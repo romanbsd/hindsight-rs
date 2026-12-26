@@ -454,13 +454,17 @@ impl PgStore {
     /// Propagates storage failures.
     pub async fn begin_bank_commit(&self, schema: &Schema<'_>, bank: &str) -> Result<PgTx> {
         let connection = self.acquire().await?;
+        let begin = std::time::Instant::now();
         let mut tx = Transaction::begin(connection, None).await.map_err(db)?;
+        hs_core::telemetry::OperationTrace::phase("pg.begin", begin.elapsed().as_secs_f64());
+        let lock = std::time::Instant::now();
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bank:' || $1 || ':' || $2))")
             .bind(schema.as_str())
             .bind(bank)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        hs_core::telemetry::OperationTrace::phase("pg.bank_lock", lock.elapsed().as_secs_f64());
         Ok(tx)
     }
 
@@ -471,9 +475,16 @@ impl PgStore {
     /// Propagates the write error, including `Error::Replan`, or a commit failure.
     pub async fn finish_bank_commit<T>(tx: PgTx, result: Result<T>) -> Result<T> {
         let value = result?;
+        let start = std::time::Instant::now();
         tx.commit().await.map_err(db)?;
+        hs_core::telemetry::OperationTrace::phase("pg.commit", start.elapsed().as_secs_f64());
         Ok(value)
     }
+}
+
+#[doc(hidden)]
+pub fn observe_bank_write(start: std::time::Instant) {
+    hs_core::telemetry::OperationTrace::phase("pg.body", start.elapsed().as_secs_f64());
 }
 
 /// Run a short write in one bank transaction holding the D-030 advisory lock.
@@ -489,11 +500,13 @@ macro_rules! bank_commit {
     ($store:expr, $schema:expr, $bank:expr, async |$tx:pat_param| $body:expr $(,)?) => {
         async {
             let mut guard = $store.begin_bank_commit($schema, $bank).await?;
+            let start = std::time::Instant::now();
             let result = async {
                 let $tx = &mut guard;
                 $body
             }
             .await;
+            $crate::observe_bank_write(start);
             $crate::PgStore::finish_bank_commit(guard, result).await
         }
     };

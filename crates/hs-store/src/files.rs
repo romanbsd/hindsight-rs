@@ -115,9 +115,8 @@ fn attachment_records() -> String {
     )
 }
 
-// Native reads and writes use the same row and byte bounds, including a
-// single object larger than the preferred batch budget.
-fn blob_batch_len<T>(remaining: &[T], size: impl Fn(&T) -> usize) -> usize {
+// Bound statement size while still making progress on a single large object.
+pub(crate) fn payload_batch_len<T>(remaining: &[T], size: impl Fn(&T) -> usize) -> usize {
     let mut bytes = 0usize;
     let mut count = 0;
     for item in remaining.iter().take(128) {
@@ -150,7 +149,7 @@ impl PgStore {
     ) -> Result<()> {
         let mut remaining = files;
         while !remaining.is_empty() {
-            let count = blob_batch_len(remaining, |(_, data)| data.len());
+            let count = payload_batch_len(remaining, |(_, data)| data.len());
             let (batch, rest) = remaining.split_at(count);
             let mut query = sqlx::QueryBuilder::new(format!(
                 "INSERT INTO {} (storage_key,data) ",
@@ -320,7 +319,7 @@ impl PgStore {
         );
         let mut remaining = requests;
         while !remaining.is_empty() {
-            let count = blob_batch_len(remaining, |(_, size)| *size);
+            let count = payload_batch_len(remaining, |(_, size)| *size);
             let (batch, rest) = remaining.split_at(count);
             let keys: Vec<_> = batch.iter().map(|(key, _)| *key).collect();
             let sizes: Vec<_> = batch

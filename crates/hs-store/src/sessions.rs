@@ -774,15 +774,10 @@ impl PgStore {
     ) -> Result<Value> {
         let table = s.qualify("sessions");
         let moments = s.qualify("session_moments");
-        let like = f.q.as_deref().filter(|q| !q.is_empty()).map(|q| {
-            format!(
-                "%{}%",
-                q.to_lowercase()
-                    .replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_")
-            )
-        });
+        let like =
+            f.q.as_deref()
+                .filter(|q| !q.is_empty())
+                .map(|q| format!("%{}%", crate::schema::escape_like(&q.to_lowercase())));
         let number =
             f.q.as_deref()
                 .and_then(|q| q.trim().trim_start_matches('#').parse::<i32>().ok());
@@ -791,8 +786,9 @@ impl PgStore {
         let filter = format!(
             "s.bank_id=$1 AND ($2::text IS NULL OR lower(s.session_id) LIKE $2 ESCAPE '\\' OR EXISTS (SELECT 1 FROM {moments} m WHERE m.bank_id=$1 AND m.session_id=s.session_id AND m.thought_number=$3)) AND ($4::timestamptz IS NULL OR s.updated_at >= $4) AND ($5::timestamptz IS NULL OR s.updated_at < $5)"
         );
+        let mut conn = self.acquire().await?;
         let agg=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) AS n,coalesce(sum(thought_count),0) AS thoughts,coalesce(sum((verdicts->>'used')::bigint),0)::bigint AS used,coalesce(sum((verdicts->>'known')::bigint),0)::bigint AS known,coalesce(sum((verdicts->>'all_clear')::bigint),0)::bigint AS all_clear,coalesce(sum((verdicts->>'outdated')::bigint),0)::bigint AS outdated FROM {table} s WHERE {filter}")))
-            .bind(bank).bind(&like).bind(number).bind(start).bind(end).fetch_one(&mut *self.acquire().await?).await.map_err(db)?;
+            .bind(bank).bind(&like).bind(number).bind(start).bind(end).fetch_one(&mut *conn).await.map_err(db)?;
         let mut totals = BTreeMap::new();
         for verdict in ["used", "known", "all_clear", "outdated"] {
             let n: i64 = agg.try_get(verdict).map_err(db)?;
@@ -800,7 +796,8 @@ impl PgStore {
                 totals.insert(verdict, n);
             }
         }
-        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7"))).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&mut *self.acquire().await?).await.map_err(db)?;
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SESSION_HEADER_COLUMNS} FROM {table} s WHERE {filter} ORDER BY updated_at DESC,session_id LIMIT $6 OFFSET $7"))).bind(bank).bind(&like).bind(number).bind(start).bind(end).bind(f.limit).bind(f.offset).fetch_all(&mut *conn).await.map_err(db)?;
+        drop(conn);
         let now = Timestamp::now();
         let items = rows
             .into_iter()

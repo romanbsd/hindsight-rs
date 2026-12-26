@@ -27,6 +27,9 @@ use wiremock::{
     matchers::{method, path},
 };
 
+#[path = "architecture/writes.rs"]
+mod writes;
+
 const TOPICS: [&str; 8] = [
     "compiler", "travel", "garden", "music", "research", "database", "project", "family",
 ];
@@ -113,6 +116,14 @@ async fn stub() -> MockServer {
     provider
 }
 
+fn topic_request(topic: &str, budget: &str) -> Result<RecallRequest> {
+    Ok(serde_json::from_value(json!({
+        "query": format!("What do the notebook entries say about {topic}?"),
+        "budget": budget, "max_tokens": 4096, "query_timestamp": "2025-06-01T00:00:00Z",
+        "temporal_window": {"start": "2025-01-01T00:00:00Z", "end": "2025-01-31T00:00:00Z"}
+    }))?)
+}
+
 async fn recall_samples(
     engine: &MemoryEngine,
     bank: &str,
@@ -125,11 +136,7 @@ async fn recall_samples(
         let mut timing = Vec::new();
         for iteration in 0..samples + 3 {
             let topic = TOPICS[iteration % TOPICS.len()];
-            let request: RecallRequest = serde_json::from_value(json!({
-                "query": format!("What do the notebook entries say about {topic}?"),
-                "budget": budget, "max_tokens": 4096, "query_timestamp": "2025-06-01T00:00:00Z",
-                "temporal_window": {"start": "2025-01-01T00:00:00Z", "end": "2025-01-31T00:00:00Z"}
-            }))?;
+            let request = topic_request(topic, budget)?;
             let started = Instant::now();
             let result = engine.recall(bank, request, &ctx).await?;
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -157,31 +164,44 @@ async fn recall_samples(
     Ok(top_tens)
 }
 
+async fn retain_five(
+    engine: &MemoryEngine,
+    bank: &str,
+    iteration: usize,
+    ctx: &RequestContext,
+) -> Result<f64> {
+    let items = (0..5)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "content": format!("Compiler indexing benchmark document {iteration}-{i}."),
+                "document_id": format!("benchmark-retain-{iteration}-{i}"),
+                "timestamp": "2025-01-15T00:00:00Z"
+            }))
+        })
+        .collect::<std::result::Result<Vec<RetainItem>, _>>()?;
+    let start = Instant::now();
+    let outcome = engine
+        .retain_batch(bank, items, RetainOptions::default(), ctx)
+        .await?;
+    let facts: usize = outcome.unit_ids.iter().map(Vec::len).sum();
+    ensure!(facts == 5, "stub retain lost facts");
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
 async fn retain_samples(engine: &MemoryEngine, bank: &str, samples: usize) -> Result<()> {
     let ctx = RequestContext::default();
     let mut times = Vec::new();
-    let mut total = 0;
     for iteration in 0..=samples {
-        let items: Vec<RetainItem> = (0..5).map(|i| serde_json::from_value(json!({
-            "content": format!("Compiler indexing benchmark document {iteration}-{i}."),
-            "document_id": format!("benchmark-retain-{iteration}-{i}"), "timestamp": "2025-01-15T00:00:00Z"
-        }))).collect::<std::result::Result<_,_>>()?;
-        let start = Instant::now();
-        let outcome = engine
-            .retain_batch(bank, items, RetainOptions::default(), &ctx)
-            .await?;
-        let facts: usize = outcome.unit_ids.iter().map(Vec::len).sum();
-        ensure!(facts == 5, "stub retain lost facts");
+        let elapsed = retain_five(engine, bank, iteration, &ctx).await?;
         if iteration != 0 {
-            total += facts;
-            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            times.push(elapsed);
         }
     }
     let elapsed: f64 = times.iter().sum();
     let (p50, p95) = statistics(times);
     println!(
         "retain,{bank},docs_per_batch=5,{p50:.3},{p95:.3},facts_per_second={:.3}",
-        f64::from(u32::try_from(total)?) * 1000.0 / elapsed
+        f64::from(u32::try_from(samples)?) * 5000.0 / elapsed
     );
     Ok(())
 }
@@ -404,6 +424,26 @@ async fn same_query_batch(model: &dyn Reranker, query: &str, docs: &[String]) ->
     Ok(())
 }
 
+fn bench_config(database: &str, fixture: &MockServer) -> Result<HindsightConfig> {
+    let mut config: HindsightConfig = serde_json::from_value(json!({
+        "database_url": database, "db_pool_min_size": 2, "db_pool_max_size": 8,
+        "vector_index_min_rows": 10000, "enable_observations": false,
+        "llm": {"provider": "openai", "base_url": format!("{}/v1", fixture.uri()), "api_key": "benchmark", "model": "fixture"},
+        "reranker_provider": "siliconflow", "reranker_siliconflow_base_url": format!("{}/v1", fixture.uri()),
+        "reranker_siliconflow_api_key": "benchmark"
+    }))?;
+    // The write fixture can build three large HNSW indexes before warm-up.
+    config.db_command_timeout = config.db_statement_timeout;
+    if std::env::var_os("HINDSIGHT_ARCH_SPLIT_POOL").is_some() {
+        config.read_database_url = config.database_url.clone();
+        config.read_db_pool_min_size = 1;
+        config.db_pool_min_size = 1;
+        config.read_db_pool_max_size = 6;
+        config.db_pool_max_size = 2;
+    }
+    Ok(config)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let samples: usize = std::env::var("HINDSIGHT_ARCH_BENCH_SAMPLES")
@@ -416,14 +456,12 @@ async fn main() -> Result<()> {
     let database = std::env::var("HINDSIGHT_ARCH_BENCH_DATABASE_URL")
         .context("set a disposable seeded database URL")?;
     let fixture = stub().await;
-    let config: HindsightConfig = serde_json::from_value(json!({
-        "database_url": database, "db_pool_min_size": 2, "db_pool_max_size": 8,
-        "vector_index_min_rows": 10000, "enable_observations": false,
-        "llm": {"provider": "openai", "base_url": format!("{}/v1", fixture.uri()), "api_key": "benchmark", "model": "fixture"},
-        "reranker_provider": "siliconflow", "reranker_siliconflow_base_url": format!("{}/v1", fixture.uri()),
-        "reranker_siliconflow_api_key": "benchmark"
-    }))?;
+    let mode = std::env::var("HINDSIGHT_ARCH_WRITES").ok();
+    let config = bench_config(&database, &fixture)?;
     let store = Arc::new(PgStore::connect(&config).await?);
+    if let Some(mode) = mode {
+        return writes::run(&store, &config, &mode).await;
+    }
     let banks: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM banks WHERE bank_id LIKE 'small-%' OR bank_id LIKE 'large-%'",
     )

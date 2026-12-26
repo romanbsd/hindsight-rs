@@ -132,6 +132,11 @@ async fn retain_browse_documents_and_replay_async() {
     let (status, response) = request(&router, Method::GET, &format!("{path}/tags"), None).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["total"], 2);
+    let (status, filtered) =
+        request(&router, Method::GET, &format!("{path}/tags?q=o*"), None).await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["tag"], "one");
 
     let (status, response) = request(
         &router,

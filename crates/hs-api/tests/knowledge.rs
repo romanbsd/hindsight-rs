@@ -283,6 +283,45 @@ async fn knowledge_text_lifecycle_and_scoped_search() {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL 18 with pgvector"]
+async fn shared_text_window_preserves_each_passages_search_terms() {
+    let f = common::fixture_with(|config| {
+        config.enable_kb = true;
+        config.kb_embeddings_provider = "text".into();
+        config.kb_embeddings_batch_size = 1;
+    })
+    .await;
+    create(&f).await;
+    let (status, body) = ingest(
+        &f,
+        json!([{
+            "document_id":"sections","text":"# First\nAlpha rules.\n\n# Second\nBeta policy."
+        }]),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let schema = Schema::new(&f.schema).unwrap();
+    let (alpha, beta, windows): (Vec<bool>, Vec<bool>, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT array_agg(p.search_vector @@ to_tsquery('simple','alpha') ORDER BY p.idx),
+                array_agg(p.search_vector @@ to_tsquery('simple','beta') ORDER BY p.idx),
+                count(distinct v.embedding::real[])
+         FROM {} p JOIN {} v USING(bank_id,document_id,idx)
+         WHERE p.bank_id='library' AND p.document_id='sections' AND v.role='window'",
+            schema.qualify("kb_passages"),
+            schema.qualify("kb_passage_vectors")
+        )))
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(alpha, [true, false]);
+    assert_eq!(beta, [false, true]);
+    assert_eq!(windows, 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL 18 with pgvector and loopback"]
 async fn knowledge_reranking_maps_provider_indices_to_the_sent_documents() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -627,10 +666,11 @@ fn text_pdf() -> Vec<u8> {
     let stream = b"BT /F1 24 Tf 40 700 Td (PDF policy is sixty days.) Tj ET";
     let objects=[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
         [format!("<< /Length {} >>\nstream\n",stream.len()).as_bytes(),stream,b"\nendstream"].concat(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
     ];
     let mut data = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -641,16 +681,101 @@ fn text_pdf() -> Vec<u8> {
         data.extend(b"\nendobj\n");
     }
     let start = data.len();
-    write!(data, "xref\n0 6\n0000000000 65535 f \n").unwrap();
+    write!(data, "xref\n0 7\n0000000000 65535 f \n").unwrap();
     for offset in offsets {
         writeln!(data, "{offset:010} 00000 n ").unwrap();
     }
     write!(
         data,
-        "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        "trailer << /Size 7 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
     )
     .unwrap();
     data
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 18, loopback and Poppler PDF tools"]
+async fn pdf_batches_across_pages_keep_roles_and_ordinals() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let inputs = body["inputs"].as_array().unwrap();
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            // Two pages, four text inputs, then six image bands split at four.
+            assert_eq!(inputs.len(), [2, 4, 4, 2][call]);
+            let rows = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let image = item["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["type"] == "image_base64");
+                    assert_eq!(image, call != 1);
+                    json!({"index":i,"embedding":[1.,0.,0.]})
+                })
+                .collect::<Vec<_>>();
+            ResponseTemplate::new(200).set_body_json(json!({"data":rows}))
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    let f = common::fixture_with(|config| {
+        config.enable_kb = true;
+        config.kb_pdf_bands = true;
+        config.kb_embeddings_batch_size = 4;
+        config.kb_embeddings_provider = "voyage".into();
+        config.kb_embeddings_dimensions = Some(3);
+        config.kb_embeddings_base_url = Some(server.uri());
+        config.kb_embeddings_api_key = Some("fixture".into());
+        config.kb_embeddings_modalities = Some(vec!["text".into(), "image".into()]);
+    })
+    .await;
+    create(&f).await;
+    let ctx = hs_core::RequestContext {
+        schema: Some(f.schema.clone()),
+        internal: true,
+        ..Default::default()
+    };
+    f.engine
+        .ingest_knowledge(
+            "library",
+            vec![hs_engine::knowledge::KnowledgeUpload {
+                document_id: Some("policy".into()),
+                filename: Some("policy.pdf".into()),
+                content_type: "application/pdf".into(),
+                bytes: text_pdf(),
+                tags: Vec::new(),
+                strategy: None,
+            }],
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let schema = Schema::new(&f.schema).unwrap();
+    let rows:Vec<(i32,String,i32)>=sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT idx,role,n FROM {} WHERE bank_id='library' AND document_id='policy' ORDER BY idx,role,n",
+        schema.qualify("kb_passage_vectors")
+    ))).fetch_all(f.store.pool()).await.unwrap();
+    let expected = (0..2)
+        .flat_map(|idx| {
+            [
+                ("band", 0),
+                ("band", 1),
+                ("band", 2),
+                ("sentence", 0),
+                ("unit", 0),
+            ]
+            .map(|(role, n)| (idx, role.to_owned(), n))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows, expected);
+    f.cleanup().await;
 }
 
 #[tokio::test]

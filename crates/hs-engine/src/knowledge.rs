@@ -26,6 +26,9 @@ use uuid::Uuid;
 use crate::MemoryEngine;
 use settings::Settings;
 
+type PdfInput = ((usize, &'static str, usize), passages::Draft);
+type ExtraVector = (String, i32, Vec<f32>);
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct KnowledgeTextItem {
     pub document_id: Option<String>,
@@ -65,7 +68,7 @@ pub struct KnowledgeIngestResult {
     pub unchanged_document_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct QueuedIngest {
     sources: Vec<KnowledgeSource>,
     settings: Settings,
@@ -646,9 +649,9 @@ impl MemoryEngine {
         op: &AsyncOperation,
         ctx: &RequestContext,
     ) -> Result<Value> {
-        let task: QueuedIngest = serde_json::from_value(
+        let task: QueuedIngest = QueuedIngest::deserialize(
             op.task_payload
-                .clone()
+                .as_ref()
                 .ok_or_else(|| Error::BadRequest("Missing knowledge ingest payload".into()))?,
         )
         .map_err(|e| Error::BadRequest(format!("Invalid knowledge ingest payload: {e}")))?;
@@ -834,6 +837,11 @@ impl MemoryEngine {
         }
         Ok(split)
     }
+    fn knowledge_batch_size(&self) -> usize {
+        usize::try_from(self.config.kb_embeddings_batch_size)
+            .unwrap_or(32)
+            .clamp(1, 128)
+    }
     async fn embed_windows(
         &self,
         split: &[passages::Draft],
@@ -842,19 +850,17 @@ impl MemoryEngine {
     ) -> Result<Vec<Option<Vec<f32>>>> {
         let encoding = self.config.tokenizer_encoding;
         let mut window_vectors = Vec::new();
-        let batch = usize::try_from(self.config.kb_embeddings_batch_size)
-            .unwrap_or(32)
-            .clamp(1, 128);
+        let batch = self.knowledge_batch_size();
         let mut groups = passages::text_windows(split);
         if groups.is_empty() {
             return Ok(window_vectors);
         }
         window_vectors.resize_with(split.len(), || None);
         for group_batch in groups.chunks_mut(batch) {
-            let drafts = passages::text_drafts(
-                group_batch.iter_mut().map(|(_, text)| std::mem::take(text)),
-                encoding,
-            );
+            let drafts = group_batch
+                .iter_mut()
+                .map(|(_, text)| passages::text_draft(std::mem::take(text), encoding))
+                .collect::<Vec<_>>();
             let vectors = self
                 .embed_knowledge_passages(&drafts, title, &[], ctx)
                 .await?;
@@ -868,59 +874,78 @@ impl MemoryEngine {
 
         Ok(window_vectors)
     }
+    // A provider request has one title and modality. Keep pictures separate
+    // from text, and retain the local index within each (passage, role).
     async fn embed_pdf_extras(
         &self,
-        p: &mut passages::Draft,
+        pages: &mut [passages::Draft],
+        extra: &mut [Vec<ExtraVector>],
         title: Option<&str>,
         batch: usize,
         ctx: &RequestContext,
-    ) -> Result<Vec<(String, i32, Vec<f32>)>> {
+    ) -> Result<()> {
         let encoding = self.config.tokenizer_encoding;
-        let text_only = self.config.kb_embeddings_provider == "text";
-        let mut extra = Vec::new();
-
-        if let Some(text) = p.passage.text.as_deref().filter(|t| !t.trim().is_empty()) {
+        let texts = pages.iter().enumerate().flat_map(|(page, p)| {
+            let text = p.passage.text.as_deref().unwrap_or_default();
             let units = passages::split_for_vectors(text, 128, encoding);
             let sentences = passages::sentences(text, encoding);
-            for (role, texts) in [("unit", units), ("sentence", sentences)] {
-                let mut texts = texts.into_iter();
-                for start in (0..texts.len()).step_by(batch) {
-                    let parts = passages::text_drafts(texts.by_ref().take(batch), encoding);
-                    for (i, vector) in self
-                        .embed_knowledge_passages(&parts, title, &[], ctx)
-                        .await?
-                        .into_iter()
-                        .enumerate()
-                    {
-                        extra.push((
-                            role.into(),
-                            i32::try_from(start + i).map_err(anyhow::Error::from)?,
-                            vector,
-                        ));
-                    }
-                }
-            }
+            [("unit", units), ("sentence", sentences)]
+                .into_iter()
+                .flat_map(move |(role, parts)| {
+                    parts.into_iter().enumerate().map(move |(i, text)| {
+                        ((page, role, i), passages::text_draft(text, encoding))
+                    })
+                })
+        });
+        self.embed_pdf_batches(Box::new(texts), extra, title, batch, ctx)
+            .await?;
+        if self.config.kb_embeddings_provider != "text" {
+            let bands = (0..pages.len()).flat_map(move |page| {
+                std::mem::take(&mut pages[page].bands)
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, data)| ((page, "band", i), passages::band_draft(data)))
+            });
+            self.embed_pdf_batches(Box::new(bands), extra, None, batch, ctx)
+                .await?;
         }
-        if !text_only && !p.bands.is_empty() {
-            let bands = std::mem::take(&mut p.bands)
-                .into_iter()
-                .map(passages::band_draft)
-                .collect::<Vec<_>>();
-            for (i, v) in self
-                .embed_knowledge_passages(&bands, None, &[], ctx)
-                .await?
-                .into_iter()
-                .enumerate()
-            {
-                extra.push((
-                    "band".into(),
+        Ok(())
+    }
+
+    async fn embed_pdf_batches(
+        &self,
+        mut inputs: Box<dyn Iterator<Item = PdfInput> + Send + '_>,
+        extra: &mut [Vec<ExtraVector>],
+        title: Option<&str>,
+        batch: usize,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let mut positions = Vec::with_capacity(batch);
+        let mut drafts = Vec::with_capacity(batch);
+        loop {
+            for (at, draft) in inputs.by_ref().take(batch) {
+                positions.push(at);
+                drafts.push(draft);
+            }
+            if drafts.is_empty() {
+                return Ok(());
+            }
+            ctx.check_cancelled()?;
+            let vectors = self
+                .embed_knowledge_passages(&drafts, title, &[], ctx)
+                .await?;
+            // Both providers validate cardinality before returning the batch.
+            for ((page, role, i), vector) in positions.drain(..).zip(vectors) {
+                extra[page].push((
+                    role.into(),
                     i32::try_from(i).map_err(anyhow::Error::from)?,
-                    v,
+                    vector,
                 ));
             }
+            drafts.clear();
         }
-        Ok(extra)
     }
+
     #[allow(clippy::too_many_lines)] // Publication and compensation share the same unique media-key set.
     async fn prepare_and_publish(
         &self,
@@ -936,22 +961,26 @@ impl MemoryEngine {
         let title = passages::title(source, &split);
         let title = title.as_deref();
         let mut window_vectors = if source.media_type == "text" {
-            self.embed_windows(&split, title, ctx).await?
+            let start = std::time::Instant::now();
+            let windows = self.embed_windows(&split, title, ctx).await?;
+            hs_core::telemetry::OperationTrace::phase(
+                "embed.windows",
+                start.elapsed().as_secs_f64(),
+            );
+            windows
         } else {
             Vec::new()
         };
         // Passage assets have unique attempt keys, so a superseded ingest can clean its own uploads.
         let cloud = self.cloud_files().await?.is_some();
+        let schema = self.schema(ctx)?;
         let mut keys = Vec::new();
         let result = async {
             let mut writes = Vec::with_capacity(split.len());
-            let batch = usize::try_from(self.config.kb_embeddings_batch_size)
-                .ok()
-                .filter(|n| *n > 0)
-                .unwrap_or(32)
-                .min(128);
+            let batch = self.knowledge_batch_size();
             let mut split = split.into_iter();
             let mut chunk = Vec::with_capacity(batch);
+            let mut extras: Vec<Vec<ExtraVector>> = Vec::with_capacity(batch);
             while !split.as_slice().is_empty() {
                 chunk.extend(split.by_ref().take(batch));
                 ctx.check_cancelled()?;
@@ -963,16 +992,24 @@ impl MemoryEngine {
                     "embed",
                     embed_started.elapsed().as_secs_f64(),
                 );
-                for (mut p, embedding) in chunk.drain(..).zip(vectors) {
-                    let mut extra = Vec::new();
+                extras.resize_with(chunk.len(), Vec::new);
+                if is_pdf {
+                    let start = std::time::Instant::now();
+                    self.embed_pdf_extras(&mut chunk, &mut extras, title, batch, ctx)
+                        .await?;
+                    hs_core::telemetry::OperationTrace::phase(
+                        "embed.pdf",
+                        start.elapsed().as_secs_f64(),
+                    );
+                }
+                for ((mut p, embedding), mut extra) in
+                    chunk.drain(..).zip(vectors).zip(extras.drain(..))
+                {
                     if let Some(vector) = window_vectors
                         .get_mut(usize::try_from(p.passage.index).map_err(anyhow::Error::from)?)
                         .and_then(Option::take)
                     {
                         extra.push(("window".into(), 0, vector));
-                    }
-                    if is_pdf {
-                        extra.extend(self.embed_pdf_extras(&mut p, title, batch, ctx).await?);
                     }
                     let mut native = None;
                     if let Some((mime, data)) = p.asset.take() {
@@ -986,14 +1023,13 @@ impl MemoryEngine {
                         };
                         let key = format!(
                             "{}knowledge/{}/passages/{}.{}",
-                            hs_store::file_key_prefix(&self.schema(ctx)?, bank),
+                            hs_store::file_key_prefix(&schema, bank),
                             Uuid::new_v4(),
                             p.passage.index,
                             extension
                         );
                         if cloud {
-                            self.put_scoped_file(&self.schema(ctx)?, bank, &key, data)
-                                .await?;
+                            self.put_scoped_file(&schema, bank, &key, data).await?;
                             keys.push(key.clone());
                         } else {
                             native = Some(data);
@@ -1011,13 +1047,7 @@ impl MemoryEngine {
                 }
             }
             self.store
-                .publish_knowledge_source(
-                    &self.schema(ctx)?,
-                    bank,
-                    source,
-                    writes,
-                    ctx.worker_claim.as_ref(),
-                )
+                .publish_knowledge_source(&schema, bank, source, writes, ctx.worker_claim.as_ref())
                 .await
         }
         .await;
@@ -1498,38 +1528,35 @@ fn batch_tasks(
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| Error::BadRequest("Invalid knowledge child byte limit".into()))?;
-    let mut groups = Vec::new();
+    let task = |group: &[KnowledgeSource]| {
+        let id = Uuid::new_v4();
+        let operation_type = "knowledge_ingest";
+        NewOperation {
+            id,
+            operation_type: operation_type.into(),
+            payload: json!({
+                "type": operation_type,
+                "operation_id": id,
+                "sources": group,
+                "settings": settings,
+            }),
+            serialization_key: None,
+        }
+    };
+    let mut jobs = Vec::new();
     let mut start = 0;
     let mut bytes = 0usize;
     for (index, source) in sources.iter().enumerate() {
         let size = usize::try_from(source.size_bytes).map_err(anyhow::Error::from)?;
         if index > start && bytes.saturating_add(size) > limit {
-            groups.push(&sources[start..index]);
+            jobs.push(task(&sources[start..index]));
             start = index;
             bytes = 0;
         }
         bytes = bytes.saturating_add(size);
     }
-    groups.push(&sources[start..]);
-    groups
-        .into_iter()
-        .map(|group| {
-            let id = Uuid::new_v4();
-            let mut payload = serde_json::to_value(QueuedIngest {
-                sources: group.to_vec(),
-                settings: settings.clone(),
-            })
-            .map_err(anyhow::Error::from)?;
-            payload["type"] = json!("knowledge_ingest");
-            payload["operation_id"] = json!(id);
-            Ok(NewOperation {
-                id,
-                operation_type: "knowledge_ingest".into(),
-                payload,
-                serialization_key: None,
-            })
-        })
-        .collect()
+    jobs.push(task(&sources[start..]));
+    Ok(jobs)
 }
 fn paging(limit: i64, offset: i64) -> Result<(i64, i64)> {
     if limit < 0 || offset < 0 {
@@ -1656,6 +1683,41 @@ fn pack_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_payloads_roundtrip_borrowed_settings_and_exact_group_boundaries() {
+        let config = HindsightConfig {
+            kb_ingest_child_bytes: 5,
+            ..HindsightConfig::default()
+        };
+        let (settings, _) = Settings::resolve(&config, &json!({})).unwrap();
+        let sources = [3, 2, 6, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, size)| KnowledgeSource {
+                document_id: format!("doc-{i}"),
+                filename: "notes".into(),
+                content_type: "text/plain".into(),
+                media_type: "text".into(),
+                size_bytes: size,
+                storage_key: format!("key-{i}"),
+                content_hash: "hash".into(),
+                tags: vec!["one".into()],
+            })
+            .collect::<Vec<_>>();
+        let jobs = batch_tasks(&sources, &settings, &config).unwrap();
+        assert_eq!(jobs.len(), 3);
+        for (job, expected) in jobs
+            .iter()
+            .zip([&sources[..2], &sources[2..3], &sources[3..]])
+        {
+            assert_eq!(job.payload["operation_id"], json!(job.id));
+            assert_eq!(job.payload["type"], job.operation_type);
+            let decoded = QueuedIngest::deserialize(&job.payload).unwrap();
+            assert_eq!(json!(decoded.sources), json!(expected));
+            assert_eq!(json!(decoded.settings), json!(settings));
+        }
+    }
 
     #[test]
     fn budget_falls_back_to_a_single_passage_and_trace_explains_outcome() {
