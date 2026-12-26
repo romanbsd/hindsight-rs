@@ -29,11 +29,12 @@ Repeated paired measurements drive the optimization choices. Selected local resu
 These are matched component benchmarks with equivalent results. The full architecture benchmark seeded **2 million facts, 8 million links, and 1,010 banks**. With deterministic model fixtures, native low-budget recall on a 1,000-fact bank took 22.256 ms median (33.791 ms p95). The isolated semantic query on a 100,000-fact bank went from 93.052 ms to 5.354 ms median with HNSW. End-to-end latency and neighbor overlap vary by workload and budget. See the [architecture benchmark](docs/18-architecture-review.md) and [final implementation review](docs/17-testing.md) for the complete fixtures, quality checks, measurements, and reproducible commands.
 
 A separate matched API workload against the pinned Python server returned the
-expected top-ranked fact on all 24 queries in both implementations. The native
-server's sampled peak RSS was 82,576 KiB compared with Python's 222,480 KiB,
-and its median retain, recall and Reflect latencies were lower in that run.
+same top-ranked fact on all 90 queries in each of four alternating rounds. The
+native server had lower retain and recall latency at p50, p95 and p99 (recall p95
+13.5 ms against 17.3 ms, retain p95 13.9 ms against 21.8 ms) and a sampled peak RSS
+of 133,752 KiB against 337,360 KiB.
 The [comparison and migration rehearsal](docs/18-architecture-review.md#python-reference-and-migration-rehearsal)
-records the full timings, including p95 and concurrent-build conditions.
+records the full timings and conditions.
 
 ## Installation
 

@@ -527,18 +527,14 @@ impl PgStore {
     ) -> Result<Vec<RecallCandidate>> {
         let mut conn = self.acquire_recall().await?;
         let mut tx = conn.begin().await.map_err(db)?;
-        sqlx::query(
-            "SELECT set_config('statement_timeout',
-                least($1::bigint,coalesce(nullif((SELECT setting::bigint FROM pg_settings
-                    WHERE name='statement_timeout'),0),$1::bigint))::text,true)",
-        )
-        .bind(
-            i64::try_from(timeout.as_millis().clamp(1, i32::MAX as u128))
-                .unwrap_or(i64::from(i32::MAX)),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        sqlx::query(LOWER_STATEMENT_TIMEOUT)
+            .bind(
+                i64::try_from(timeout.as_millis().clamp(1, i32::MAX as u128))
+                    .unwrap_or(i64::from(i32::MAX)),
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let rows = sql.build().fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         rows.iter()
@@ -695,6 +691,13 @@ fn decode_rank_unit(row: &sqlx::postgres::PgRow) -> Result<RecallRankUnit> {
             .zip(row.try_get::<Option<i32>, _>("chunk_bytes").map_err(db)?),
     })
 }
+
+/// Cap the transaction's statement timeout at `$1` milliseconds without raising the session's.
+/// `current_setting` returns text such as `1min`; reading `pg_settings` for the number would
+/// build every server setting on each recall.
+const LOWER_STATEMENT_TIMEOUT: &str = "SELECT set_config('statement_timeout',
+    least($1::bigint,coalesce(nullif((extract(epoch FROM
+        current_setting('statement_timeout')::interval)*1000)::bigint,0),$1::bigint))::text,true)";
 
 fn graph_entity_seed_rows<'a>(
     s: &Schema<'_>,
@@ -1014,6 +1017,45 @@ fn choose_terms(
 mod tests {
     use super::*;
     use sqlx::Execute;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]
+    async fn graph_timeout_only_lowers_the_session_timeout() {
+        let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(
+            &std::env::var("HINDSIGHT_STORAGE_TEST_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        // PostgreSQL prints these as 0, 1500ms, 1min, 90s, 1h and 1d.
+        for (session, expected) in [
+            (0_i64, 70_000_i64),
+            (1_500, 1_500),
+            (60_000, 60_000),
+            (90_000, 70_000),
+            (3_600_000, 70_000),
+            (86_400_000, 70_000),
+        ] {
+            sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+                .bind(session.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+            sqlx::query(LOWER_STATEMENT_TIMEOUT)
+                .bind(70_000_i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let actual: i64 = sqlx::query_scalar(
+                "SELECT setting::bigint FROM pg_settings WHERE name='statement_timeout'",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(actual, expected, "session timeout {session}");
+            tx.rollback().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires an isolated PostgreSQL 18 with pgvector"]

@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import gc
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,11 @@ async def benchmark(output, count):
         client = Hindsight(base_url=server.url)
         bank = "benchmark-sync"
         latency = []
+        # The client and the stub share this process, so a full collection here (about 30 ms)
+        # would be charged to whichever request was in flight and decide the p95.
+        gc.collect()
+        gc.freeze()
+        gc.disable()
         try:
             for i in range(count):
                 started = time.perf_counter()
@@ -73,7 +79,7 @@ async def benchmark(output, count):
             assert (await client.documents.list_documents(bank)).total == count
             recall = []
             results = []
-            for i in range(min(count, 24)):
+            for i in range(count):
                 started = time.perf_counter()
                 response = await client.arecall(bank_id=bank, query=f"record-{i:04d} topic-{i:04d}", budget="mid", max_tokens=1024)
                 recall.append(time.perf_counter() - started)
@@ -98,6 +104,7 @@ async def benchmark(output, count):
             assert not stubs.llm.unmatched, stubs.llm.unmatched
             assert not stubs.rejected_requests, stubs.rejected_requests
         finally:
+            gc.enable()
             sampling = False
             await sampler
             await client.aclose()
@@ -109,6 +116,8 @@ async def benchmark(output, count):
             "worker_facts_per_second": round(count / worker_elapsed, 3),
             "peak_sampled_server_rss_kib": max(rss_samples, default=0),
             "llm_calls": len(stubs.llm.calls), "embedding_calls": len(stubs.embeddings.calls),
+            "retain_samples_ms": [round(sample * 1000, 3) for sample in latency],
+            "recall_samples_ms": [round(sample * 1000, 3) for sample in recall],
             "retrieved_top_ten": results,
         }
     finally:
@@ -172,12 +181,12 @@ def main():
     parser.add_argument("--migration-database-url", help="Empty test database for Python-to-Rust adoption")
     parser.add_argument("--rollback-database-url", help="Empty test database for restoration to Python")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--count", type=int, default=32)
+    parser.add_argument("--count", type=int, default=90)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--migration-child", choices=("adopt", "rollback"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.count < 1:
-        parser.error("--count must be positive")
+    if not 1 <= args.count <= 100:
+        parser.error("--count must be between 1 and 100")
     if args.child:
         asyncio.run(benchmark(args.output.resolve(), args.count))
         return
@@ -214,6 +223,9 @@ def main():
                 report = args.output.resolve() / f"migration-{mode}.json"
                 subprocess.run(["uv", "run", "--frozen", "--python", PYTHON_VERSION, "python", str(Path(__file__).resolve()), "--migration-child", mode, "--output", str(report)], cwd=suite, env=os.environ | {"HINDSIGHT_SYSTEST_SERVER_CMD": str(binary.resolve()), "HINDSIGHT_SYSTEST_DATABASE_URL": database}, check=True)
                 reports[f"migration_{mode}"] = json.loads(report.read_text())
+    for name in ("python", "rust"):
+        for samples in ("retain_samples_ms", "recall_samples_ms"):
+            reports[name].pop(samples)  # Kept in the per-server JSON files.
     pairs = list(zip(reports["python"].pop("retrieved_top_ten"), reports["rust"].pop("retrieved_top_ten"), strict=True))
     reports["queries"] = len(pairs)
     reports["top_one_matches"] = sum(bool(a and b and a[0] == b[0]) for a, b in pairs)

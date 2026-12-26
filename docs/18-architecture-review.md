@@ -687,32 +687,39 @@ python3 scripts/benchmark-buffer-admission.py
 
 ### Python reference and migration rehearsal
 
-The pinned Python 1.3.2 server and native Rust release each retained 32 distinct
-documents synchronously, recalled 24 queries, answered four Reflect requests,
-and completed a queued 32-document retain against separate PostgreSQL 18
-databases and the same deterministic provider. Both returned all expected
-documents and facts, with identical grounded answers and the expected fact at
-rank one for all 24 queries. The ten-result overlap ranged from two to five
-items (median 2.5); distractor facts share the same lexical terms, making this
-fixture sensitive to ranking ties.
+The pinned Python 1.3.2 server and native Rust release each retained 90 distinct
+documents synchronously, recalled 90 queries, answered four Reflect requests,
+and completed a queued 90-document retain against separate PostgreSQL 18
+databases and the same deterministic provider. Four rounds alternated the two
+servers on new databases (26 December 2026). Both returned all expected documents
+and facts, with identical grounded answers and the same fact at rank one for all
+90 queries in every round.
 
 | Measure | Python | Rust |
 |---|---:|---:|
-| Cold server readiness | 27.753 s | 3.243 s |
-| Synchronous retain median | 469.703 ms | 348.430 ms |
-| Synchronous retain p95 | 870.198 ms | 1,359.396 ms |
-| Recall median | 287.183 ms | 122.461 ms |
-| Recall p95 | 642.707 ms | 705.454 ms |
-| Reflect median | 1,249.230 ms | 137.180 ms |
-| Queued 32-fact retain including settlement polling | 9.338 s | 5.145 s |
-| Sampled server peak RSS | 222,480 KiB | 82,576 KiB |
-| LLM calls | 81 | 72 |
-| Embedding calls | 97 | 91 |
+| Server readiness, median round | 2.076 s | 0.529 s |
+| Synchronous retain p50 / p95 / p99 | 16.2 / 21.8 / 148.7 ms | 10.1 / 13.9 / 47.6 ms |
+| Recall p50 / p95 / p99 | 12.3 / 17.3 / 33.2 ms | 10.7 / 13.5 / 23.7 ms |
+| Reflect median, range over rounds | 27.7–37.2 ms | 16.1–18.2 ms |
+| Queued 90-fact retain including settlement polling, median round | 1.088 s | 0.644 s |
+| Sampled server peak RSS, median round | 337,360 KiB | 133,752 KiB |
+| LLM calls | 197 | 188 |
+| Embedding calls, median round | 279 | 258 |
 
-Both runs took place during concurrent repository verification builds, so these
-latencies describe that specific workload under contention. In particular,
-the Rust retain and recall p95 were higher in this run. The paired component
-experiments above provide a separate measure of the adopted query changes.
+Percentiles pool the 360 requests of the four rounds. Rust also had the lower
+retain and recall p95 in each round. The times include the client and the stub
+provider, which share one Python process.
+
+An earlier single round of 32 documents and 24 recalls, taken during concurrent
+builds, reported a higher p95 for Rust (retain 1,359 against 870 ms, recall 705
+against 643 ms). Those figures are withdrawn. The p95 of 24 samples is the second
+slowest request, and per-request timings showed that a full garbage collection in
+the benchmark client (28–33 ms) caused the slowest recall after warm-up in each of
+six instrumented runs, for both servers. The script now collects before the timed
+section and disables collection during it, records every sample, and recalls once per
+document. The same tracing found that link expansion read the complete `pg_settings`
+view to cap its statement timeout, about 0.7 ms of database time per recall. It now
+uses `current_setting`.
 
 The migration rehearsal dumped the stopped Python database and restored the
 same archive into two empty databases. Rust adopted one through migration 0009,
